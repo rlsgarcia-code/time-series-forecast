@@ -7,34 +7,90 @@ continua aceitando o repositório da aplicação.
 
 ## Inicializar a previsão e registrar a árvore
 
-```python
-from time_series_lab import HierarchyNode, HierarchyVersion, KnownVintage, MonthlyWorkflow, open_engine
+Uma folha da árvore é uma saída calculada por uma fórmula. Cada folha pode depender de
+várias entradas, e uma entrada pode alimentar várias folhas. Neste exemplo, a folha `y`
+calcula $A\cdot B\cdot C+D$, e a folha `adjustment` calcula $0{,}2D$. Ambas usam a mesma
+série `d`.
 
-tree = HierarchyVersion((
-    HierarchyNode("total", None, "total", "total"),
-    HierarchyNode("operations", "total", "group", "operations"),
-    HierarchyNode("services", "total", "group", "services"),
-    HierarchyNode("item", "operations", "leaf", "y", "item-cost", "1"),
-    HierarchyNode("adjustment", "operations", "leaf", "adjustment", "adjustment", "1"),
-    HierarchyNode("service", "services", "leaf", "service", "service", "1"),
-))
+| Folha | Variáveis previstas | Variáveis conhecidas |
+|---|---|---|
+| `y` | `a`, `c`, `d` | `b` |
+| `adjustment` | `d` | — |
+
+### Da hierarquia de negócio aos históricos
+
+O desenho relacional identifica as chaves, as cardinalidades e os vínculos que atravessam
+a carga do banco de origem para o motor. [Relacionamentos dos bancos](relacionamentos_banco.md)
+
+No exemplo, o banco de origem tem cinco tabelas. `nodes` guarda os nós, seus pais e a
+referência de fórmula nas folhas. `leaf_inputs(node_id, input_name)` associa folhas a
+entradas. `inputs` identifica o modo de cada entrada. `actuals(input_name, month, value)`
+guarda os valores mensais efetivamente realizados. `calendar(input_name, target, as_of, value)`
+guarda as versões divulgadas de entradas conhecidas.
+
+Antes de selecionar, a aplicação parte do nó raiz e percorre seus descendentes com uma
+consulta recursiva. Em cada folha, lê os vínculos em `leaf_inputs`. Em seguida, reúne as
+entradas distintas e busca o histórico de cada uma até o corte. Aqui, três séries previstas
+entram na seleção. `d` é lida uma única vez, mesmo aparecendo em duas folhas. `b` traz o
+realizado para o passado e os valores do calendário disponíveis em cada origem do
+backtest. [Consultas e criação do banco de origem no exemplo](../examples/sqlite_monthly.py)
+
+O banco de origem é da aplicação. Em `budget.sqlite3`, o motor persiste as versões da árvore,
+os históricos previstos em `series` e `series_revisions`, os vínculos do workflow em
+`workflow_series` e os dados conhecidos em `known_actuals` e `known_vintages`. A tabela
+`leaf_inputs` é do exemplo de origem. A API atual recebe os históricos já carregados e
+reconstrói as dependências da fórmula quando monta o grafo.
+
+### De onde vem `x` na fórmula
+
+Em `lambda x: x["a"] * x["b"] * x["c"] + x["d"]`, **`x` é um dicionário de
+`ForecastVariable` criado pelo motor**. `MonthlyWorkflow` registra as séries passadas,
+monta as entradas conhecidas e chama a função associada ao `(formula_id, formula_version)`
+de cada folha, passando um dicionário com todas as entradas do workflow. A fórmula acessa
+as chaves de que precisa. `x["a"]` representa a série prevista `a` e `x["b"]` representa
+o histórico e o calendário conhecido de `b`. Se duas folhas têm séries distintas que o
+negócio chama de A, use chaves distintas, como `item_1/a` e `item_2/a`. A função devolve uma
+expressão. Quando o motor avalia a expressão, cada entrada recebe os valores do corte e
+do caminho em questão. As duas fórmulas referenciam o mesmo nó para `d` e, portanto, os
+mesmos valores em cada trajetória. [Montagem do grafo](../src/time_series_lab/monthly_workflow.py)
+
+### Exemplo executável
+
+Execute a partir da raiz do repositório. A origem sintética já contém 57 meses iniciais
+e os dois lotes seguintes. O banco do motor é criado em um diretório temporário novo.
+Conserve `source`, `modes` e `database` ao executar os blocos seguintes.
+
+```python
+from pathlib import Path
+from tempfile import mkdtemp
+
+from examples.sqlite_monthly import (
+    CUTOFF, WORKFLOW_ID, load_leaf_inputs, load_tree, make_demo_source, read_initial_data,
+)
+from time_series_lab import CandidatePolicy, CompositionPolicy, MonthlyWorkflow, open_engine
+
+source = make_demo_source()
+tree = load_tree(source)
+by_leaf, modes = load_leaf_inputs(source, tree)
+histories, known_actuals, vintages = read_initial_data(source, modes, CUTOFF)
+print(by_leaf)
+
 formulas = {
     ("item-cost", "1"): lambda x: x["a"] * x["b"] * x["c"] + x["d"],
     ("adjustment", "1"): lambda x: 0.2 * x["d"],
-    ("service", "1"): lambda x: 0.1 * x["a"] * x["c"],
 }
-linhas_b = calendario_b[["as_of", "target", "value"]].itertuples(index=False, name=None)
-vintages_b = [
-    KnownVintage("b", target, as_of, value)
-    for as_of, target, value in linhas_b
-]
 
-with open_engine("budget.sqlite3") as engine:
+database = Path(mkdtemp(prefix="time-series-budget-")) / "budget.sqlite3"
+with open_engine(database) as engine:
     workflow = MonthlyWorkflow(engine, formulas=formulas)
     inicial = workflow.start_workflow(
-        "budget", tree, {"a": hist_a, "c": hist_c, "d": hist_d},
-        known_actuals={"b": b_realizado}, vintages=vintages_b,
+        WORKFLOW_ID, tree, histories, known_actuals=known_actuals, vintages=vintages,
+        candidate_policy=CandidatePolicy(max_candidates=4, simulation_paths=120),
+        composition_policy=CompositionPolicy(
+            max_combinations=4, n_backtest_paths=160, coverage_range=None,
+        ),
     )
+    print(inicial.targets[0], inicial.targets[-1], inicial.forecast_id)
 ```
 
 Históricos e alvos usam o último dia do mês à meia-noite no mesmo fuso. As entradas aleatórias
@@ -57,17 +113,22 @@ hashes das expressões. As funções Python ficam na aplicação.
 
 ## Fechar o mês
 
-Passe em `mes` a competência identificada no lote recebido. Para retomar após uma falha
-ou perda da resposta, repita o mesmo mês, realizados e versões de calendário.
+Neste exemplo, o histórico termina em setembro de 2024. O primeiro lote é outubro de
+2024, com um realizado por entrada. `read_month()` separa os realizados de `a`, `c` e
+`d`, o `b` aplicado naquele mês e as novas versões do calendário divulgadas entre os
+dois cortes. Para retomar após uma falha ou perda da resposta, reenvie o mesmo lote.
 
 ```python
-with open_engine("budget.sqlite3") as engine:
+from examples.sqlite_monthly import FIRST_MONTH, read_month
+
+mes = FIRST_MONTH
+realizados, conhecidos_mes, novas_versoes = read_month(source, modes, mes)
+with open_engine(database) as engine:
     workflow = MonthlyWorkflow(engine, formulas=formulas)
     result = workflow.close_month(
-        "budget", mes, {"a": a_real, "c": c_real, "d": d_real}, {"b": b_real},
-        vintages=novas_versoes_b,
+        WORKFLOW_ID, mes, realizados, conhecidos_mes, vintages=novas_versoes,
     )
-    nova = workflow.get_latest_forecast("budget")
+    nova = workflow.get_latest_forecast(WORKFLOW_ID)
     pontuacao_y = next(s for s in result["scores"] if s["output_name"] == "y")
     print(pontuacao_y["actual"], pontuacao_y["pit"], pontuacao_y["signals"])
 ```
@@ -84,11 +145,11 @@ with open_engine("budget.sqlite3") as engine:
 ## Consultar uma publicação e sua árvore
 
 ```python
-with open_engine("budget.sqlite3") as engine:
+with open_engine(database) as engine:
     workflow = MonthlyWorkflow(engine, formulas=formulas)
-    fechamento = workflow.get_closing("budget", mes)
+    fechamento = workflow.get_closing(WORKFLOW_ID, mes)
     publicada = engine.get_composed_forecast(fechamento["previous_forecast_id"])
-    arvore = workflow.get_hierarchy("budget", publicada.metadata["hierarchy_id"])
+    arvore = workflow.get_hierarchy(WORKFLOW_ID, publicada.metadata["hierarchy_id"])
     limites = publicada.distributions[arvore.root.output_name].quantile([0.025, 0.975])
     intervalo_para_o_mes = limites[:, 0]
 ```
@@ -106,15 +167,15 @@ revisão no fim do trimestre ou se um sinal de CUSUM ou EWMA acompanhar três su
 consecutivas na direção do sinal. A aplicação decide quando rodar o backtest.
 
 ```python
-with open_engine("budget.sqlite3") as engine:
+with open_engine(database) as engine:
     workflow = MonthlyWorkflow(engine, formulas=formulas)
-    revisao = workflow.review_models("budget")
+    revisao = workflow.review_models(WORKFLOW_ID)
     atual, alternativa = revisao["incumbent"], revisao["challenger"]
     raiz = revisao["root_output"]
     desempenho = alternativa["by_output"][raiz]
     print(atual["aggregate_normalized_crps"], alternativa["aggregate_normalized_crps"])
     print(desempenho["coverage"], desempenho["by_horizon"][24])
-    gravada = workflow.get_review("budget", revisao["review_id"])
+    gravada = workflow.get_review(WORKFLOW_ID, revisao["review_id"])
 ```
 
 Após a revisão humana, registre a decisão enquanto o corte e a árvore da avaliação ainda
@@ -123,13 +184,14 @@ cobertura de pelo menos 80% no nó raiz para intervalos nominais de 95% e evidê
 pelo analista em todos os horizontes de 13 a 24.
 
 ```python
-with open_engine("budget.sqlite3") as engine:
-    workflow = MonthlyWorkflow(engine, formulas=formulas)
-    aprovacao = workflow.approve_selection(
-        "budget", gravada["review_id"],
-        analyst=analista, rationale=justificativa,
-        long_horizon_adequate=horizonte_longo_validado,
-    )
+def registrar_aprovacao(analista, justificativa, horizonte_longo_validado):
+    with open_engine(database) as engine:
+        workflow = MonthlyWorkflow(engine, formulas=formulas)
+        return workflow.approve_selection(
+            WORKFLOW_ID, gravada["review_id"],
+            analyst=analista, rationale=justificativa,
+            long_horizon_adequate=horizonte_longo_validado,
+        )
 ```
 
 O motor aplica a troca na próxima emissão. Uma revisão perde validade após mudança de corte,
@@ -232,6 +294,9 @@ permitem examinar separadamente os meses 13–24 antes de uma troca.
 [Seleção e métricas da composição](metodo_composicao_probabilistica.md#10-seleção-do-conjunto)
 
 ## Armazenamento e operação
+
+Veja como as tabelas abaixo se relacionam desde a entrada da folha até a distribuição
+publicada. [Relacionamentos no SQLite do motor](relacionamentos_banco.md#2-sqlite-do-motor)
 
 | Dados | Tabelas principais |
 |---|---|

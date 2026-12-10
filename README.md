@@ -22,26 +22,58 @@ Por exemplo, para a folha $Y=A\cdot B\cdot C+D$, os realizados de $A$, $C$ e $D$
 as séries previstas. O $B$ realizado entra no cálculo de $Y$ naquele mês. As versões divulgadas
 do calendário de $B$ entram na projeção seguinte.
 
-```python
-from time_series_lab import MonthlyWorkflow, open_engine
+O exemplo a seguir usa um banco de origem sintético. Ele percorre a árvore, lê o vínculo de
+cada folha com suas entradas e busca o histórico de cada série distinta em uma única consulta
+por entrada. A folha `y` usa `a`, `b`, `c` e `d`. A folha `adjustment` reutiliza `d`.
+O motor entrega às fórmulas um dicionário cujas chaves são esses nomes de entrada e cujos
+valores são nós `ForecastVariable`.
 
-# Workflow já inicializado. mes e os realizados vêm do lote recebido.
-with open_engine("forecast.sqlite3") as engine:
-    workflow = MonthlyWorkflow(engine, formulas=formulas)
-    fechamento = workflow.close_month(
-        "budget", mes,
-        {"a": a_real, "c": c_real, "d": d_real},
-        {"b": b_real},
-        vintages=novas_versoes_b,
+```python
+from contextlib import closing
+from pathlib import Path
+from tempfile import mkdtemp
+
+from examples.sqlite_monthly import (
+    FIRST_MONTH, FORMULAS, WORKFLOW_ID, load_leaf_inputs, load_tree,
+    make_demo_source, read_initial_data, read_month,
+)
+from time_series_lab import CandidatePolicy, CompositionPolicy, MonthlyWorkflow, open_engine
+
+database = Path(mkdtemp(prefix="time-series-budget-")) / "budget.sqlite3"
+with closing(make_demo_source()) as source, open_engine(database) as engine:
+    tree = load_tree(source)
+    entradas_por_folha, modes = load_leaf_inputs(source, tree)
+    histories, known_actuals, vintages = read_initial_data(source, modes)
+    workflow = MonthlyWorkflow(engine, formulas=FORMULAS)
+    inicial = workflow.start_workflow(
+        WORKFLOW_ID, tree, histories, known_actuals=known_actuals, vintages=vintages,
+        candidate_policy=CandidatePolicy(max_candidates=4, simulation_paths=120),
+        composition_policy=CompositionPolicy(
+            max_combinations=4, n_backtest_paths=160, coverage_range=None,
+        ),
     )
-    nova = workflow.get_latest_forecast("budget")
+    mes = FIRST_MONTH
+    realizados, conhecidos_mes, novas_versoes = read_month(source, modes, mes)
+    fechamento = workflow.close_month(
+        WORKFLOW_ID, mes, realizados, conhecidos_mes, vintages=novas_versoes,
+    )
+    nova = workflow.get_latest_forecast(WORKFLOW_ID)
     curva_total = nova.distributions["total"].mean
     sinais = {linha["output_name"]: linha["signals"] for linha in fechamento["scores"]}
 ```
 
-O guia detalha a inicialização, o fechamento, as consultas e a aprovação com código. Também deriva
+No primeiro fechamento, `realizados["a"]` é o valor da série `a` em outubro de 2024. Ele
+vem do lote mensal em `actuals`. `conhecidos_mes["b"]` é o valor de `b` aplicado em outubro.
+Para usar dados próprios, substitua a leitura da origem sintética pela leitura do seu banco.
+O SQLite do motor guarda a árvore, as séries e as previsões. No exemplo, a aplicação mantém
+o cadastro explícito dos vínculos folha–entrada na origem.
+
+O guia detalha a leitura da origem, a inicialização, o fechamento, as consultas e a aprovação. Também deriva
 a distribuição da folha, o PIT, os detectores sequenciais e o critério de seleção por CRPS.
 [Guia da API mensal e formulação matemática](docs/sqlite_e_fechamento_mensal.md)
+
+O desenho das tabelas mostra como cada folha chega às suas séries de entrada e como o
+motor vincula os modelos, as previsões e os fechamentos. [Relacionamentos dos bancos](docs/relacionamentos_banco.md)
 
 ```sh
 uv run python examples/sqlite_monthly.py /tmp/time-series-budget-demo.sqlite3
@@ -63,13 +95,38 @@ $Y_h^{(s)}=A_h^{(s)}B_hC_h^{(s)}+D_h^{(s)}$. A coluna com todos os $Y_h^{(s)}$ �
 distribuição empírica da folha para aquele mês. Assim, a multiplicação incorpora a dependência
 entre $A$ e $C$, inclusive sua contribuição para a média do produto.
 
+Este exemplo independente reutiliza a mesma origem sintética da seção anterior.
+`vintages_b_df` identifica os valores de `b` disponíveis em cada origem de backtest.
+
 ```python
-# engine é um ForecastEngine. calendario_b contém o passado realizado e o futuro
-# conhecido no corte. vintages_b_df tem as colunas as_of, target e value.
-a = engine.variable("a", hist_a, mode="forecast")
+from contextlib import closing
+
+import pandas as pd
+
+from examples.memory_repository import MemoryRepository
+from examples.sqlite_monthly import CUTOFF, load_leaf_inputs, load_tree, make_demo_source, read_initial_data
+from time_series_lab import ForecastEngine
+
+with closing(make_demo_source()) as source:
+    _, modes = load_leaf_inputs(source, load_tree(source))
+    histories, known_actuals, vintages = read_initial_data(source, modes)
+
+vintages_b_df = pd.DataFrame([
+    {"as_of": row.as_of, "target": row.target, "value": row.value}
+    for row in vintages if row.input_name == "b"
+])
+b_futuro = (
+    vintages_b_df.loc[vintages_b_df["target"] > CUTOFF]
+    .sort_values("as_of")
+    .drop_duplicates("target", keep="last")
+    .set_index("target")["value"]
+)
+calendario_b = pd.concat([known_actuals["b"], b_futuro]).sort_index()
+engine = ForecastEngine(repository=MemoryRepository())
+a = engine.variable("a", histories["a"], mode="forecast")
 b = engine.variable("b", calendario_b, mode="known", vintages=vintages_b_df)
-c = engine.variable("c", hist_c, mode="forecast")
-d = engine.variable("d", hist_d, mode="forecast")
+c = engine.variable("c", histories["c"], mode="forecast")
+d = engine.variable("d", histories["d"], mode="forecast")
 
 def custo(a, b, c, d):
     return a * b * c + d
