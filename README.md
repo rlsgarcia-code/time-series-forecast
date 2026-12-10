@@ -75,6 +75,12 @@ a distribuição da folha, o PIT, os detectores sequenciais e o critério de sel
 O desenho das tabelas mostra como cada folha chega às suas séries de entrada e como o
 motor vincula os modelos, as previsões e os fechamentos. [Relacionamentos dos bancos](docs/relacionamentos_banco.md)
 
+Quando a origem reenvia a base completa, use `MonthlyWorkflow.reload_history()` para
+registrar um lote, incorporar correções retroativas e fechar até uma competência nova.
+`get_actuals_as_of()` recupera os realizados disponíveis em uma data. `score_revised_month()`
+mede o efeito da revisão contra a previsão arquivada para aquele mês e preserva os alertas operacionais.
+[Recarga completa e revisão retroativa](docs/sqlite_e_fechamento_mensal.md#recarga-completa-e-revisão-retroativa)
+
 ```sh
 uv run python examples/sqlite_monthly.py /tmp/time-series-budget-demo.sqlite3
 ```

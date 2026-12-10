@@ -269,3 +269,207 @@ def test_simultaneous_duplicate_closings_commit_once(workflow_setup):
     assert first["idempotent_replay"] != second["idempotent_replay"]
     with open_engine(path) as engine:
         assert engine.get_series("budget/a").revision == 1
+
+
+def reload_data(app, *, next_month=None, actuals=None, b=None):
+    snapshot = app.get_actuals_as_of("budget")
+    known = {"b": snapshot.pop("b")}
+    if next_month is not None:
+        for name, value in (actuals | {"b": b}).items():
+            (known if name == "b" else snapshot)[name].loc[next_month] = value
+    return {"histories": snapshot, "known_actuals": known}
+
+
+def test_reload_with_new_month_and_later_revised_scores(workflow_setup):
+    path, dates, b, actuals, initial, *_ = workflow_setup
+    month = dates[57]
+    release = month + pd.Timedelta(days=2)
+    vintages = (KnownVintage("b", dates[81], month, b.iloc[81]),)
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        payload = reload_data(app, next_month=month, actuals=actuals[0], b=b.iloc[57])
+        payload["histories"]["d"].iloc[0] += 2
+        batch = app.reload_history("budget", batch_id="first", available_at=release, vintages=vintages, **payload)
+        assert batch["cutoff"] == batch["closed_month"] == month
+        assert batch["retroactive"] and batch["republished"]
+        assert not batch["calendar_changed"] and batch["vintages_added"] == 1
+        assert batch["previous_forecast_id"] == initial.forecast_id
+        assert len(batch["changes"]) == 5
+        assert batch["series_revisions"]["d"]["new_revision"] == 1
+        original = app.get_closing("budget", month)
+        assert original["forecast_id"] == batch["forecast_id"]
+        assert all(s["ewma"]["sequence"] == 1 for s in original["scores"])
+        assert app.close_month("budget", month, actuals[0], {"b": b.iloc[57]}, vintages=vintages)["idempotent_replay"]
+        before = app.get_actuals_as_of("budget", release - pd.Timedelta(minutes=1))
+        assert before["d"].iloc[0] == pytest.approx(payload["histories"]["d"].iloc[0] - 2)
+        assert month not in before["d"]
+        with pytest.raises(ValidationError, match="indisponível"):
+            app.score_revised_month("budget", month, available_at=release - pd.Timedelta(minutes=1))
+
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        prior = app.get_latest_forecast("budget")
+        checkpoints = engine.repository._records("SELECT payload FROM detector_checkpoints ORDER BY node_id")
+        revision = reload_data(app)
+        revised_b = b.iloc[57] + .5
+        revision["known_actuals"]["b"].loc[month] = revised_b
+        result = app.reload_history("budget", batch_id="correct-b", available_at=release + pd.Timedelta(days=1),
+                                    **revision)
+        assert result["republished"] and result["closed_month"] is None and result["series_revisions"] == {}
+        latest = app.get_latest_forecast("budget")
+        assert latest.forecast_id != prior.forecast_id
+        assert latest.targets.equals(prior.targets)
+        assert latest.selected_model_runs == prior.selected_model_runs
+        np.testing.assert_array_equal(latest.paths["total"], latest.paths["y"] + latest.paths["w"])
+        assert app.get_closing("budget", month) == original
+        old_tree = latest.metadata["hierarchy_id"]
+        score = next(s for s in app.score_revised_month("budget", month)["scores"] if s["node_id"] == "y")
+        expected = actuals[0]["a"] * revised_b * actuals[0]["c"] + actuals[0]["d"]
+        assert score["revised_actual"] == expected
+        assert score["revised_pit"] == np.mean(initial.paths["y"][:, 0] <= expected)
+        as_closed = app.score_revised_month("budget", month, available_at=release)
+        assert all(s["revised_z"] == s["original_z"] for s in as_closed["scores"])
+        assert engine.repository._records("SELECT payload FROM detector_checkpoints ORDER BY node_id") == checkpoints
+        app.activate_hierarchy("budget", tree("2"))
+        assert app.score_revised_month("budget", month)["hierarchy_id"] == old_tree
+        assert app.get_reload("budget", "first") == batch
+        assert app.reload_history("budget", batch_id="first", available_at=release, vintages=vintages,
+                                  **payload) == {**batch, "idempotent_replay": True}
+        payload["histories"]["d"].iloc[0] += 1
+        with pytest.raises(RepositoryConflictError, match="outro conteúdo"):
+            app.reload_history("budget", batch_id="first", available_at=release, vintages=vintages, **payload)
+
+
+def test_reload_noop_validation_atomicity_and_calendar_editions(workflow_setup, monkeypatch):
+    path, dates, b, actuals, initial, *_ = workflow_setup
+    cutoff = dates[56]
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        same = reload_data(app)
+        empty = app.reload_history("budget", batch_id="noop", available_at=cutoff, **same)
+        assert empty["changes"] == ()
+        assert not empty["republished"] and empty["forecast_id"] == initial.forecast_id
+        payload = reload_data(app, next_month=dates[57], actuals=actuals[0], b=b.iloc[57])
+        vintage = (KnownVintage("b", dates[81], dates[57], b.iloc[81]),)
+        with monkeypatch.context() as patch:
+            def fail(*args, **kwargs):
+                raise RuntimeError("falha antes da publicação")
+            patch.setattr(app, "_emit", fail)
+            with pytest.raises(RuntimeError, match="publicação"):
+                app.reload_history("budget", batch_id="advance", available_at=dates[57],
+                                   vintages=vintage, **payload)
+        assert app.get_reload("budget", "advance") is None
+        assert app.get_closing("budget", dates[57]) is None
+        assert app.get_latest_forecast("budget").forecast_id == initial.forecast_id
+        assert engine.get_series("budget/a").revision == 0
+        assert engine.repository._sql("SELECT count(*) FROM detector_checkpoints").fetchone()[0] == 0
+
+        for bad, error in [(same["histories"]["a"].iloc[1:], "remover"),
+                           (same["histories"]["a"].drop(dates[1]), "lacunas"),
+                           (same["histories"]["a"].sort_index(ascending=False), "crescentes"),
+                           (same["histories"]["a"].tz_localize(None), "fuso"),
+                           (same["histories"]["a"].where(lambda x: x < x.max()), "finitos")]:
+            with pytest.raises(ValidationError, match=error):
+                app.reload_history("budget", batch_id="invalid", available_at=cutoff,
+                                   histories={**same["histories"], "a": bad}, known_actuals=same["known_actuals"])
+        with pytest.raises(ValidationError, match="próximo mês"):
+            for name, series in (payload["histories"] | payload["known_actuals"]).items():
+                series.loc[dates[58]] = actuals[1].get(name, b.iloc[58])
+            app.reload_history("budget", batch_id="skip", available_at=dates[58], **payload)
+
+        release = cutoff + pd.Timedelta(days=1)
+        planned = KnownVintage("b", dates[57], release, b.iloc[57] + .2)
+        calendar = app.reload_history("budget", batch_id="calendar", available_at=release, vintages=(planned,), **same)
+        assert calendar["changes"] == () and calendar["calendar_changed"] and calendar["republished"]
+        assert app.get_latest_forecast("budget").selected_model_runs == initial.selected_model_runs
+        with pytest.raises(ValidationError, match="última carga"):
+            app.reload_history("budget", batch_id="earlier", available_at=cutoff, **same)
+        with pytest.raises(ValidationError, match="após"):
+            future = KnownVintage("b", dates[57], release + pd.Timedelta(minutes=1), 2.)
+            app.reload_history("budget", batch_id="future", available_at=release, vintages=(future,), **same)
+
+        same["histories"]["a"].iloc[-1] += 1
+        changed = app.reload_history("budget", batch_id="correct-a", available_at=release, **same)
+        assert set(changed["series_revisions"]) == {"a"}
+        latest = app.get_latest_forecast("budget")
+        assert latest.selected_model_runs["a"] != initial.selected_model_runs["a"]
+        assert latest.selected_model_runs["d"] == initial.selected_model_runs["d"]
+        assert app.get_actuals_as_of("budget", release)["a"].iloc[-1] == same["histories"]["a"].iloc[-1]
+
+
+def test_reload_invalidates_pending_reviews_and_labels_corrected_backtest(workflow_setup):
+    path, dates, _, _, initial, *_ = workflow_setup
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        old = app.review_models("budget")
+        assert not old["exploratory"]
+        payload = reload_data(app)
+        payload["known_actuals"]["b"].iloc[8] += .2
+        app.reload_history("budget", batch_id="correct-for-review", available_at=dates[56], **payload)
+        assert app.get_latest_forecast("budget").metadata["selection_run_id"] == initial.composition_run_id
+        new = app.review_models("budget")
+        assert new["review_id"] != old["review_id"] and new["exploratory"]
+        assert new["evaluation_basis"] == "revised_snapshot"
+        assert not engine.get_composition_run(new["challenger_id"]).causal
+        with pytest.raises(RepositoryConflictError, match="obsoleta"):
+            app.approve_selection("budget", old["review_id"], analyst="Ana", rationale="Teste",
+                                  long_horizon_adequate=True)
+        with pytest.raises(ValidationError, match="exploratória"):
+            app.approve_selection("budget", new["review_id"], analyst="Ana", rationale="Teste",
+                                  long_horizon_adequate=True)
+
+
+def test_migration_seeds_only_current_snapshot_and_keeps_original_closing(workflow_setup):
+    path, dates, b, actuals, *_ = workflow_setup
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        closing = app.close_month("budget", dates[57], actuals[0], {"b": b.iloc[57]},
+                                  vintages=(KnownVintage("b", dates[81], dates[57], b.iloc[81]),))
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            DROP TABLE batch_series_revisions;
+            DROP TABLE actual_versions;
+            DROP TABLE source_batches;
+            PRAGMA user_version=1;
+        """)
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        assert engine.repository._sql("PRAGMA user_version").fetchone()[0] == 2
+        assert engine.repository._sql("PRAGMA foreign_key_check").fetchall() == []
+        baseline = app.get_reload("budget", "__migration__")
+        assert baseline["cutoff"] == dates[57]
+        with pytest.raises(ValidationError, match="indisponível"):
+            app.get_actuals_as_of("budget", baseline["available_at"] - pd.Timedelta(seconds=1))
+        assert app.get_actuals_as_of("budget", baseline["available_at"])["b"].iloc[-1] == b.iloc[57]
+        assert app.get_closing("budget", dates[57]) == closing
+        revised = app.score_revised_month("budget", dates[57])
+        assert all(score["original_z"] == score["revised_z"] for score in revised["scores"])
+        later = app.reload_history("budget", batch_id="post-migration", available_at=baseline["available_at"],
+                                   **reload_data(app))
+        assert not later["republished"]
+
+
+def test_simultaneous_reloads_and_retry_after_next_closing(workflow_setup):
+    path, dates, b, actuals, _, *_ = workflow_setup
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        data = reload_data(app, next_month=dates[57], actuals=actuals[0], b=b.iloc[57])
+
+    def run_batch():
+        with open_engine(path) as engine:
+            app = MonthlyWorkflow(engine, formulas=FORMULAS)
+            return app.reload_history("budget", batch_id="first", available_at=dates[57],
+                                      vintages=(KnownVintage("b", dates[81], dates[57], b.iloc[81]),), **data)
+
+    with ThreadPoolExecutor(2) as pool:
+        first, second = list(pool.map(lambda _: run_batch(), range(2)))
+    assert first["forecast_id"] == second["forecast_id"]
+    assert first["idempotent_replay"] != second["idempotent_replay"]
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        closed = app.close_month("budget", dates[58], actuals[1], {"b": b.iloc[58]},
+                                 vintages=(KnownVintage("b", dates[82], dates[58], b.iloc[82]),))
+        assert all(score["ewma"]["sequence"] == 2 for score in closed["scores"])
+        assert engine.get_series("budget/a").revision == 2
+    replay = run_batch()
+    assert replay["idempotent_replay"] and replay["forecast_id"] == first["forecast_id"]

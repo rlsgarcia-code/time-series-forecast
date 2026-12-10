@@ -9,11 +9,11 @@ import pandas as pd
 
 from ._sqlite_codec import pack, unpack
 from .composition import ComposedForecast
-from .contracts import CycleResult, RepositoryConflictError, ValidationError
+from .contracts import CycleResult, RepositoryConflictError, ValidationError, utc_now
 from .engine import ForecastEngine
 
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _SCHEMA = """
 CREATE TABLE series (id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
     FOREIGN KEY(id, revision) REFERENCES series_revisions(series_id, revision)
@@ -107,6 +107,27 @@ CREATE TABLE selection_approvals (
     review_id TEXT PRIMARY KEY REFERENCES model_reviews(id), payload BLOB NOT NULL);
 """
 
+_RELOAD_SCHEMA = """
+CREATE TABLE source_batches (
+    sequence INTEGER PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES workflows(id),
+    batch_id TEXT NOT NULL, available_at TEXT NOT NULL, cutoff TEXT NOT NULL,
+    request_hash TEXT NOT NULL, forecast_id TEXT NOT NULL REFERENCES composed_forecasts(id),
+    payload BLOB NOT NULL, UNIQUE(workflow_id, batch_id));
+CREATE INDEX batches_by_availability ON source_batches(workflow_id, available_at, sequence);
+CREATE TABLE actual_versions (
+    workflow_id TEXT NOT NULL, input_name TEXT NOT NULL, target TEXT NOT NULL,
+    batch_id TEXT NOT NULL, value REAL NOT NULL,
+    PRIMARY KEY(workflow_id, input_name, target, batch_id),
+    FOREIGN KEY(workflow_id, batch_id) REFERENCES source_batches(workflow_id, batch_id));
+CREATE TABLE batch_series_revisions (
+    workflow_id TEXT NOT NULL, batch_id TEXT NOT NULL, series_id TEXT NOT NULL,
+    previous_revision INTEGER, new_revision INTEGER NOT NULL,
+    PRIMARY KEY(workflow_id, batch_id, series_id),
+    FOREIGN KEY(workflow_id, batch_id) REFERENCES source_batches(workflow_id, batch_id),
+    FOREIGN KEY(series_id, previous_revision) REFERENCES series_revisions(series_id, revision),
+    FOREIGN KEY(series_id, new_revision) REFERENCES series_revisions(series_id, revision));
+"""
+
 
 def _timestamp_key(value):
     return pd.Timestamp(value).tz_convert("UTC").isoformat(timespec="nanoseconds")
@@ -126,13 +147,15 @@ class SQLiteRepository:
                 self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute("PRAGMA synchronous=FULL")
             version = self._schema_version()
-            if version == 0:
+            if version < _SCHEMA_VERSION:
                 with self.transaction():
                     version = self._schema_version()
                     if version == 0:
-                        for statement in _SCHEMA.split(";"):
-                            if statement.strip():
-                                self._connection.execute(statement)
+                        self._create_tables(_SCHEMA)
+                    if version < 2:
+                        self._create_tables(_RELOAD_SCHEMA)
+                        if version == 1:
+                            self._seed_legacy_batches()
                         self._connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
         except BaseException:
             self.close()
@@ -140,9 +163,51 @@ class SQLiteRepository:
 
     def _schema_version(self):
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, _SCHEMA_VERSION):
+        if version not in (0, 1, _SCHEMA_VERSION):
             raise ValidationError(f"versão de banco SQLite incompatível: {version}")
         return version
+
+    def _create_tables(self, ddl):
+        for statement in ddl.split(";"):
+            if statement.strip():
+                self._connection.execute(statement)
+
+    def _seed_legacy_batches(self):
+        migrated_at = pd.Timestamp(utc_now())
+        for state in self._records("SELECT payload FROM workflows"):
+            workflow_id = state["workflow_id"]
+            values, revisions = [], []
+            for name, series_id in state["series"].items():
+                series = self.get_series(series_id)
+                values.extend((name, t, float(v)) for t, v in zip(series.timestamps, series.values))
+                revisions.append((series_id, None, series.revision))
+            values.extend(self._records(
+                "SELECT payload FROM known_actuals WHERE workflow_id=?", workflow_id,
+            ))
+            self._save_source_batch({
+                "workflow_id": workflow_id, "batch_id": "__migration__",
+                "available_at": max(migrated_at, state["cutoff"]), "cutoff": state["cutoff"],
+                "kind": "migration", "request_hash": "legacy-snapshot",
+                "forecast_id": state["forecast_id"],
+            }, values, revisions)
+
+    def _save_source_batch(self, batch, values, revisions):
+        workflow_id, batch_id = batch["workflow_id"], batch["batch_id"]
+        self._sql(
+            "INSERT INTO source_batches "
+            "(workflow_id, batch_id, available_at, cutoff, request_hash, forecast_id, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            workflow_id, batch_id, _timestamp_key(batch["available_at"]),
+            _timestamp_key(batch["cutoff"]), batch["request_hash"], batch["forecast_id"], pack(batch),
+        )
+        self._connection.executemany(
+            "INSERT INTO actual_versions VALUES (?, ?, ?, ?, ?)",
+            ((workflow_id, name, _timestamp_key(target), batch_id, value) for name, target, value in values),
+        )
+        self._connection.executemany(
+            "INSERT INTO batch_series_revisions VALUES (?, ?, ?, ?, ?)",
+            ((workflow_id, batch_id, series_id, old, new) for series_id, old, new in revisions),
+        )
 
     def close(self):
         self._connection.close()

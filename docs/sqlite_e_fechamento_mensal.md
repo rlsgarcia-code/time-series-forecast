@@ -159,6 +159,144 @@ especificações, publica uma previsão no corte corrente e reinicia os detector
 e árvores anteriores continuam acessíveis por ID. Um conjunto diferente de entradas exige
 um novo workflow.
 
+## Recarga completa e revisão retroativa
+
+Uma extração mensal pode trazer o próximo realizado e corrigir competências já fechadas.
+Por exemplo, a carga de outubro pode trazer `A[outubro]` pela primeira vez e corrigir
+`D[agosto]`. A competência do valor e a data em que a revisão ficou disponível
+precisam ser registradas separadamente.
+
+`reload_history()` recebe um snapshot completo dos realizados de cada entrada declarada.
+Use `close_month()` quando a origem entregar somente os realizados da competência nova.
+Os dois métodos registram versões no mesmo banco e podem ser usados no mesmo workflow.
+
+### Aplicar um snapshot completo
+
+| Diferença encontrada na carga | Tratamento |
+|---|---|
+| Históricos e calendário iguais | Registrar a chegada da carga e manter a publicação vigente. O reenvio do mesmo lote devolve o resultado anterior. |
+| Apenas o próximo mês | Avaliar o realizado contra a previsão já publicada para esse mês, avançar o corte e emitir os próximos 24 meses. |
+| Apenas correções anteriores | Manter o corte, criar novas revisões das séries afetadas e publicar uma nova edição para os mesmos 24 alvos. |
+| Próximo mês e correções anteriores | Pontuar o novo realizado contra o forecast anterior, incorporar o snapshot completo e emitir os próximos 24 meses a partir do novo corte, na mesma transação. |
+| Calendário muda em um dos 24 alvos | Publicar com os valores conhecidos da nova divulgação e reutilizar os ajustes ainda compatíveis. |
+| Lacuna, exclusão, duplicidade ou mudança de identidade de uma entrada | Reter a carga para validação. Ausência de um mês no arquivo pode indicar uma extração incompleta. |
+
+1. A aplicação percorre as folhas e carrega os históricos por entrada distinta. Cada
+   série deve conter valores finitos e fins de mês ordenados, únicos e sem lacunas, no
+   fuso do workflow. As séries podem ter inícios diferentes e devem terminar no mesmo
+   mês, vigente ou imediatamente seguinte. Para recuperar vários meses, envie snapshots
+   sucessivos, cada um até o seu próprio corte e com os dados disponíveis naquele instante.
+2. O motor compara o snapshot com os valores correntes. `changes` fornece `input_name`,
+   `target`, `previous_value` e `new_value`. Para uma competência inédita,
+   `previous_value` é `None`. `series_revisions` informa as revisões anterior e nova das
+   séries previstas alteradas. A revisão de um realizado conhecido entra no mesmo histórico
+   de versões. Uma nova divulgação de calendário entra em `vintages`.
+3. O motor mantém as especificações e a dependência da seleção aprovada, reajusta os modelos
+   que precisam de novas estimativas e, quando necessário, recompõe os 24 alvos. O calendário
+   usa divulgações disponíveis até `available_at`. Para uma divulgação inédita, `as_of` deve
+   estar entre a disponibilidade do último lote e a do lote recebido, inclusive. O mesmo
+   instante de divulgação para a mesma entrada e alvo exige o mesmo valor.
+4. A carga, os ajustes, a nova previsão e o fechamento eventual são registrados em uma única
+   transação. Informe um `batch_id` estável e um `available_at` com fuso, igual ou posterior ao
+   corte e à última carga. Cargas com o mesmo instante seguem a ordem de aceitação. Reenviar
+   o mesmo ID e conteúdo devolve o resultado gravado com `idempotent_replay=True`. Conteúdo
+   diferente sob o mesmo ID gera conflito.
+
+O exemplo abaixo continua após o primeiro `close_month()` deste guia. A origem corrige
+`d` desse mês. A recarga reemite a projeção no mesmo corte. Em produção, `available_at`
+vem da extração, e o `UPDATE` ilustrativo equivale à revisão recebida do sistema de origem.
+
+```python
+import pandas as pd
+
+valor_anterior = source.execute(
+    "SELECT value FROM actuals WHERE input_name='d' AND month=?", (mes.isoformat(),)
+).fetchone()[0]
+source.execute(
+    "UPDATE actuals SET value=? WHERE input_name='d' AND month=?",
+    (valor_anterior + 0.8, mes.isoformat()),
+)
+source.commit()
+previstas, conhecidos, calendario = read_initial_data(source, modes, mes)
+recebido_em = mes + pd.Timedelta(days=2)
+
+with open_engine(database) as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    carga = workflow.reload_history(
+        WORKFLOW_ID, batch_id=f"extracao-{mes:%Y-%m}-r2", available_at=recebido_em,
+        histories=previstas, known_actuals=conhecidos, vintages=calendario,
+    )
+    print(carga["changes"], carga["previous_forecast_id"], carga["forecast_id"])
+    valores_no_fechamento = workflow.get_actuals_as_of(WORKFLOW_ID, mes)
+    revisado = workflow.score_revised_month(WORKFLOW_ID, mes, available_at=recebido_em)
+    pontuacao = next(s for s in revisado["scores"] if s["output_name"] == "y")
+    print(valores_no_fechamento["d"].loc[mes], pontuacao["original_z"], pontuacao["revised_z"])
+```
+
+### Fechar o próximo mês e corrigir um realizado no mesmo lote
+
+Continue a partir do exemplo anterior. A segunda extração inclui os realizados de novembro
+e corrige o `b` aplicado em outubro. O `b` divulgado para meses futuros continua vindo
+da tabela `calendar`. O snapshot deve incluir todas as entradas até novembro, inclusive
+as que só ganharam o novo mês.
+
+```python
+proximo_mes = mes + pd.offsets.MonthEnd()
+source.execute(
+    "UPDATE actuals SET value=value+0.02 WHERE input_name='b' AND month=?",
+    (mes.isoformat(),),
+)
+source.commit()
+previstas, conhecidos, calendario = read_initial_data(source, modes, proximo_mes)
+id_lote = f"extracao-{proximo_mes:%Y-%m}-r1"
+
+with open_engine(database) as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    publicada = workflow.get_latest_forecast(WORKFLOW_ID)
+    lote = workflow.reload_history(
+        WORKFLOW_ID, batch_id=id_lote, available_at=proximo_mes + pd.Timedelta(days=2),
+        histories=previstas, known_actuals=conhecidos, vintages=calendario,
+    )
+    novembro = workflow.get_closing(WORKFLOW_ID, proximo_mes)
+    assert lote["closed_month"] == proximo_mes and lote["retroactive"]
+    assert novembro["previous_forecast_id"] == publicada.forecast_id
+    assert workflow.get_reload(WORKFLOW_ID, id_lote)["forecast_id"] == novembro["forecast_id"]
+    print(lote["changes"])
+```
+
+O lote tem cinco alterações neste exemplo. Quatro são os primeiros valores de novembro
+para `a`, `b`, `c` e `d`. A quinta é a correção de `b` em outubro. Os detectores processam
+o realizado de novembro uma vez. Para inspecionar o efeito acumulado das correções de `b`
+e `d` em outubro, consulte `score_revised_month(WORKFLOW_ID, mes)` dentro do workflow.
+
+### Consultar o recibo e recuperar versões
+
+`get_reload(workflow_id, batch_id)` devolve o recibo de um lote. O SQLite migra bases
+anteriores na abertura e registra uma versão inicial com os dados correntes, disponível a
+partir do instante da migração ou do corte existente, o que for mais tarde. Workflows novos
+registram a primeira base como disponível no corte inicial. `get_actuals_as_of()` sinaliza
+indisponibilidade se a consulta for anterior à primeira base registrada. Para `close_month()`,
+que recebe apenas a competência, o diário usa o fim do mês ou a última disponibilidade já
+registrada, o que for mais tarde. Use a recarga se a origem informar o instante da entrega.
+
+### Monitoramento e backtest após a revisão
+
+O PIT operacional de um mês usa o realizado recebido naquele fechamento e a
+distribuição que já havia sido publicada para ele. Uma correção posterior fica
+associada a esse mês como **revisão de dado**. Para medir seu efeito, recalcule (Y)
+com os novos realizados e compare-o à **mesma distribuição arquivada**, em uma
+avaliação revisada. `score_revised_month()` faz essa comparação sob demanda, usando a
+árvore e a previsão do fechamento arquivado. Reabra o serviço com as versões históricas
+das fórmulas necessárias. CUSUM e EWMA operacionais avançam uma vez por competência nova.
+
+Para seleção de modelos, uma origem histórica deve receber as versões que já
+estavam disponíveis naquela data. Usar a base corrigida de hoje em todos os cortes
+produz uma avaliação retrospectiva sobre a base atualizada. Uma alteração da base de
+avaliação torna obsoletas as aprovações ainda pendentes. Após uma revisão retroativa,
+`review_models()` identifica seus resultados como exploratórios e `approve_selection()`
+bloqueia a promoção. A seleção com reconstrução de dados por origem fica para uma próxima etapa.
+[Relacionamentos e histórico de cargas](relacionamentos_banco.md#3-cargas-com-revisões-retroativas)
+
 ## Revisar e aprovar a seleção
 
 `review_models()` compara a combinação vigente e alternativas nas mesmas origens e versões do

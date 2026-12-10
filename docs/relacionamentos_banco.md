@@ -77,7 +77,7 @@ total
 | Workflow → séries previstas | 1 para várias | `workflow_series` tem chave `(workflow_id, input_name)`. `series_id` referencia `series.id` e é único no cadastro de workflows. Com uma `pd.Series`, a API gera um ID como `budget-demo/d`. |
 | Série prevista → revisões | 1 para várias | `series_revisions` tem chave `(series_id, revision)`. `series.revision` aponta para a revisão corrente. Cada revisão guarda um snapshot do histórico. |
 | Revisão da série → ajustes | 1 para vários possíveis | Cada `model_runs` referencia `(series_id, revision)`. Assim o modelo mantém o vínculo com o histórico usado no ajuste. |
-| Workflow → realizados e divulgações conhecidas | 1 para vários | `known_actuals` tem chave `(workflow_id, input_name, target)`. `known_vintages` acrescenta `as_of` à chave. |
+| Workflow → realizados e divulgações conhecidas | 1 para vários | `known_actuals` guarda o realizado corrente pela chave `(workflow_id, input_name, target)`. `known_vintages` acrescenta `as_of` à chave e guarda as versões divulgadas do calendário. |
 | Composição → modelos ajustados | 1 por variável prevista na composição | `composition_models` tem chave `(composition_id, variable)`. Seu `run_id` referencia `model_runs.id`. `workflows.champion_id` aponta para a seleção vigente. |
 
 O registro da versão da árvore inclui os identificadores e as versões das fórmulas. O
@@ -109,3 +109,29 @@ Os vínculos de linhagem no cabeçalho e o nome da saída são interpretados pel
 aplicação. As referências materializadas por chaves estrangeiras estão no DDL.
 [DDL do motor](../src/time_series_lab/sqlite_repository.py#L17) ·
 [Montagem do grafo e gravação do fechamento](../src/time_series_lab/monthly_workflow.py)
+
+## 3. Cargas com revisões retroativas
+
+O esquema SQLite v2 preserva os valores recebidos pela recarga completa e pelo
+fechamento incremental. A mesma competência pode aparecer em várias cargas, com
+valores diferentes.
+
+| Tabela | Chave | Relação |
+|---|---|---|
+| `source_batches` | `sequence` e restrição única `(workflow_id, batch_id)` | Um workflow recebe várias cargas. Cada carga guarda disponibilidade, corte, hash do conteúdo e ID da publicação vigente ao concluir o lote. `sequence` resolve empates de disponibilidade. |
+| `actual_versions` | `(workflow_id, input_name, target, batch_id)` | Uma entrada e competência podem ter versões em várias cargas. Cada versão aponta para a carga que introduziu aquele valor. Vale para entradas previstas e para realizados de entradas conhecidas. |
+| `batch_series_revisions` | `(workflow_id, batch_id, series_id)` | Uma carga pode alterar vários históricos previstos. Cada vínculo registra a revisão de origem e a nova revisão em `series_revisions`. Na base inicial, o vínculo aponta apenas para a revisão registrada. |
+
+`get_actuals_as_of()` filtra as versões cuja carga já estava disponível no instante
+da consulta e seleciona a última por entrada e competência. As versões do calendário
+ficam em `known_vintages` com as datas de divulgação de cada plano. `score_revised_month()`
+reconstrói as pontuações revisadas sob demanda, ligando a árvore e a previsão de
+`monthly_closings` aos realizados selecionados em `actual_versions`.
+
+Uma correção de `D[agosto]`, recebida na carga de outubro, tem dois vínculos
+independentes. O ajuste novo aponta para a revisão que contém o `D[agosto]`
+corrigido. A previsão que havia sido publicada para agosto continua ligada ao
+ajuste e aos dados originais. Pela relação folha–entrada, a mesma revisão de
+`D` alcança `y` e `adjustment` e, por soma, o grupo e o total.
+
+[Protocolo da recarga completa](sqlite_e_fechamento_mensal.md#recarga-completa-e-revisão-retroativa)
