@@ -584,6 +584,7 @@ class ForecastEngine:
         candidate_policy: CandidatePolicy | None = None,
         policy: CompositionPolicy | None = None,
         promote_as: str | None = None,
+        incumbent: Mapping[str, ModelSpec] | None = None,
     ) -> CompositionRun:
         """Seleciona modelos pelas saídas derivadas e congela uma composição auditável."""
 
@@ -594,6 +595,7 @@ class ForecastEngine:
             candidate_policy=candidate_policy,
             policy=policy,
             promote_as=promote_as,
+            incumbent=incumbent,
         )
 
     def compose(

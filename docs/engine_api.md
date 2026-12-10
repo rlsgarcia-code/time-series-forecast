@@ -235,6 +235,9 @@ As implementações são `GaussianDistribution`, `GaussianMixtureDistribution` e
 `EmpiricalDistribution`. `sample()` devolve matriz `(n_paths, horizon)` e conserva a dependência
 temporal usada no risco de trajetória.
 
+As equações e os sorteios de cada adaptador estão no
+[guia de simulação por modelo](simulacao_modelos.md).
+
 ## 7. Backtest, seleção e promoção
 
 `backtest()` usa rolling-origin. Cada candidato recebe exatamente o histórico anterior à origem;
@@ -311,6 +314,13 @@ registrada como `observation_unscored` e não alimenta os detectores.
 Alertas e recomendações de retreino são eventos. O motor não envia e-mail, webhook ou comando de
 intervenção.
 
+O ciclo de um mês novo e a interpretação dos sinais estão no
+[Notebook 17](../notebooks/17_novos_dados_desvios.ipynb) e em
+[`taxonomia_desvios_forecast.md`](taxonomia_desvios_forecast.md).
+
+O [protocolo de fechamento mensal](protocolo_forecast_mensal.md) mostra como implementar a
+pontuação, o reajuste e a revisão de modelos para uma composição com horizonte de 24 meses.
+
 ## 10. Contrato de persistência
 
 `EngineRepository` define operações para:
@@ -319,12 +329,18 @@ intervenção.
 - snapshots de modelos e aliases;
 - forecasts e marcação dos alvos avaliados;
 - sessões/checkpoints de monitoramento;
-- eventos e resultados idempotentes de ciclo.
+- eventos e resultados idempotentes de ciclo;
 - execuções, aliases e forecasts de composição sem a árvore da fórmula privada.
 
-O repositório deve garantir atomicidade por série. Snapshots contêm estruturas versionáveis e
-arrays, sem exigir `pickle`. A implementação pode usar PostgreSQL, object storage, SQLite ou os
-serviços da aplicação, desde que preserve o contrato.
+`SQLiteRepository` implementa esse contrato, com revisões consultáveis, forecast por alvo,
+transações e backup consistente. Abra-o com `open_engine("forecast.sqlite3")` ou injete
+um repositório próprio em `ForecastEngine(repository=...)`. Snapshots armazenam estrutura
+versionada e arrays numéricos sem pickle.
+
+`MonthlyWorkflow` usa SQLite para coordenar o fechamento composto em uma transação.
+A aplicação fornece os históricos, a árvore de negócio e as funções Python das folhas.
+O serviço publica a previsão, pontua os realizados, restaura os detectores e registra a
+revisão e a aprovação de modelos. [Guia de integração](sqlite_e_fechamento_mensal.md)
 
 ## 11. Extensão
 

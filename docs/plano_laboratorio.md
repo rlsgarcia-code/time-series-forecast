@@ -52,6 +52,7 @@ O laboratório não será apenas uma coleção de notebooks. Ao final, o reposit
 | 14 | Ciclo completo do usuário | Como levar uma `pandas.Series` por todo o motor? | caracterização, candidatos, seleção, risco e monitoramento guiados | concluído |
 | 15 | Composição probabilística de variáveis | Como obter a distribuição de $Y=g(X_1,X_2,X_3)$? | objetos de baixo nível, marginais, cópula, broadcast e distribuição empírica | concluído |
 | 16 | Hierarquia de expressões do usuário | Como agregar folhas $g(X_1,\ldots,X_p)$ em grupos e total? | entradas primitivas, fórmulas privadas, dependência, somas e risco | concluído |
+| 17 | Novos realizados e desvios | O que fazer quando chega o mês seguinte completo? | fixed-origin, replay prequential, taxonomia, multiplicidade e challenger | concluído |
 
 O plano de cada notebook é refinado e documentado em `docs/plano_notebook_XX.md` antes de sua
 implementação. A ordem pode ser ajustada com base no aprendizado, mas mudanças devem ser
@@ -113,14 +114,14 @@ vazamento temporal.
 
 ## Evidência de conclusão
 
-- notebooks e planos específicos versionados para toda a trilha 01–16;
+- notebooks e planos específicos versionados para toda a trilha 01–17;
 - funções matemáticas centrais explícitas em cada notebook;
 - geradores reproduzíveis em `scripts/build_notebook_XX.py`;
 - biblioteca reutilizável para processos, estimação, volatilidade, backtesting e artefatos;
 - validação automatizada de cada notebook em kernel limpo;
 - suíte de testes cobrindo invariantes numéricas, contratos e estrutura;
-- Notebook 14 demonstrando o fluxo univariado guiado e Notebook 15 demonstrando composição
-  probabilística, dependência residual e coerência hierárquica.
+- Notebook 14 demonstrando o fluxo univariado guiado, Notebook 15 demonstrando composição
+  probabilística e Notebook 17 fechando o ciclo com novos realizados e diagnóstico de desvios.
 
 O Notebook 08 permanece como integração do primeiro ciclo; ele não substitui os capítulos de
 Kalman, regimes, change-point ou detecção sequencial.

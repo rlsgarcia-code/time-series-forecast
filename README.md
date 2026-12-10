@@ -3,42 +3,143 @@
 Laboratório e motor Python, em português, para caracterização de séries temporais, comparação de
 modelos, forecasting probabilístico, simulação, avaliação de risco e monitoramento sequencial.
 
-O projeto combina duas entregas:
+## 1. API de alto nível para aplicações
 
-- uma biblioteca importável, centrada em `ForecastEngine`;
-- 16 notebooks que apresentam a formulação matemática e validam cada componente passo a passo.
+Use `MonthlyWorkflow` para operar uma previsão hierárquica que avança um mês por vez.
+A aplicação fornece as séries, o calendário conhecido, as fórmulas das folhas e a árvore.
+`open_engine("forecast.sqlite3")` abre a base que preserva previsões, versões da árvore,
+fechamentos e decisões de seleção entre reinícios.
 
-## Fluxo completo
+| Quando | Operação | O que acontece |
+|---|---|---|
+| Implantação | `start_workflow()` | Valida históricos e calendário, faz o backtest das combinações e publica os próximos **24 meses** para folhas, grupos e total. |
+| A cada mês fechado | `close_month()` | Calcula os realizados das folhas e dos agregados e os compara com a **previsão de um mês à frente já publicada**. Atualiza PIT, CUSUM e EWMA, incorpora os dados, reajusta os parâmetros das mesmas especificações e publica uma nova janela de 24 meses. |
+| Consulta e auditoria | `get_latest_forecast()`, `get_closing()`, `get_hierarchy()` | Recupera distribuições, sinais e a versão da árvore usada no fechamento. O mesmo lote reenviado retorna o resultado gravado. |
+| Fim do trimestre ou desvio persistente | `review_models()` | Compara a combinação vigente e as alternativas nas mesmas origens e vintages. Retorna CRPS, cobertura e número de avaliações por horizonte. A aplicação decide quando disparar a revisão. |
+| Troca aprovada | `approve_selection()` | Registra a decisão do analista e usa a combinação aprovada na próxima emissão. A previsão anterior continua disponível pelo seu ID. |
 
-```text
-série temporal
-    ↓
-validação do contrato temporal
-    ↓
-caracterização e geração de evidências
-    ↓
-CandidatePolicy: inclusão/exclusão explicável dos modelos candidatos
-    ↓
-backtest rolling-origin sem vazamento
-    ↓
-guardrail de cobertura + seleção por CRPS
-    ↓
-ajuste no histórico completo e promoção
-    ↓
-diagnóstico residual
-    ↓
-forecast probabilístico e simulação de trajetórias
-    ↓
-risco de limite / tempo até evento
-    ↓
-monitoramento prequential com anomalia, CUSUM e EWMA
+Por exemplo, para a folha $Y=A\cdot B\cdot C+D$, os realizados de $A$, $C$ e $D$ atualizam
+as séries previstas. O $B$ realizado entra no cálculo de $Y$ naquele mês. As versões divulgadas
+do calendário de $B$ entram na projeção seguinte.
+
+```python
+from time_series_lab import MonthlyWorkflow, open_engine
+
+# Workflow já inicializado. mes e os realizados vêm do lote recebido.
+with open_engine("forecast.sqlite3") as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    fechamento = workflow.close_month(
+        "budget", mes,
+        {"a": a_real, "c": c_real, "d": d_real},
+        {"b": b_real},
+        vintages=novas_versoes_b,
+    )
+    nova = workflow.get_latest_forecast("budget")
+    curva_total = nova.distributions["total"].mean
+    sinais = {linha["output_name"]: linha["signals"] for linha in fechamento["scores"]}
 ```
 
-Não existe uma escolha automática baseada apenas na aparência da série. A caracterização orienta
-quais candidatos devem ser comparados, mas a decisão operacional é baseada em desempenho fora da
-amostra.
+O guia detalha a inicialização, o fechamento, as consultas e a aprovação com código. Também deriva
+a distribuição da folha, o PIT, os detectores sequenciais e o critério de seleção por CRPS.
+[Guia da API mensal e formulação matemática](docs/sqlite_e_fechamento_mensal.md)
 
-## 1. Contrato de entrada
+```sh
+uv run python examples/sqlite_monthly.py /tmp/time-series-budget-demo.sqlite3
+```
+
+## 2. API de baixo nível para fórmulas e árvores próprias
+
+Use `ForecastEngine` para montar diretamente as expressões com `ForecastVariable` e definir
+quais saídas entram na seleção e na previsão. Uma **entrada** é uma série prevista, um
+calendário conhecido, uma constante ou um cenário. Uma **folha da árvore** é o resultado de uma função
+dessas entradas. Cada série prevista recebe seu modelo marginal. A distribuição da folha
+surge ao aplicar sua função aos caminhos conjuntos dessas séries.
+
+### Definir a operação da folha
+
+Neste exemplo, $A$, $C$ e $D$ variam entre caminhos. $B$ pode variar por mês e tem o mesmo valor
+em todos os caminhos daquele mês. Para o caminho $s$ e o horizonte $h$, o motor avalia
+$Y_h^{(s)}=A_h^{(s)}B_hC_h^{(s)}+D_h^{(s)}$. A coluna com todos os $Y_h^{(s)}$ é a
+distribuição empírica da folha para aquele mês. Assim, a multiplicação incorpora a dependência
+entre $A$ e $C$, inclusive sua contribuição para a média do produto.
+
+```python
+# engine é um ForecastEngine. calendario_b contém o passado realizado e o futuro
+# conhecido no corte. vintages_b_df tem as colunas as_of, target e value.
+a = engine.variable("a", hist_a, mode="forecast")
+b = engine.variable("b", calendario_b, mode="known", vintages=vintages_b_df)
+c = engine.variable("c", hist_c, mode="forecast")
+d = engine.variable("d", hist_d, mode="forecast")
+
+def custo(a, b, c, d):
+    return a * b * c + d
+
+y = custo(a, b, c, d)        # operadores constroem a expressão
+ajuste = 0.2 * d
+```
+
+Para uma função NumPy própria, registre a operação como
+`engine.transform("custo", custo, a, b, c, d, version="1")`. A função recebe matrizes com
+eixos `(caminhos, horizonte)` e deve devolver uma matriz finita com os mesmos eixos.
+Incremente a versão quando mudar a implementação. A função fica no código da aplicação.
+
+### Conectar as folhas aos grupos e ao total
+
+Cada grupo soma as saídas de seus filhos. O total soma os grupos. A regra vale em cada
+posição da matriz, com as mesmas trajetórias compartilhadas em todas as saídas.
+
+```python
+import numpy as np
+from time_series_lab import BacktestConfig, CandidatePolicy, CompositionPolicy
+
+servico = 0.1 * a * c
+grupo_operacao = y + ajuste
+grupo_servicos = servico    # grupo com um único filho
+total = grupo_operacao + grupo_servicos
+outputs = {
+    "y": y,
+    "adjustment": ajuste,
+    "service": servico,
+    "operations": grupo_operacao,
+    "services": grupo_servicos,
+    "total": total,
+}
+
+run = engine.backtest_expression(
+    outputs,
+    backtest=BacktestConfig(initial_train_size=30, horizon=24, step=1),
+    candidate_policy=CandidatePolicy(),
+    policy=CompositionPolicy(preselect_top_k=2, max_combinations=32, coverage_range=None),
+)
+previsao = engine.compose(outputs, model_ref=run, horizon=24, n_paths=5_000, seed=42)
+
+np.testing.assert_array_equal(
+    previsao.paths["operations"], previsao.paths["y"] + previsao.paths["adjustment"],
+)
+np.testing.assert_array_equal(
+    previsao.paths["total"], previsao.paths["operations"] + previsao.paths["services"],
+)
+faixa_total = previsao.distributions["total"].quantile([0.025, 0.975])
+```
+
+O motor reutiliza os mesmos caminhos de $D$ na folha `y` e na folha `adjustment`. A soma
+dessas duas folhas preserva essa dependência. Quantis e risco são calculados sobre os caminhos
+do total depois da soma. No baixo nível, os vínculos são as somas no código e as chaves de
+`outputs` dão nomes às saídas. No alto nível, cada `HierarchyNode` declara seu `parent_id`,
+e `MonthlyWorkflow` monta as somas e guarda a versão da árvore.
+
+`CandidatePolicy` propõe modelos por série de entrada. `CompositionPolicy` controla quantos
+combinar, como estimar a dependência e quais saídas pesam na seleção. `backtest_expression()`
+devolve um `CompositionRun` com a seleção, as métricas e a dependência estimada.
+`compose()` aplica esse resultado para simular as saídas.
+[Referência técnica da composição](docs/composition_mechanics.md) ·
+[Método estatístico](docs/metodo_composicao_probabilistica.md) ·
+[Notebook 15 — da função à distribuição](notebooks/15_composicao_probabilistica_hierarquica.ipynb) ·
+[Notebook 16 — das folhas à árvore](notebooks/16_ciclo_hierarquico_dict.ipynb)
+
+## 3. Referência do motor univariado
+
+### Contrato de entrada
 
 Cada modelo marginal trabalha com uma série univariada. A camada de composição pode combinar
 várias dessas distribuições sem transformá-las em um modelo multivariado. `TimeSeries` exige:
@@ -70,7 +171,7 @@ série incrementa sua `revision`, e um modelo ajustado em revisão anterior é c
 Critério implementado em [`TimeSeries`](src/time_series_lab/contracts.py) e aplicado por
 [`ForecastEngine.register_series()`](src/time_series_lab/engine.py).
 
-## 2. Como a série é caracterizada
+### Como a série é caracterizada
 
 ```python
 profile = engine.characterize("demanda", max_lag=24)
@@ -90,7 +191,7 @@ figure = engine.plot_characterization("demanda", max_lag=24)
 - Jarque–Bera para forma da distribuição;
 - redução de custo produzida por uma possível quebra de média.
 
-### Regras que geram as sugestões
+#### Regras que geram as sugestões
 
 | Evidência | Regra atual | Famílias favorecidas |
 |---|---|---|
@@ -109,7 +210,7 @@ principalmente nos Notebooks [03](notebooks/03_arp_maq_arma.ipynb),
 [04](notebooks/04_nao_estacionariedade_arima.ipynb),
 [06](notebooks/06_arch_garch.ipynb) e [11](notebooks/11_change_point.ipynb).
 
-### Política explicável de candidatos
+#### Política explicável de candidatos
 
 `CandidatePolicy` transforma a caracterização em um conjunto **limitado de hipóteses para
 backtest**, sem declarar um vencedor:
@@ -143,7 +244,7 @@ Abaixo de 80, uma inclusão é marcada explicitamente como hipótese exploratór
 Caracterização e política apenas definem **quem compete**. O vencedor continua sendo determinado
 por rolling-origin, guardrails de cobertura e CRPS.
 
-## 3. Modelos disponíveis
+### Modelos disponíveis
 
 O motor avalia somente os objetos fornecidos em `candidates`, sejam eles declarados manualmente ou
 produzidos por `CandidatePolicy`. Três ordens ARIMA diferentes são três candidatos distintos.
@@ -168,7 +269,7 @@ ARIMASpec(order=(1, 1, 1))  # ARIMA(1,1,1)
 As especificações públicas estão em [`contracts.py`](src/time_series_lab/contracts.py) e suas
 implementações em [`adapters.py`](src/time_series_lab/adapters.py).
 
-## 4. Como os modelos são avaliados
+### Como os modelos são avaliados
 
 `backtest()` usa rolling-origin:
 
@@ -211,7 +312,7 @@ Configuração e algoritmo:
 - [`ForecastEngine.backtest()`](src/time_series_lab/engine.py);
 - Notebook [07 — Backtesting e seleção](notebooks/07_backtesting_selecao.ipynb).
 
-## 5. Critério de escolha do modelo
+### Critério de escolha do modelo
 
 A política padrão é:
 
@@ -257,7 +358,7 @@ métrica exista no relatório.
 O critério está em [`SelectionPolicy`](src/time_series_lab/contracts.py) e
 [`ForecastEngine.select()`](src/time_series_lab/engine.py).
 
-## 6. Diagnóstico depois do ajuste
+### Diagnóstico depois do ajuste
 
 O diagnóstico residual é uma etapa separada da seleção automática atual. Hoje os testes residuais
 geram evidências e visualizações; eles não eliminam candidatos no `select()`.
@@ -297,7 +398,10 @@ pela volatilidade em GARCH e erro frente à mistura preditiva em Markov switchin
 
 Implementação em [`diagnose_residuals()`](src/time_series_lab/diagnostics.py).
 
-## 7. Forecast, simulação e risco
+### Forecast, simulação e risco
+
+Veja as equações, os sorteios e a evolução das trajetórias de cada família no
+[guia de simulação por modelo](docs/simulacao_modelos.md).
 
 Todo forecast registra série, revisão, cutoff, modelo, timestamps-alvo e distribuição. O contrato
 comum oferece:
@@ -340,57 +444,7 @@ risk.first_passage_probability  # primeira passagem por horizonte
 
 O risco de trajetória usa caminhos conjuntos; probabilidades marginais não são somadas.
 
-### 7.1 Composição probabilística e hierárquica
-
-`ForecastVariable` permite combinar séries previstas, conhecidas, constantes e cenários com os
-operadores `+`, `-`, `*`, `/` e potência escalar. Modelos marginais são pré-selecionados pela
-política existente; `backtest_expression()` escolhe a combinação pelo CRPS normalizado das saídas.
-
-```python
-a = engine.variable("a", series_a, mode="forecast")
-b = engine.variable("b", series_b, mode="forecast")
-scale = engine.variable("scale", future_scale, mode="known", vintages=scale_vintages)
-
-leaf_a = scale * a
-leaf_b = b + 1.0
-outputs = {"leaf/a": leaf_a, "leaf/b": leaf_b, "total": leaf_a + leaf_b}
-
-training = engine.backtest_expression(
-    outputs,
-    backtest=BacktestConfig(initial_train_size=40, horizon=1, step=4),
-    policy=CompositionPolicy(preselect_top_k=2, max_combinations=32),
-    promote_as="composition-champion",
-)
-forecast = engine.compose(
-    outputs, model_ref="composition-champion", horizon=12, n_paths=5_000
-)
-```
-
-Os erros PIT rolling-origin sincronizados estimam uma cópula residual com shrinkage. Se a amostra
-emparelhada for insuficiente, o motor usa independência e registra o fallback. Todos os nós são
-avaliados nos mesmos caminhos, de modo que grupos e total fecham exatamente. Agregados ainda não
-alteram a média das folhas; isso exigiria reconciliação ou um modelo global.
-
-Para entender a formulação estatística, hipóteses, PIT, dependência, seleção e limitações, consulte
-o [método de composição probabilística](docs/metodo_composicao_probabilistica.md). Para acompanhar
-a correspondência fase por fase com `backtest_expression()`, `CompositionRun` e `compose()`, use a
-[referência técnica de composição](docs/composition_mechanics.md).
-
-Para uma árvore cujas folhas são funções de variáveis aleatórias, use o
-[Notebook 16](notebooks/16_ciclo_hierarquico_dict.ipynb). A única célula editável retorna:
-
-```python
-GROUPED_EXPRESSIONS = {
-    "grupo_a": {"item_1": expression_a1, "item_2": expression_a2},
-    "grupo_b": {"item_3": expression_b1},
-}
-```
-
-Cada expressão pode multiplicar e somar entradas `forecast`, `known`, `constant` ou `scenario`.
-O notebook caracteriza as séries primitivas, seleciona seus modelos pelas saídas derivadas,
-constrói grupos e total e verifica a igualdade das matrizes em todos os níveis.
-
-## 8. Monitoramento sequencial
+### Monitoramento sequencial univariado
 
 `start_monitoring()` emite e preserva um forecast antes de qualquer realizado. Quando a nova
 observação chega, `process_observation()`:
@@ -435,14 +489,22 @@ cycle = engine.process_observation(
 Uma observação sem forecast preservado é marcada como `observation_unscored` e não alimenta os
 detectores. O change-point offline é retrospectivo e permanece separado de CUSUM/EWMA.
 
+O [Notebook 17](notebooks/17_novos_dados_desvios.ipynb) mostra como receber um mês completo de
+novos realizados, avaliar o forecast congelado, reproduzir a chegada prequential, priorizar pontos
+incomuns e separar evento extremo, localização, escala, dinâmica, calibração e quebra estrutural.
+A taxonomia está em [`docs/taxonomia_desvios_forecast.md`](docs/taxonomia_desvios_forecast.md).
+
+Para séries mensais com horizonte de 24 meses, o
+[protocolo de fechamento mensal](docs/protocolo_forecast_mensal.md) mostra como pontuar uma
+folha composta, atualizar seus detectores, reajustar os modelos e decidir quando reabrir a seleção.
+
 Critérios em [`MonitoringPolicy`](src/time_series_lab/contracts.py), detectores em
 [`detectors.py`](src/time_series_lab/detectors.py) e ciclo em
 [`ForecastEngine.process_observation()`](src/time_series_lab/engine.py).
 
-## 9. Exemplo end-to-end
+### Exemplo univariado completo
 
-O repositório em memória abaixo é didático. Uma aplicação real deve implementar
-`EngineRepository` com persistência transacional.
+O exemplo univariado a seguir usa o repositório em memória.
 
 ```python
 from examples.memory_repository import MemoryRepository
@@ -479,7 +541,7 @@ forecast = engine.forecast("demanda", horizon=12)
 simulation = engine.simulate("demanda", horizon=12, n_paths=10_000, seed=42)
 ```
 
-## 10. Onde cada regra está
+### Onde cada regra está
 
 | Responsabilidade | Código | Explicação didática |
 |---|---|---|
@@ -492,12 +554,13 @@ simulation = engine.simulate("demanda", horizon=12, n_paths=10_000, seed=42)
 | Change-point offline | [`change_points.py`](src/time_series_lab/change_points.py) | [Notebook 11](notebooks/11_change_point.ipynb) |
 | CUSUM/EWMA online | [`detectors.py`](src/time_series_lab/detectors.py) | [Notebook 12](notebooks/12_cusum_ewma.ipynb) |
 | Composição e hierarquia | [`composition.py`](src/time_series_lab/composition.py) | [Notebook 15](notebooks/15_composicao_probabilistica_hierarquica.ipynb) |
+| Fechamento mensal hierárquico e persistência | [`monthly_workflow.py`](src/time_series_lab/monthly_workflow.py), [`sqlite_repository.py`](src/time_series_lab/sqlite_repository.py) | [Guia da API mensal](docs/sqlite_e_fechamento_mensal.md) |
 | Orquestração completa | [`ForecastEngine`](src/time_series_lab/engine.py) | Notebooks [13](notebooks/13_sistema_final.ipynb) e [14](notebooks/14_ciclo_completo_usuario.ipynb) |
 
 A referência detalhada da API está em [`docs/engine_api.md`](docs/engine_api.md). A visão do
 sistema e seus limites estão em [`docs/system_vision.md`](docs/system_vision.md).
 
-## 11. Trilha dos notebooks
+## 4. Trilha dos notebooks
 
 | Nº | Tema | Entrega principal |
 |---:|---|---|
@@ -517,11 +580,12 @@ sistema e seus limites estão em [`docs/system_vision.md`](docs/system_vision.md
 | [14](notebooks/14_ciclo_completo_usuario.ipynb) | Ciclo guiado | uma `pandas.Series` do usuário percorre caracterização, seleção, forecast, risco e monitoramento |
 | [15](notebooks/15_composicao_probabilistica_hierarquica.ipynb) | Composição de variáveis | distribuição de $Y=g(X_1,X_2,X_3)$ com objetos de baixo nível, caminhos conjuntos, covariância e CDF empírica |
 | [16](notebooks/16_ciclo_hierarquico_dict.ipynb) | Hierarquia derivada | funções de variáveis aleatórias formam folhas, grupos, total e risco |
+| [17](notebooks/17_novos_dados_desvios.ipynb) | Novos realizados e desvios | avaliação fixed-origin, replay prequential, taxonomia, triagem e challenger |
 
 Cada notebook possui plano em `docs/plano_notebook_XX.md`, funções matemáticas explícitas,
 exercícios, gabarito e testes rápidos.
 
-## 12. Instalação local no macOS
+## 5. Instalação local no macOS
 
 Instale as ferramentas de linha de comando da Apple e o `uv`:
 
@@ -546,7 +610,7 @@ uv run jupyter lab
 
 O ambiente é reproduzido pelas versões registradas em `uv.lock`.
 
-## 13. Verificação
+## 6. Verificação
 
 Execute testes e todos os notebooks em kernels limpos:
 
@@ -566,12 +630,12 @@ Para validar um notebook específico:
 uv run python scripts/validate_notebook.py notebooks/14_ciclo_completo_usuario.ipynb
 ```
 
-## 14. Estrutura
+## 7. Estrutura
 
 ```text
 time-series-forecast/
 ├── src/time_series_lab/        # motor, contratos, modelos e diagnósticos
-├── examples/                   # adaptadores didáticos, não produtivos
+├── examples/                   # SQLite mensal e repositório didático em memória
 ├── notebooks/                  # formulação, experimentos e exercícios
 ├── tests/                      # testes unitários e de integração
 ├── scripts/                    # geradores e validação dos notebooks
@@ -580,15 +644,13 @@ time-series-forecast/
 └── uv.lock                     # ambiente reproduzível
 ```
 
-## 15. Limites atuais
+## 8. Limites atuais
 
 - cada modelo marginal exige série univariada, regular e sem valores ausentes;
-- candidatos e ordens ARIMA definidos explicitamente pela aplicação;
 - diagnóstico residual ainda não é guardrail automático de seleção;
 - agregados compostos não corrigem a média das folhas e não há reconciliação MinT;
-- o monitoramento sequencial ainda opera sobre séries materializadas, não sobre o grafo composto;
-- `MemoryRepository` é apenas didático;
-- paralelismo, banco transacional, autenticação e agendamento pertencem à aplicação hospedeira;
+- o serviço mensal monitora folhas e agregados no horizonte de um mês;
+- SQLite opera com um escritor por vez. Autenticação e agendamento ficam na aplicação;
 - detecção de mudança não implica antecipação causal antes de surgirem sinais observáveis.
 
 O padrão didático do projeto está em [`docs/padrao_didatico.md`](docs/padrao_didatico.md), e os

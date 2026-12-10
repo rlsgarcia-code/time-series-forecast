@@ -1,4 +1,4 @@
-.PHONY: install lab test validate validate-01 validate-02 validate-03 validate-04 validate-05 validate-06 validate-07 validate-08 validate-09 validate-10 validate-11 validate-12 validate-13 validate-14 validate-15 validate-16 check rebuild-notebook rebuild-notebooks
+.PHONY: install lab test validate validate-01 validate-02 validate-03 validate-04 validate-05 validate-06 validate-07 validate-08 validate-09 validate-10 validate-11 validate-12 validate-13 validate-14 validate-15 validate-16 validate-17 check rebuild-notebook rebuild-notebooks
 
 install:
 	uv sync
@@ -9,7 +9,7 @@ lab:
 test:
 	uv run pytest
 
-validate: validate-01 validate-02 validate-03 validate-04 validate-05 validate-06 validate-07 validate-08 validate-09 validate-10 validate-11 validate-12 validate-13 validate-14 validate-15 validate-16
+validate: validate-01 validate-02 validate-03 validate-04 validate-05 validate-06 validate-07 validate-08 validate-09 validate-10 validate-11 validate-12 validate-13 validate-14 validate-15 validate-16 validate-17
 
 validate-01:
 	uv run python scripts/validate_notebook.py notebooks/01_processos_estocasticos.ipynb
@@ -59,6 +59,9 @@ validate-15:
 validate-16:
 	uv run python scripts/validate_notebook.py notebooks/16_ciclo_hierarquico_dict.ipynb
 
+validate-17:
+	uv run python scripts/validate_notebook.py notebooks/17_novos_dados_desvios.ipynb
+
 check: test validate
 
 rebuild-notebook: rebuild-notebooks
@@ -80,4 +83,5 @@ rebuild-notebooks:
 	uv run python scripts/build_notebook_14.py
 	uv run python scripts/build_notebook_15.py
 	uv run python scripts/build_notebook_16.py
+	uv run python scripts/build_notebook_17.py
 

@@ -121,9 +121,11 @@ O produto será desenvolvido incrementalmente a partir dos notebooks de aprendiz
   Notebook 15.
 - ciclo guiado em que expressões $Y_j=g_j(X_{j1},\ldots,X_{jp})$ formam folhas, grupos e total:
   Notebook 16.
+- avaliação de um lote novo por origem fixa, replay prequential e taxonomia de desvios:
+  Notebook 17.
 
-O Notebook 14 transforma o motor univariado em um fluxo guiado; o Notebook 15 adiciona composição
-probabilística sem converter os adaptadores em modelos multivariados. Banco transacional, execução
-distribuída, controle de acesso, reconciliação e monitoramento composto permanecem passos de
-produção. A demonstração EWMA do Notebook 08, isoladamente, não contava como cobertura conceitual
-completa desses detectores.
+O Notebook 14 transforma o motor univariado em um fluxo guiado. O Notebook 15 usa os
+adaptadores univariados para compor distribuições. O serviço mensal usa SQLite para versionar
+a árvore, monitorar surpresas compostas, publicar previsões e auditar a aprovação de modelos.
+Execução distribuída, controle de acesso e reconciliação permanecem passos de produção.
+[Integração SQLite e fechamento mensal](sqlite_e_fechamento_mensal.md)

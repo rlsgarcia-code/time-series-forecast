@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from itertools import product
+from heapq import heappop, heappush
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
@@ -765,6 +765,7 @@ def train_expression(
     candidate_policy: CandidatePolicy | None,
     policy: CompositionPolicy | None,
     promote_as: str | None,
+    incumbent: Mapping[str, ModelSpec] | None = None,
 ) -> CompositionRun:
     outputs = normalize_outputs(outputs_input)
     leaves = collect_leaves(outputs)
@@ -792,6 +793,9 @@ def train_expression(
     common_index, aligned = _aligned_series(engine, forecast_leaves)
     if backtest.initial_train_size + backtest.horizon > len(common_index):
         raise ValidationError("backtest não cabe no histórico comum")
+    names = tuple(item.name for item in forecast_leaves)
+    if incumbent is not None and (set(incumbent) != set(names) or policy.max_combinations < 2):
+        raise ValidationError("revisão exige a combinação atual e espaço para um challenger")
 
     plans: dict[str, Any] = {}
     records: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -799,14 +803,31 @@ def train_expression(
     preselected: dict[str, tuple[ModelSpec, ...]] = {}
     candidate_priority: dict[tuple[str, str], float] = {}
     for leaf_number, leaf in enumerate(forecast_leaves):
-        profile = engine.characterize(str(leaf.source))
-        plans[leaf.name] = engine.propose_candidates(
-            str(leaf.source), policy=candidate_policy, profile=profile
-        )
+        if incumbent is None:
+            profile = engine.characterize(str(leaf.source))
+            plans[leaf.name] = engine.propose_candidates(
+                str(leaf.source), policy=candidate_policy, profile=profile
+            )
+        else:
+            from .diagnostics import characterize_series
+            series = aligned[leaf.name]
+            end = backtest.initial_train_size
+            initial = TimeSeries(
+                series.series_id, series.timestamps[:end], series.values[:end],
+                series.frequency, series.metadata, series.revision,
+            )
+            plans[leaf.name] = candidate_policy.propose(
+                characterize_series(initial),
+                series_kind=str(series.metadata.get("series_kind", "level")),
+                available_families=engine.models.families,
+            )
+        specs = plans[leaf.name].candidates
+        if incumbent is not None and incumbent[leaf.name] not in specs:
+            specs = (*specs, incumbent[leaf.name])
         leaf_records, leaf_cache = _univariate_records(
             engine,
             aligned[leaf.name],
-            plans[leaf.name].candidates,
+            specs,
             backtest,
             n_paths=policy.n_backtest_paths,
             seed_offset=(leaf_number + 1) * 1_000_000,
@@ -815,7 +836,7 @@ def train_expression(
         caches[leaf.name] = leaf_cache
         scored = [
             (spec, _aggregate_univariate(leaf_records[_spec_id(spec)]))
-            for spec in plans[leaf.name].candidates
+            for spec in specs
         ]
         if policy.coverage_range is not None:
             low, high = policy.coverage_range
@@ -840,26 +861,26 @@ def train_expression(
                 metrics_by_id[_spec_id(spec)]["crps"] / marginal_scale
             )
 
-    names = tuple(item.name for item in forecast_leaves)
-    combinations = list(product(*(preselected[name] for name in names)))
-    combinations.sort(
-        key=lambda combo: sum(
-            candidate_priority[(name, _spec_id(spec))]
-            for name, spec in zip(names, combo)
-        )
+    combinations = _best_combinations(
+        names, preselected, candidate_priority, policy.max_combinations,
     )
-    combinations = combinations[: policy.max_combinations]
+    if incumbent is not None:
+        current = tuple(incumbent[name] for name in names)
+        combinations = [current, *(combo for combo in combinations if combo != current)]
+        combinations = combinations[:policy.max_combinations]
     origins = list(
         range(backtest.initial_train_size, len(common_index) - backtest.horizon + 1, backtest.step)
     )
     combination_scores: list[dict[str, Any]] = []
-    all_rows: dict[str, list[dict[str, Any]]] = {}
+    specifications_by_id = {}
 
     for combination_number, combo in enumerate(combinations):
         selected = dict(zip(names, combo))
         combination_id = content_id(
             "combination", {name: spec for name, spec in selected.items()}
         )
+        specifications_by_id[combination_id] = selected
+        seed_offset = 0 if incumbent is not None else combination_number
         rows: list[dict[str, Any]] = []
         for origin in origins:
             cutoff = common_index[origin - 1]
@@ -878,7 +899,7 @@ def train_expression(
             joint_paths, _ = impose_rank_dependence(
                 raw_paths,
                 dependency,
-                seed=backtest.seed + combination_number * 100_000 + origin,
+                seed=backtest.seed + seed_offset * 100_000 + origin,
             )
             leaf_paths = materialize_leaves(
                 leaves,
@@ -900,7 +921,7 @@ def train_expression(
                 crps = _sample_crps(
                     paths,
                     actual,
-                    seed=backtest.seed + combination_number * 1_000 + origin,
+                    seed=backtest.seed + seed_offset * 1_000 + origin,
                 )
                 for step in range(backtest.horizon):
                     rows.append(
@@ -924,6 +945,7 @@ def train_expression(
             lower = np.array([item["lower"] for item in selected_rows])
             upper = np.array([item["upper"] for item in selected_rows])
             crps = np.array([item["crps"] for item in selected_rows])
+            horizons = np.array([item["horizon"] for item in selected_rows])
             scale = float(np.mean(np.abs(np.diff(actual)))) if len(actual) > 1 else 0.0
             if not np.isfinite(scale) or scale <= 1e-12:
                 scale = float(np.std(actual, ddof=1)) if len(actual) > 1 else 1.0
@@ -937,6 +959,17 @@ def train_expression(
                 "crps": float(np.mean(crps)),
                 "scale": scale,
                 "normalized_crps": float(np.mean(crps) / scale),
+                "by_horizon": {
+                    step: {
+                        "n": int(np.count_nonzero(mask)),
+                        "crps": float(np.mean(crps[mask])),
+                        "normalized_crps": float(np.mean(crps[mask]) / scale),
+                        "coverage": float(np.mean((actual[mask] >= lower[mask]) &
+                                                  (actual[mask] <= upper[mask]))),
+                    }
+                    for step in range(1, backtest.horizon + 1)
+                    for mask in [horizons == step]
+                },
             }
             normalized[output_name] = float(np.mean(crps) / scale)
         weights = {
@@ -955,7 +988,6 @@ def train_expression(
             "by_output": by_output,
         }
         combination_scores.append(score)
-        all_rows[combination_id] = rows
 
     eligible_scores = combination_scores
     if policy.coverage_range is not None:
@@ -965,15 +997,12 @@ def train_expression(
         ]
     if not eligible_scores:
         raise ValidationError("nenhuma combinação passou o guardrail de cobertura")
-    winner = min(eligible_scores, key=lambda item: item["aggregate_normalized_crps"])
-    winner_specs = {
-        name: next(
-            spec
-            for spec in preselected[name]
-            if repr(spec) == winner["specifications"][name]
-        )
-        for name in names
-    }
+    alternatives = eligible_scores
+    if incumbent is not None:
+        current_id = content_id("combination", incumbent)
+        alternatives = [score for score in eligible_scores if score["combination_id"] != current_id]
+    winner = min(alternatives or eligible_scores, key=lambda item: item["aggregate_normalized_crps"])
+    winner_specs = specifications_by_id[winner["combination_id"]]
     fitted = {
         name: engine.fit(str(leaves[name].source), winner_specs[name]) for name in names
     }
@@ -996,6 +1025,7 @@ def train_expression(
         "metrics": winner,
         "dependency": dependency,
         "causal": causal,
+        "scores": combination_scores,
     }
     run = CompositionRun(
         content_id("composition", payload),
@@ -1018,6 +1048,29 @@ def train_expression(
             raise ValidationError("repositório não suporta aliases de composição")
         engine.repository.set_composition_alias(promote_as, run.composition_run_id)
     return run
+
+
+def _best_combinations(names, preselected, priorities, limit):
+    """Enumerate the most promising combinations without materializing the grid."""
+    choices = [sorted(preselected[name], key=lambda spec: priorities[name, _spec_id(spec)])
+               for name in names]
+    costs = [[priorities[name, _spec_id(spec)] for spec in choices[i]]
+             for i, name in enumerate(names)]
+    first = (0,) * len(choices)
+    pending = [(sum(row[0] for row in costs), first)]
+    visited = {first}
+    result = []
+    while pending and len(result) < limit:
+        _, positions = heappop(pending)
+        result.append(tuple(row[index] for row, index in zip(choices, positions)))
+        for axis, index in enumerate(positions):
+            if index + 1 == len(choices[axis]):
+                continue
+            neighbor = (*positions[:axis], index + 1, *positions[axis + 1:])
+            if neighbor not in visited:
+                visited.add(neighbor)
+                heappush(pending, (sum(row[i] for row, i in zip(costs, neighbor)), neighbor))
+    return result
 
 
 def compose_outputs(

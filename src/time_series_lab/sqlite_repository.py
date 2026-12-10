@@ -1,0 +1,394 @@
+"""SQLite persistence for the forecasting engine and monthly workflows."""
+
+from contextlib import contextmanager
+from dataclasses import fields, replace
+from pathlib import Path
+import sqlite3
+
+import pandas as pd
+
+from ._sqlite_codec import pack, unpack
+from .composition import ComposedForecast
+from .contracts import CycleResult, RepositoryConflictError, ValidationError
+from .engine import ForecastEngine
+
+
+_SCHEMA_VERSION = 1
+_SCHEMA = """
+CREATE TABLE series (id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+    FOREIGN KEY(id, revision) REFERENCES series_revisions(series_id, revision)
+    DEFERRABLE INITIALLY DEFERRED);
+CREATE TABLE series_revisions (
+    series_id TEXT REFERENCES series(id), revision INTEGER, payload BLOB NOT NULL,
+    PRIMARY KEY(series_id, revision));
+CREATE TABLE model_runs (
+    id TEXT PRIMARY KEY, series_id TEXT NOT NULL, revision INTEGER NOT NULL, payload BLOB NOT NULL,
+    UNIQUE(series_id, id),
+    FOREIGN KEY(series_id, revision) REFERENCES series_revisions(series_id, revision));
+CREATE TABLE model_aliases (
+    series_id TEXT, alias TEXT, run_id TEXT NOT NULL, PRIMARY KEY(series_id, alias),
+    FOREIGN KEY(series_id, run_id) REFERENCES model_runs(series_id, id));
+CREATE TABLE forecasts (
+    id TEXT PRIMARY KEY, series_id TEXT NOT NULL, run_id TEXT NOT NULL, payload BLOB NOT NULL,
+    FOREIGN KEY(series_id, run_id) REFERENCES model_runs(series_id, id));
+CREATE TABLE forecast_targets (
+    forecast_id TEXT REFERENCES forecasts(id), target TEXT, ordinal INTEGER NOT NULL,
+    evaluated INTEGER NOT NULL DEFAULT 0 CHECK(evaluated IN (0, 1)),
+    PRIMARY KEY(forecast_id, target));
+CREATE INDEX pending_targets ON forecast_targets(target, evaluated, forecast_id);
+CREATE INDEX forecasts_by_model ON forecasts(series_id, run_id);
+CREATE TABLE monitoring_sessions (
+    id TEXT PRIMARY KEY, series_id TEXT NOT NULL REFERENCES series(id),
+    revision INTEGER NOT NULL, payload BLOB NOT NULL);
+CREATE INDEX sessions_by_series ON monitoring_sessions(series_id);
+CREATE TABLE monitoring_events (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES monitoring_sessions(id),
+    payload BLOB NOT NULL);
+CREATE TABLE cycle_results (
+    observation_id TEXT PRIMARY KEY, next_forecast_id TEXT NOT NULL REFERENCES forecasts(id),
+    payload BLOB NOT NULL);
+CREATE TABLE events (
+    id TEXT PRIMARY KEY, series_id TEXT NOT NULL REFERENCES series(id), payload BLOB NOT NULL);
+CREATE INDEX events_by_series ON events(series_id);
+CREATE TABLE composition_runs (
+    id TEXT PRIMARY KEY, payload BLOB NOT NULL);
+CREATE TABLE composition_models (
+    composition_id TEXT REFERENCES composition_runs(id), variable TEXT,
+    run_id TEXT NOT NULL REFERENCES model_runs(id), PRIMARY KEY(composition_id, variable));
+CREATE TABLE composition_aliases (
+    alias TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES composition_runs(id));
+CREATE TABLE composed_forecasts (
+    id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES composition_runs(id),
+    payload BLOB NOT NULL);
+CREATE TABLE composed_outputs (
+    forecast_id TEXT REFERENCES composed_forecasts(id), name TEXT, ordinal INTEGER NOT NULL,
+    distribution BLOB NOT NULL, PRIMARY KEY(forecast_id, name));
+CREATE TABLE hierarchy_versions (
+    id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, payload BLOB NOT NULL);
+CREATE INDEX hierarchy_by_workflow ON hierarchy_versions(workflow_id);
+CREATE TABLE hierarchy_nodes (
+    version_id TEXT REFERENCES hierarchy_versions(id), node_id TEXT, parent_id TEXT,
+    kind TEXT NOT NULL CHECK(kind IN ('leaf', 'group', 'total')),
+    output_name TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    PRIMARY KEY(version_id, node_id), UNIQUE(version_id, output_name),
+    FOREIGN KEY(version_id, parent_id) REFERENCES hierarchy_nodes(version_id, node_id)
+    DEFERRABLE INITIALLY DEFERRED);
+CREATE TABLE workflows (
+    id TEXT PRIMARY KEY, hierarchy_id TEXT NOT NULL REFERENCES hierarchy_versions(id),
+    champion_id TEXT NOT NULL REFERENCES composition_runs(id),
+    forecast_id TEXT NOT NULL REFERENCES composed_forecasts(id), payload BLOB NOT NULL);
+CREATE TABLE workflow_series (
+    workflow_id TEXT REFERENCES workflows(id), input_name TEXT,
+    series_id TEXT NOT NULL UNIQUE REFERENCES series(id), PRIMARY KEY(workflow_id, input_name));
+CREATE TABLE known_actuals (
+    workflow_id TEXT REFERENCES workflows(id), input_name TEXT, target TEXT,
+    payload BLOB NOT NULL, PRIMARY KEY(workflow_id, input_name, target));
+CREATE TABLE known_vintages (
+    workflow_id TEXT REFERENCES workflows(id), input_name TEXT, target TEXT, as_of TEXT,
+    payload BLOB NOT NULL, PRIMARY KEY(workflow_id, input_name, target, as_of));
+CREATE TABLE monthly_closings (
+    workflow_id TEXT REFERENCES workflows(id), month TEXT,
+    hierarchy_id TEXT NOT NULL REFERENCES hierarchy_versions(id),
+    previous_forecast_id TEXT NOT NULL REFERENCES composed_forecasts(id),
+    forecast_id TEXT NOT NULL REFERENCES composed_forecasts(id), request_hash TEXT NOT NULL,
+    payload BLOB NOT NULL, PRIMARY KEY(workflow_id, month));
+CREATE TABLE monthly_scores (
+    workflow_id TEXT, month TEXT, node_id TEXT, payload BLOB NOT NULL,
+    PRIMARY KEY(workflow_id, month, node_id),
+    FOREIGN KEY(workflow_id, month) REFERENCES monthly_closings(workflow_id, month));
+CREATE INDEX score_history ON monthly_scores(workflow_id, node_id, month);
+CREATE TABLE detector_checkpoints (
+    workflow_id TEXT REFERENCES workflows(id), node_id TEXT,
+    payload BLOB NOT NULL, PRIMARY KEY(workflow_id, node_id));
+CREATE TABLE model_reviews (
+    id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES workflows(id),
+    challenger_id TEXT NOT NULL REFERENCES composition_runs(id), payload BLOB NOT NULL);
+CREATE TABLE selection_approvals (
+    review_id TEXT PRIMARY KEY REFERENCES model_reviews(id), payload BLOB NOT NULL);
+"""
+
+
+def _timestamp_key(value):
+    return pd.Timestamp(value).tz_convert("UTC").isoformat(timespec="nanoseconds")
+
+
+class SQLiteRepository:
+    """A single connection. Use a separate instance in each reader or worker."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self._connection = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        self._savepoint = 0
+        try:
+            self._connection.execute("PRAGMA foreign_keys=ON")
+            mode = self._connection.execute("PRAGMA journal_mode").fetchone()[0]
+            if self.path != ":memory:" and mode != "wal":
+                self._connection.execute("PRAGMA journal_mode=WAL")
+            self._connection.execute("PRAGMA synchronous=FULL")
+            version = self._schema_version()
+            if version == 0:
+                with self.transaction():
+                    version = self._schema_version()
+                    if version == 0:
+                        for statement in _SCHEMA.split(";"):
+                            if statement.strip():
+                                self._connection.execute(statement)
+                        self._connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+        except BaseException:
+            self.close()
+            raise
+
+    def _schema_version(self):
+        version = self._connection.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, _SCHEMA_VERSION):
+            raise ValidationError(f"versão de banco SQLite incompatível: {version}")
+        return version
+
+    def close(self):
+        self._connection.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    @contextmanager
+    def transaction(self):
+        conn = self._connection
+        nested = conn.in_transaction
+        self._savepoint += 1
+        name = f"engine_{self._savepoint}"
+        conn.execute(f"SAVEPOINT {name}" if nested else "BEGIN IMMEDIATE")
+        try:
+            yield self
+            if nested:
+                conn.execute(f"RELEASE {name}")
+            else:
+                conn.commit()
+        except BaseException:
+            if nested:
+                conn.execute(f"ROLLBACK TO {name}")
+                conn.execute(f"RELEASE {name}")
+            else:
+                conn.rollback()
+            raise
+
+    def backup(self, destination):
+        """Create a consistent copy, including committed writes still in WAL."""
+        dest = Path(destination)
+        if self._connection.in_transaction:
+            raise ValidationError("faça backup depois de confirmar a transação")
+        with dest.open("xb"):
+            pass
+        try:
+            target = sqlite3.connect(dest)
+            try:
+                self._connection.backup(target)
+            finally:
+                target.close()
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+
+    def _sql(self, statement, *args):
+        return self._connection.execute(statement, args)
+
+    def _record(self, statement, *args):
+        row = self._sql(statement, *args).fetchone()
+        return None if row is None else unpack(row[0])
+
+    def _required(self, statement, *args):
+        result = self._record(statement, *args)
+        if result is None:
+            raise KeyError(args)
+        return result
+
+    def _records(self, statement, *args):
+        return tuple(unpack(row[0]) for row in self._sql(statement, *args))
+
+    def add_series(self, series):
+        with self.transaction():
+            if self._sql("INSERT OR IGNORE INTO series VALUES (?, ?)",
+                         series.series_id, series.revision).rowcount != 1:
+                raise RepositoryConflictError("série já existe")
+            self._sql("INSERT INTO series_revisions VALUES (?, ?, ?)",
+                      series.series_id, series.revision, pack(series))
+
+    def get_series(self, series_id):
+        return self._required(
+            "SELECT r.payload FROM series s JOIN series_revisions r "
+            "ON (r.series_id, r.revision)=(s.id,s.revision) WHERE s.id=?", series_id)
+
+    def get_series_revision(self, series_id, revision):
+        return self._required(
+            "SELECT payload FROM series_revisions WHERE series_id=? AND revision=?",
+            series_id, revision)
+
+    def list_series(self):
+        return self._records(
+            "SELECT r.payload FROM series s JOIN series_revisions r "
+            "ON (r.series_id, r.revision)=(s.id,s.revision) ORDER BY s.rowid")
+
+    def update_series(self, series, *, expected_revision):
+        with self.transaction():
+            if series.revision <= expected_revision or self._sql(
+                "UPDATE series SET revision=? WHERE id=? AND revision=?",
+                series.revision, series.series_id, expected_revision,
+            ).rowcount != 1:
+                raise RepositoryConflictError("revisão da série em conflito")
+            self._sql("INSERT INTO series_revisions VALUES (?, ?, ?)",
+                      series.series_id, series.revision, pack(series))
+
+    def save_model_run(self, run):
+        self._sql("INSERT INTO model_runs VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                  run.model_run_id, run.series_id, run.series_revision, pack(run))
+
+    def get_model_run(self, model_run_id):
+        return self._required("SELECT payload FROM model_runs WHERE id=?", model_run_id)
+
+    def set_alias(self, series_id, alias, model_run_id):
+        self._sql("INSERT INTO model_aliases VALUES (?, ?, ?) "
+                  "ON CONFLICT(series_id,alias) DO UPDATE SET run_id=excluded.run_id",
+                  series_id, alias, model_run_id)
+
+    def get_alias(self, series_id, alias):
+        row = self._sql("SELECT run_id FROM model_aliases WHERE series_id=? AND alias=?",
+                        series_id, alias).fetchone()
+        return row[0] if row else None
+
+    def list_aliases(self, series_id):
+        return dict(self._sql("SELECT alias, run_id FROM model_aliases WHERE series_id=?", series_id))
+
+    def save_forecast(self, forecast):
+        with self.transaction():
+            inserted = self._sql("INSERT INTO forecasts VALUES (?, ?, ?, ?) "
+                                 "ON CONFLICT(id) DO NOTHING",
+                                 forecast.forecast_id, forecast.series_id,
+                                 forecast.model_run_id, pack(forecast)).rowcount
+            if inserted:
+                evaluated = {pd.Timestamp(value) for value in forecast.evaluated_targets}
+                self._connection.executemany(
+                    "INSERT INTO forecast_targets VALUES (?, ?, ?, ?)",
+                    [(forecast.forecast_id, _timestamp_key(t), i, int(t in evaluated))
+                     for i, t in enumerate(forecast.targets)],
+                )
+
+    def get_forecast(self, forecast_id):
+        forecast = self._required("SELECT payload FROM forecasts WHERE id=?", forecast_id)
+        evaluated = tuple(forecast.targets[i].isoformat() for (i,) in self._sql(
+            "SELECT ordinal FROM forecast_targets WHERE forecast_id=? AND evaluated=1 "
+            "ORDER BY ordinal", forecast_id))
+        return replace(forecast, evaluated_targets=evaluated)
+
+    def find_pending_forecast(self, series_id, model_run_id, target):
+        row = self._sql(
+            "SELECT f.id FROM forecasts f JOIN forecast_targets t ON t.forecast_id=f.id "
+            "WHERE f.series_id=? AND f.run_id=? AND t.target=? AND t.evaluated=0 "
+            "ORDER BY f.rowid DESC LIMIT 1", series_id, model_run_id, _timestamp_key(target),
+        ).fetchone()
+        return self.get_forecast(row[0]) if row else None
+
+    def mark_forecast_evaluated(self, forecast_id, target):
+        if self._sql("UPDATE forecast_targets SET evaluated=1 WHERE forecast_id=? AND target=?",
+                     forecast_id, _timestamp_key(target)).rowcount != 1:
+            raise KeyError((forecast_id, target))
+
+    def save_monitoring_session(self, session, *, expected_revision=None):
+        args = (session.revision, pack(session), session.session_id)
+        if expected_revision is None:
+            self._sql("INSERT INTO monitoring_sessions VALUES (?, ?, ?, ?) "
+                      "ON CONFLICT(id) DO NOTHING",
+                      session.session_id, session.series_id, *args[:2])
+        elif session.revision <= expected_revision or self._sql(
+            "UPDATE monitoring_sessions SET revision=?,payload=? WHERE id=? AND revision=?",
+            *args, expected_revision,
+        ).rowcount != 1:
+            raise RepositoryConflictError("revisão da sessão em conflito")
+
+    def get_monitoring_session(self, session_id):
+        return self._required("SELECT payload FROM monitoring_sessions WHERE id=?", session_id)
+
+    def list_monitoring_sessions(self, series_id):
+        return self._records(
+            "SELECT payload FROM monitoring_sessions WHERE series_id=? ORDER BY rowid", series_id)
+
+    def save_monitoring_event(self, event):
+        self._sql("INSERT INTO monitoring_events VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                  event.event_id, event.session_id, pack(event))
+
+    def find_cycle_result(self, observation_id):
+        row = self._sql("SELECT next_forecast_id,payload FROM cycle_results WHERE observation_id=?",
+                        observation_id).fetchone()
+        if row is None:
+            return None
+        observation, event, events = unpack(row[1])
+        # The result records the forecast as issued, before evaluation of any target.
+        forecast = self._required("SELECT payload FROM forecasts WHERE id=?", row[0])
+        return CycleResult(observation, event, forecast, events)
+
+    def save_cycle_result(self, result):
+        self._sql("INSERT INTO cycle_results VALUES (?, ?, ?) "
+                  "ON CONFLICT(observation_id) DO NOTHING",
+                  result.observation.observation_id, result.next_forecast.forecast_id,
+                  pack((result.observation, result.monitoring_event, result.events)))
+
+    def save_event(self, event):
+        self._sql("INSERT INTO events VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                  event.event_id, event.series_id, pack(event))
+
+    def list_events(self, series_id):
+        return self._records("SELECT payload FROM events WHERE series_id=? ORDER BY rowid", series_id)
+
+    def save_composition_run(self, run):
+        with self.transaction():
+            if self._sql("INSERT INTO composition_runs VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
+                         run.composition_run_id, pack(run)).rowcount:
+                self._connection.executemany(
+                    "INSERT INTO composition_models VALUES (?, ?, ?)",
+                    [(run.composition_run_id, name, ref)
+                     for name, ref in run.selected_model_runs.items()],
+                )
+
+    def get_composition_run(self, composition_run_id):
+        return self._required("SELECT payload FROM composition_runs WHERE id=?", composition_run_id)
+
+    def set_composition_alias(self, alias, composition_run_id):
+        self._sql("INSERT INTO composition_aliases VALUES (?, ?) "
+                  "ON CONFLICT(alias) DO UPDATE SET run_id=excluded.run_id",
+                  alias, composition_run_id)
+
+    def get_composition_alias(self, alias):
+        row = self._sql("SELECT run_id FROM composition_aliases WHERE alias=?", alias).fetchone()
+        return row[0] if row else None
+
+    def save_composed_forecast(self, forecast):
+        header = {f.name: getattr(forecast, f.name) for f in fields(forecast)
+                  if f.name != "distributions"}
+        with self.transaction():
+            if self._sql("INSERT INTO composed_forecasts VALUES (?, ?, ?) "
+                         "ON CONFLICT(id) DO NOTHING",
+                         forecast.forecast_id, forecast.composition_run_id, pack(header)).rowcount:
+                self._connection.executemany(
+                    "INSERT INTO composed_outputs VALUES (?, ?, ?, ?)",
+                    [(forecast.forecast_id, name, i, pack(distribution))
+                     for i, (name, distribution) in enumerate(forecast.distributions.items())],
+                )
+
+    def get_composed_forecast(self, forecast_id):
+        header = self._required("SELECT payload FROM composed_forecasts WHERE id=?", forecast_id)
+        distributions = {name: unpack(payload) for name, payload in self._sql(
+            "SELECT name,distribution FROM composed_outputs WHERE forecast_id=? ORDER BY ordinal",
+            forecast_id,
+        )}
+        return ComposedForecast(**header, distributions=distributions)
+
+
+@contextmanager
+def open_engine(db_path="time_series_lab.sqlite3", *, repository=None, **engine_options):
+    """Open the default SQLite engine or borrow a repository owned by the caller."""
+    if repository is not None:
+        yield ForecastEngine(repository=repository, **engine_options)
+    else:
+        with SQLiteRepository(db_path) as owned:
+            yield ForecastEngine(repository=owned, **engine_options)

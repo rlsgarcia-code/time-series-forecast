@@ -1,6 +1,8 @@
 """Ferramentas didáticas para o Time Series Lab."""
 
 from .engine import ForecastEngine
+from .monthly_workflow import HierarchyNode, HierarchyVersion, KnownVintage, MonthlyWorkflow
+from .sqlite_repository import SQLiteRepository, open_engine
 from .composition import (
     ComposedForecast,
     CompositionPolicy,
@@ -147,6 +149,12 @@ from .sequential_detection import (
 from .volatility import GARCHFit, fit_garch11, garch_variance, simulate_garch11
 
 __all__ = [
+    "HierarchyNode",
+    "HierarchyVersion",
+    "KnownVintage",
+    "MonthlyWorkflow",
+    "SQLiteRepository",
+    "open_engine",
     "AR1Spec",
     "AR1Fit",
     "ARIMASpec",

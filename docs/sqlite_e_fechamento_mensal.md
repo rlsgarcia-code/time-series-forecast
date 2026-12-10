@@ -1,0 +1,258 @@
+# API mensal com SQLite
+
+A aplicação pode importar `time_series_lab` e usar `open_engine()` para abrir
+`time_series_lab.sqlite3` no diretório corrente. Passe um caminho explícito para manter a
+base no diretório de dados da aplicação. O construtor `ForecastEngine(repository=...)`
+continua aceitando o repositório da aplicação.
+
+## Inicializar a previsão e registrar a árvore
+
+```python
+from time_series_lab import HierarchyNode, HierarchyVersion, KnownVintage, MonthlyWorkflow, open_engine
+
+tree = HierarchyVersion((
+    HierarchyNode("total", None, "total", "total"),
+    HierarchyNode("operations", "total", "group", "operations"),
+    HierarchyNode("services", "total", "group", "services"),
+    HierarchyNode("item", "operations", "leaf", "y", "item-cost", "1"),
+    HierarchyNode("adjustment", "operations", "leaf", "adjustment", "adjustment", "1"),
+    HierarchyNode("service", "services", "leaf", "service", "service", "1"),
+))
+formulas = {
+    ("item-cost", "1"): lambda x: x["a"] * x["b"] * x["c"] + x["d"],
+    ("adjustment", "1"): lambda x: 0.2 * x["d"],
+    ("service", "1"): lambda x: 0.1 * x["a"] * x["c"],
+}
+linhas_b = calendario_b[["as_of", "target", "value"]].itertuples(index=False, name=None)
+vintages_b = [
+    KnownVintage("b", target, as_of, value)
+    for as_of, target, value in linhas_b
+]
+
+with open_engine("budget.sqlite3") as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    inicial = workflow.start_workflow(
+        "budget", tree, {"a": hist_a, "c": hist_c, "d": hist_d},
+        known_actuals={"b": b_realizado}, vintages=vintages_b,
+    )
+```
+
+Históricos e alvos usam o último dia do mês à meia-noite no mesmo fuso. As entradas aleatórias
+são séries pandas ou `TimeSeries`. Cada entrada conhecida tem uma série de valores realizados
+e uma sequência de `KnownVintage(input_name, target, as_of, value)`. O calendário disponível
+no corte deve cobrir os 24 alvos. As versões históricas precisam cobrir os alvos do backtest.
+Por padrão, a seleção inicial usa treino inicial de 30 meses, horizonte de 24 e avanço mensal.
+`selected_run` aceita um `CompositionRun` causal compatível com o grafo, com os modelos já
+armazenados na base e ajustados às revisões atuais.
+
+`target` é o mês ao qual o valor se aplica. `as_of` é o instante em que ele ficou disponível.
+Se um valor de junho foi divulgado em março e revisado em maio, uma origem de abril usa a
+versão de março. Uma origem após a revisão usa a versão de maio.
+
+Cada folha referencia uma fórmula por identificador e versão. A aplicação reenvia o registro
+das fórmulas ao reiniciar. Grupos e total somam seus filhos. Uma mesma entrada pode ser usada
+em várias folhas. A aplicação deve incrementar a versão se alterar a fórmula, inclusive
+implementações chamadas indiretamente por ela. O banco guarda a estrutura de negócio e os
+hashes das expressões. As funções Python ficam na aplicação.
+
+## Fechar o mês
+
+Passe em `mes` a competência identificada no lote recebido. Para retomar após uma falha
+ou perda da resposta, repita o mesmo mês, realizados e versões de calendário.
+
+```python
+with open_engine("budget.sqlite3") as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    result = workflow.close_month(
+        "budget", mes, {"a": a_real, "c": c_real, "d": d_real}, {"b": b_real},
+        vintages=novas_versoes_b,
+    )
+    nova = workflow.get_latest_forecast("budget")
+    pontuacao_y = next(s for s in result["scores"] if s["output_name"] == "y")
+    print(pontuacao_y["actual"], pontuacao_y["pit"], pontuacao_y["signals"])
+```
+
+- O fechamento usa o forecast anterior de um passo, persiste PIT, CUSUM e EWMA e publica
+  24 meses após reajustar as mesmas especificações. A dependência permanece fixa até a aprovação
+  de uma nova seleção. Cada série aleatória registrada no serviço pertence a um workflow.
+- O commit reúne valores realizados, calendário, ajustes, previsões, estado dos detectores e
+  ponteiro de publicação. Se houver falha, repita o mesmo pedido. O reenvio idêntico devolve o
+  resultado anterior com `idempotent_replay=True`. Um conteúdo diferente para o mesmo mês gera
+  conflito. Novas versões de calendário têm data de divulgação entre o corte anterior
+  (exclusivo) e o atual (inclusivo) e podem ter alvos futuros.
+
+## Consultar uma publicação e sua árvore
+
+```python
+with open_engine("budget.sqlite3") as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    fechamento = workflow.get_closing("budget", mes)
+    publicada = engine.get_composed_forecast(fechamento["previous_forecast_id"])
+    arvore = workflow.get_hierarchy("budget", publicada.metadata["hierarchy_id"])
+    limites = publicada.distributions[arvore.root.output_name].quantile([0.025, 0.975])
+    intervalo_para_o_mes = limites[:, 0]
+```
+
+`activate_hierarchy("budget", nova_arvore)` remonta o grafo com as mesmas entradas e
+especificações, publica uma previsão no corte corrente e reinicia os detectores. Previsões
+e árvores anteriores continuam acessíveis por ID. Um conjunto diferente de entradas exige
+um novo workflow.
+
+## Revisar e aprovar a seleção
+
+`review_models()` compara a combinação vigente e alternativas nas mesmas origens e versões do
+calendário. A revisão reaproveita as políticas iniciais por padrão. O fechamento recomenda
+revisão no fim do trimestre ou se um sinal de CUSUM ou EWMA acompanhar três surpresas
+consecutivas na direção do sinal. A aplicação decide quando rodar o backtest.
+
+```python
+with open_engine("budget.sqlite3") as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    revisao = workflow.review_models("budget")
+    atual, alternativa = revisao["incumbent"], revisao["challenger"]
+    raiz = revisao["root_output"]
+    desempenho = alternativa["by_output"][raiz]
+    print(atual["aggregate_normalized_crps"], alternativa["aggregate_normalized_crps"])
+    print(desempenho["coverage"], desempenho["by_horizon"][24])
+    gravada = workflow.get_review("budget", revisao["review_id"])
+```
+
+Após a revisão humana, registre a decisão enquanto o corte e a árvore da avaliação ainda
+estiverem vigentes. A aprovação exige melhora de pelo menos 5% no CRPS normalizado ponderado,
+cobertura de pelo menos 80% no nó raiz para intervalos nominais de 95% e evidência avaliada
+pelo analista em todos os horizontes de 13 a 24.
+
+```python
+with open_engine("budget.sqlite3") as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    aprovacao = workflow.approve_selection(
+        "budget", gravada["review_id"],
+        analyst=analista, rationale=justificativa,
+        long_horizon_adequate=horizonte_longo_validado,
+    )
+```
+
+O motor aplica a troca na próxima emissão. Uma revisão perde validade após mudança de corte,
+árvore ou seleção. Com 57 observações, treino inicial de 30 e horizonte de 24 meses, há
+quatro origens completas. Use `by_horizon[h]["n"]` ao avaliar a evidência disponível.
+
+Exemplo executável, com dois fechamentos e reabertura do banco entre eles:
+
+```sh
+uv run python examples/sqlite_monthly.py /tmp/time-series-budget-demo.sqlite3
+```
+
+Na segunda execução com o mesmo arquivo, os fechamentos são recuperados por idempotência.
+[Código do exemplo](../examples/sqlite_monthly.py)
+
+## Formulação matemática do fluxo mensal
+
+### Da distribuição das entradas à distribuição da árvore
+
+No corte $t$, cada modelo marginal fornece uma distribuição para os meses $t+1,\ldots,t+24$.
+O motor amostra trajetórias completas. A cópula residual reordena as trajetórias com base
+em erros PIT sincronizados das entradas. Com poucos erros emparelhados, a dependência usa
+independência. O calendário usa a última versão divulgada até $t$ para cada alvo.
+
+$$
+Y_{t+h}^{(s)} = A_{t+h}^{(s)} B_{t+h\mid t} C_{t+h}^{(s)} + D_{t+h}^{(s)}, \quad
+J_{t+h}^{(s)} = 0.2D_{t+h}^{(s)}, \quad
+S_{t+h}^{(s)} = 0.1A_{t+h}^{(s)}C_{t+h}^{(s)}.
+$$
+
+O grupo de operações soma $Y^{(s)}+J^{(s)}$, serviços contém $S^{(s)}$ e o total soma
+os dois grupos para o mesmo par $(s,h)$. As folhas $Y$ e $J$ compartilham os caminhos
+de $D$. Para o produto,
+condicionalmente ao corte, $\mathbb E[AC]=\mathbb E[A]\mathbb E[C]+\operatorname{Cov}(A,C)$.
+Logo,
+
+$$
+\mathbb E[Y_{t+h}\mid t]
+= B_{t+h\mid t}\bigl(\mathbb E[A_{t+h}\mid t]\,\mathbb E[C_{t+h}\mid t]
++ \operatorname{Cov}(A_{t+h}, C_{t+h}\mid t)\bigr)+\mathbb E[D_{t+h}\mid t].
+$$
+
+Para qualquer nó $v$, a CDF empírica no horizonte $h$ é
+$\widehat F_{v,t+h\mid t}(x)=M^{-1}\sum_{s=1}^M \mathbf{1}\{v_{t+h}^{(s)}\le x\}$.
+A média, os quantis e as probabilidades de risco são calculados da distribuição do próprio
+nó. [CDF marginal, cópula e propagação](metodo_composicao_probabilistica.md)
+
+### Pontuação prequential e detectores
+
+Ao fechar o mês $t$, calcule o realizado pela mesma fórmula com os valores efetivamente
+aplicados, inclusive $b_t$. Para cada nó, use a CDF de um mês à frente publicada no corte
+$t-1$. O PIT indica a posição do realizado na distribuição e $z_t$ a exprime na escala
+da normal padrão. Essa transformação permite monitorar as surpresas mesmo quando a
+distribuição da folha é assimétrica.
+
+$$
+u_t=\widehat F_{t\mid t-1}(y_t), \qquad
+z_t=\Phi^{-1}\!\bigl(\operatorname{clip}(u_t,\epsilon,1-\epsilon)\bigr).
+$$
+
+Com $k=0.4$, $\lambda=0.15$ e estados iniciais em zero, as recorrências são
+
+$$
+\begin{aligned}
+C^+_t &= \max(0,C^+_{t-1}+z_t-k),\\
+C^-_t &= \min(0,C^-_{t-1}+z_t+k),\\
+E_t &= \lambda z_t+(1-\lambda)E_{t-1}.
+\end{aligned}
+$$
+
+O ponto recebe sinal se $|z_t|\ge 3$. O CUSUM usa limites $\pm 6$. O limite bilateral da EWMA
+é $\pm 3.6\sqrt{\frac{\lambda}{2-\lambda}[1-(1-\lambda)^{2n}]}$, com $n$ igual ao número de
+escores processados desde a inicialização do detector. O estado é persistido por nó no
+mesmo commit do fechamento. [Protocolo e cálculo dos sinais](protocolo_forecast_mensal.md)
+
+### Reajuste e seleção pelos resultados compostos
+
+No fechamento, os parâmetros marginais são reajustados com o histórico atualizado,
+mantendo ordens e famílias aprovadas. Na revisão, o motor simula cada combinação nas mesmas
+origens do backtest. Para a distribuição preditiva de uma saída e realizado $y$, o CRPS mede
+a distância entre distribuição e observação. Com $X,X'$ sorteios independentes da mesma
+distribuição marginal, sua forma populacional é
+
+$$
+\operatorname{CRPS}(F,y) = \mathbb E|X-y|-\tfrac12\mathbb E|X-X'|.
+$$
+
+O motor estima o valor com trajetórias simuladas. Em cada saída $v$, faz a média sobre pares
+origem–horizonte e divide pela escala $s_v$ dos realizados. A escala usa a variação absoluta
+média da sequência de realizados avaliada, com desvio padrão e 1 como alternativas quando
+necessário. Com pesos $w_v$ iguais por padrão, o critério é
+
+$$
+Q = \frac{\sum_v w_v \,\overline{\operatorname{CRPS}}_v/s_v}
+         {\sum_v w_v}.
+$$
+
+A cobertura é a fração de realizados contidos no intervalo nominal. As métricas por horizonte
+permitem examinar separadamente os meses 13–24 antes de uma troca.
+[Seleção e métricas da composição](metodo_composicao_probabilistica.md#10-seleção-do-conjunto)
+
+## Armazenamento e operação
+
+| Dados | Tabelas principais |
+|---|---|
+| Séries, snapshots, modelos e forecasts univariados | `series`, `series_revisions`, `model_runs`, `model_aliases`, `forecasts`, `forecast_targets` |
+| Monitoramento univariado e auditoria | `monitoring_sessions`, `monitoring_events`, `cycle_results`, `events` |
+| Composições e árvore | `composition_runs`, `composition_models`, `composition_aliases`, `composed_forecasts`, `composed_outputs`, `hierarchy_versions`, `hierarchy_nodes` |
+| Fechamento e calendário | `workflows`, `workflow_series`, `known_actuals`, `known_vintages`, `monthly_closings`, `monthly_scores`, `detector_checkpoints` |
+| Trocas de modelos | `model_reviews`, `selection_approvals` |
+
+O adaptador usa SQLite em disco local, uma conexão por leitor ou worker, WAL, chaves
+estrangeiras, `synchronous=FULL` e espera de cinco segundos por bloqueios. A aplicação
+opera um escritor por vez. O backtest de revisão calcula em um snapshot e revalida o corte
+antes de gravar. Banco e formato dos registros têm versões independentes. Estados são
+codificados em JSON e arrays numéricos em NPY dentro de BLOBs, com leitura sem pickle.
+O adaptador serializa as famílias e distribuições nativas.
+
+Use `engine.repository.backup("backup.sqlite3")` após o commit para uma cópia consistente
+dos dados, inclusive quando existem escritas no WAL. O destino deve ser novo. Para retomar,
+abra a base com o mesmo registro de fórmulas e consulte o fechamento antes de reenviar.
+Com operações univariadas de baixo nível, agrupe o ciclo em
+`with engine.repository.transaction():` para incluir todas as escritas no mesmo commit.
+
+[Contrato do engine](engine_api.md#10-contrato-de-persistência) ·
+[Protocolo e cálculo dos sinais](protocolo_forecast_mensal.md)

@@ -9,4 +9,7 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+time_series_lab.sqlite3
+time_series_lab.sqlite3-wal
+time_series_lab.sqlite3-shm
 
