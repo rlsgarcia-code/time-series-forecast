@@ -85,6 +85,16 @@ mede o efeito da revisão contra a previsão arquivada para aquele mês e preser
 uv run python examples/sqlite_monthly.py /tmp/time-series-budget-demo.sqlite3
 ```
 
+**Entrada Excel.** O guia define as abas do XLSX e ensina a mapear planilhas existentes.
+Gere os arquivos de exemplo e inicialize a previsão pelo terminal. As fórmulas das folhas
+ficam no módulo Python da aplicação. [Guia do adaptador Excel](docs/adaptador_excel.md)
+
+```sh
+demo_dir=$(mktemp -d)
+uv run --locked --group excel python -m examples.generate_excel_monthly "$demo_dir"
+uv run --locked --group excel python -m examples.excel_monthly init "$demo_dir/initial.xlsx" --db "$demo_dir/forecast.sqlite3"
+```
+
 ## 2. API de baixo nível para fórmulas e árvores próprias
 
 Use `ForecastEngine` para montar diretamente as expressões com `ForecastVariable` e definir
