@@ -81,12 +81,132 @@ risk = engine.assess_risk(simulation, ThresholdRisk(limit=5.0))
 | Modelagem | `fit`, `backtest`, `select`, `promote`, `run_training_cycle` | modelo, relatório, decisão e promoção auditáveis |
 | Forecast | `forecast`, `get_forecast` | distribuição preditiva preservada |
 | Composição | `variable`, `transform`, `backtest_expression`, `compose`, `get_composition_run`, `get_composed_forecast` | grafo, seleção derivada e árvore probabilística coerente |
+| Backtest por saída | `get_backtest_metrics` | métricas arquivadas da combinação selecionada para uma folha, grupo ou total |
+| Atribuição | `explain_projection`, `explain_projection_error` | impacto de cada entrada na média projetada e no erro assinado de uma saída em um período |
 | Simulação e risco | `simulate`, `assess_risk` | trajetórias conjuntas e probabilidades de evento |
 | Monitoramento | `start_monitoring`, `process_observation` | surpresa, CUSUM, EWMA, alerta e próximo forecast |
 | Consulta | `get_champion`, `get_model_run`, `get_status`, `list_events`, `list_alerts` | estado operacional sem mutação |
 
 Os atributos `config`, `repository`, `models`, `detectors` e `capabilities` são públicos para
 inspeção. Registries podem receber adaptadores adicionais antes de construir o motor.
+
+### Métricas de backtest da combinação selecionada
+
+`ForecastEngine.get_backtest_metrics(forecast, output=...)` recebe um
+`ComposedForecast` ou seu ID e recupera as métricas da combinação escolhida para
+o `output_name` indicado. A consulta lê a seleção arquivada da edição, sem
+executar um backtest novo.
+
+```python
+resultado = engine.get_backtest_metrics(previsao, output="y")
+if resultado["metrics"] is not None:
+    folha = resultado["metrics"]
+    print(folha["mae"], folha["rmse"], folha["crps"], folha["coverage"])
+    print(folha["by_horizon"][1])
+else:
+    print(resultado["reason"])
+```
+
+- `metrics` inclui MAE, RMSE, CRPS, CRPS normalizado, cobertura, largura média do
+  intervalo e escala. `by_horizon[h]` inclui CRPS, CRPS normalizado, cobertura
+  e `n`, o número de avaliações naquele horizonte.
+- `selection_run_id` identifica a seleção arquivada. `composition_run_id`
+  identifica o ajuste usado na emissão. O retorno também inclui `forecast_id`
+  e `combination_id` para auditoria.
+- Quando a edição carece de métricas arquivadas para a combinação ou para a
+  expressão da saída, o método retorna `metrics=None`, com
+  `reason="no_archived_scores"` ou `"output_not_scored"`. Um nome que não
+  pertence à previsão gera `ValidationError`.
+
+Para uma folha como `y = a * b * c + d`, os números avaliam a distribuição de
+`y`. Para inspecionar os ajustes das entradas previstas, consulte
+`previsao.selected_model_runs` e use `engine.get_model_run()`.
+[Consulta pelo workflow mensal](sqlite_e_fechamento_mensal.md#consultar-o-backtest-da-seleção-por-folha)
+
+### Impacto das entradas em uma projeção
+
+`ForecastEngine.explain_projection()` atribui a diferença entre a média publicada de uma
+saída e uma referência aos insumos da sua expressão. Use o objeto da previsão ou seu ID,
+e forneça a expressão usada para publicar a saída. `period` aceita um horizonte a partir de
+1 ou a data exata de um alvo, por exemplo `"2024-10-31"` em uma previsão mensal.
+
+```python
+# outputs é o mapa de expressões que a aplicação passou a engine.compose().
+impacto = engine.explain_projection(
+    forecast_id, outputs["total"], output="total", period=1,
+    baseline={"a": 10.0, "b": 1.17, "c": 4.0, "d": 2.0},
+)
+print(impacto.baseline_mean, impacto.forecast_mean)
+print(impacto.contributions)
+print(impacto.reconciliation_error)  # próximo de zero
+```
+
+Os valores de referência podem vir do último realizado, de um orçamento ou de outro
+cenário de comparação escolhido pela aplicação. Uma contribuição positiva eleva a média
+em relação à referência, e uma negativa a reduz. Os valores têm a unidade da saída.
+Uma variável compartilhada entre folhas aparece uma vez no resultado do agregado.
+Constantes da expressão permanecem fixas. Séries conhecidas podem contribuir quando o
+valor futuro difere da referência.
+
+Para o alvo $t$, o motor calcula o valor de cada subconjunto $S$ de entradas usando
+as trajetórias da edição publicada. Na coluna $t$, as entradas de $S$ recebem seus
+valores publicados em cada caminho e as demais recebem sua referência $b_i$. Os
+valores dos outros períodos ficam fixos como publicados. Para $M$ caminhos e fórmula
+$g_t$ que avalia a saída no alvo, o valor de $S$ é
+
+$$
+v(S)=\frac{1}{M}\sum_{m=1}^M g_t(X^{(m)}_{S,t},b_{-S};\ X^{(m)}_{\cdot,\ne t}).
+$$
+
+Os valores de Shapley fazem a média do efeito marginal $v(S\cup\{i\})-v(S)$ em todas
+as ordens de inclusão. Assim, o impacto de uma interação como `a * b` é distribuído
+entre as entradas. O alinhamento dos caminhos preserva a dependência entre as
+variáveis que recebem valores publicados em cada avaliação. Em particular, a média
+do produto no forecast inclui sua covariância. Esses valores descrevem a composição
+do motor sob a referência escolhida. Uma interpretação causal exigiria hipóteses
+adicionais sobre o sistema de negócio.
+[Shapley (1953)](https://doi.org/10.1515/9781400881970-018) · [Janzing et al. (2020)](https://proceedings.mlr.press/v108/janzing20a.html)
+
+O cálculo é exato até oito entradas que mudam em relação à referência. Acima disso,
+usa permutações amostradas, com `n_permutations=128` por padrão e `seed` para reprodução.
+Em ambos os casos a soma das contribuições reconcilia a diferença das médias, dentro
+da precisão numérica. A atribuição atual explica a média da saída. O resultado inclui
+o método, os valores de referência, o alvo, o ID da publicação e a quantidade de caminhos.
+
+O SQLite guarda os valores simulados das entradas junto da previsão, para que a explicação
+possa ser calculada após a reabertura do banco. O código das fórmulas fica na aplicação.
+Previsões anteriores ao recurso continuam consultáveis. Para atribuição, use uma nova
+publicação que contenha as trajetórias de entrada.
+
+### Impacto no erro de projeção
+
+Com os realizados das entradas no alvo, `ForecastEngine.explain_projection_error()`
+usa a mesma previsão publicada e substitui, para cada subconjunto $S$, as trajetórias
+das entradas de $S$ pelos respectivos realizados na coluna do alvo. Os caminhos das
+demais entradas ficam conforme publicados. As contribuições Shapley distribuem a
+diferença entre a média após substituir todas as entradas e a média originalmente
+publicada.
+
+```python
+erro = engine.explain_projection_error(
+    forecast_id, outputs["total"], output="total", period=1,
+    actuals={"a": 10.2, "b": 1.18, "c": 3.7, "d": 2.1},
+)
+print(erro.error, erro.contributions, erro.context_gap)
+```
+
+Para ilustrar, suponha `Y = A * B` com média projetada de 13 e realizado de 8.
+Se substituir só `A` elevar a média para 16 e substituir só `B` reduzir para 6,
+o impacto de `A` é $((16-13)+(8-6))/2=+2{,}5$. O impacto de `B` é
+$((6-13)+(8-16))/2=-7{,}5$. A soma, $-5$, é o erro assinado.
+
+Por padrão o motor calcula o realizado com a fórmula aplicada às entradas
+realizadas em uma matriz de um período. Passe `actual` se a aplicação já tiver um
+valor realizado da saída. Para uma fórmula dependente de outros períodos, a média
+com todas as entradas do alvo substituídas pode divergir desse realizado. A
+identidade reportada é `error = sum(contributions.values()) + context_gap`.
+`reconciliation_error` mede o resíduo numérico da identidade.
+[Atribuição no fechamento e consulta por data-base](sqlite_e_fechamento_mensal.md#explicar-o-erro-no-fechamento-e-a-partir-de-uma-data-base)
 
 ## 5. Dados e tempo
 

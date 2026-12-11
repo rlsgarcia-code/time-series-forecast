@@ -4,13 +4,14 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from functools import reduce
 from operator import add
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
 from ._sqlite_codec import pack
+from .attribution import ProjectionAttribution, _target_position, identity
 from .candidate_policy import CandidatePolicy
 from .composition import (
     ComposedForecast, CompositionPolicy, CompositionRun, ForecastVariable,
@@ -141,6 +142,111 @@ class MonthlyWorkflow:
     def get_latest_forecast(self, workflow_id: str) -> ComposedForecast:
         return self.repository.get_composed_forecast(self._state(workflow_id)["forecast_id"])
 
+    def get_backtest_metrics(
+        self, workflow_id: str, *, output: str, base_date: str | pd.Timestamp | None = None,
+        forecast_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Recupera as métricas da seleção de uma publicação atual ou histórica."""
+        forecast = self._published_forecast(self._state(workflow_id), base_date, forecast_id)
+        return self.engine.get_backtest_metrics(forecast, output=output)
+
+    def explain_projection(
+        self, workflow_id: str, *, output: str, period: int | str | pd.Timestamp,
+        baseline: Mapping[str, float] | None = None, forecast_id: str | None = None,
+        base_date: str | pd.Timestamp | None = None,
+        n_permutations: int = 128, seed: int | None = None,
+    ) -> ProjectionAttribution:
+        """Explica um nó da árvore em relação aos realizados disponíveis na publicação."""
+        state = self._state(workflow_id)
+        forecast = self._published_forecast(state, base_date, forecast_id)
+        outputs = self._archived_outputs(state, forecast)
+        if output not in outputs:
+            raise ValidationError(f"saída ausente no forecast: {output}")
+        reference = forecast.metadata["attribution_baseline"] if baseline is None else baseline
+        return self.engine.explain_projection(
+            forecast, outputs[output], output=output, period=period, baseline=reference,
+            n_permutations=n_permutations, seed=seed,
+        )
+
+    def analyze_month(
+        self, workflow_id: str, *, output: str, period: int | str | pd.Timestamp,
+        base_date: str | pd.Timestamp | None = None, forecast_id: str | None = None,
+        baseline: Mapping[str, float] | None = None,
+        actuals_version: Literal["original", "revised"] = "original",
+        available_at: pd.Timestamp | None = None, n_permutations: int = 128, seed: int | None = None,
+    ):
+        """Explain a published projection and, when available, its realized error."""
+        if actuals_version not in ("original", "revised"):
+            raise ValidationError("actuals_version deve ser 'original' ou 'revised'")
+        if available_at is not None and actuals_version != "revised":
+            raise ValidationError("available_at requer actuals_version='revised'")
+        as_of = None if available_at is None else _available_at(available_at)
+        state = self._state(workflow_id)
+        forecast = self._published_forecast(state, base_date, forecast_id)
+        target = forecast.targets[_target_position(forecast.targets, period)]
+        closing = self.get_closing(workflow_id, target)
+        outputs = self._archived_outputs(state, forecast)
+        if output not in outputs:
+            raise ValidationError(f"saída ausente no forecast: {output}")
+        reference = forecast.metadata["attribution_baseline"] if baseline is None else baseline
+        projection = self.engine.explain_projection(
+            forecast, outputs[output], output=output, period=target, baseline=reference,
+            n_permutations=n_permutations, seed=seed,
+        )
+        actuals, error = None, None
+        if closing is not None:
+            if actuals_version == "original":
+                actuals = closing["actuals"] | closing["known_actuals"]
+            else:
+                end = None if as_of is None else _timestamp_key(as_of)
+                actuals = self._actuals_at(state, end, month=target, missing_ok=True)
+        if actuals is not None:
+            error = self.engine.explain_projection_error(
+                forecast, outputs[output], output=output, period=target, actuals=actuals,
+                n_permutations=n_permutations, seed=seed,
+            )
+        return {"forecast_id": forecast.forecast_id, "base_date": pd.Timestamp(forecast.metadata["cutoff"]),
+                "target": target, "projection": projection, "error": error,
+                "actuals_version": actuals_version, "available_at": as_of,
+                "error_status": "ok" if error is not None else "actual_unavailable"}
+
+    def _published_forecast(self, state, base_date, forecast_id):
+        workflow_id = state["workflow_id"]
+        if base_date is not None and forecast_id is not None:
+            raise ValidationError("informe base_date ou forecast_id")
+        if base_date is not None:
+            zone = state["cutoff"].tz
+            try:
+                cutoff = pd.Timestamp(base_date)
+                cutoff = (cutoff.tz_localize(zone, ambiguous="NaT", nonexistent="NaT")
+                          if cutoff.tz is None else cutoff.tz_convert(zone))
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("base_date deve ser um corte mensal no fuso do workflow") from exc
+            if not _is_month_end(cutoff):
+                raise ValidationError("base_date deve ser um corte mensal no fuso do workflow")
+            row = self.repository._sql(
+                "SELECT forecast_id FROM workflow_publications WHERE workflow_id=? AND cutoff=? "
+                "ORDER BY sequence DESC LIMIT 1", workflow_id, _timestamp_key(cutoff),
+            ).fetchone()
+            if row is None:
+                raise ValidationError("nenhuma previsão publicada para a data-base informada")
+            forecast_id = row[0]
+        forecast = self.engine.get_composed_forecast(forecast_id or state["forecast_id"])
+        if forecast.metadata.get("workflow_id") != workflow_id:
+            raise ValidationError("a previsão não pertence ao workflow informado")
+        return forecast
+
+    def _archived_outputs(self, state, forecast):
+        if not forecast.input_paths:
+            raise ValidationError("previsão arquivada sem trajetórias de entrada; publique uma nova previsão para atribuir")
+        tree = self.get_hierarchy(state["workflow_id"], forecast.metadata["hierarchy_id"])
+        variables = {name: ForecastVariable.leaf(name, mode="forecast", source=sid)
+                     for name, sid in state["series"].items()}
+        for name in state["known"]:
+            source = pd.Series(forecast.input_paths[name][0], index=forecast.targets)
+            variables[name] = self.engine.variable(name, source, mode="known")
+        return self._build_graph(tree, variables)
+
     def get_closing(self, workflow_id, month):
         return self.repository._record(
             "SELECT payload FROM monthly_closings WHERE workflow_id=? AND month=?",
@@ -168,7 +274,7 @@ class MonthlyWorkflow:
         end = None if available_at is None else _timestamp_key(_available_at(available_at))
         return self._actuals_at(state, end)
 
-    def _actuals_at(self, state, end, *, month=None):
+    def _actuals_at(self, state, end, *, month=None, missing_ok=False):
         target = None if month is None else _timestamp_key(month)
         rows = self.repository._sql(
             """WITH ranked AS (
@@ -182,6 +288,8 @@ class MonthlyWorkflow:
             state["workflow_id"], end, end, target, target,
         ).fetchall()
         if not rows:
+            if missing_ok:
+                return None
             raise ValidationError("histórico versionado indisponível para a data solicitada")
         by_input = {name: {} for name in (*state["series"], *state["known"])}
         for name, target, value in rows:
@@ -297,7 +405,7 @@ class MonthlyWorkflow:
                 if not isinstance(expression, ForecastVariable):
                     raise ValidationError("a fórmula deve construir uma ForecastVariable")
                 result = self.engine.transform(
-                    node.formula_id, _identity, expression, version=node.formula_version,
+                    node.formula_id, identity, expression, version=node.formula_version,
                 )
             else:
                 result = reduce(add, (build(child) for child in children[node.node_id]))
@@ -314,14 +422,23 @@ class MonthlyWorkflow:
         return outputs
 
     def _emit(self, state, outputs, run, cutoff, *, batch_id=None):
+        baseline = {}
+        for leaf in collect_leaves(outputs).values():
+            if leaf.mode == "forecast":
+                baseline[leaf.name] = float(self.engine.get_series(leaf.source).values[-1])
+            elif leaf.mode == "known":
+                baseline[leaf.name] = float(leaf.source.loc[cutoff])
         metadata = {"workflow_id": state["workflow_id"], "hierarchy_id": state["hierarchy_id"],
-                    "selection_run_id": state["champion_id"], "cutoff": cutoff.isoformat()}
+                    "selection_run_id": state["champion_id"], "cutoff": cutoff.isoformat(),
+                    "attribution_baseline": baseline}
         if batch_id is not None:
             metadata["source_batch_id"] = batch_id
-        return self.engine.compose(
+        forecast = self.engine.compose(
             outputs, model_ref=run, horizon=24, n_paths=state["n_paths"], seed=state["seed"],
             metadata=metadata,
         )
+        self.repository._save_publication(state["workflow_id"], cutoff, forecast.forecast_id)
+        return forecast
 
     def start_workflow(
         self, workflow_id: str, hierarchy: HierarchyVersion, histories: Mapping[str, pd.Series | TimeSeries],
@@ -461,7 +578,7 @@ class MonthlyWorkflow:
 
     @staticmethod
     def _realized_outputs(outputs, published, actuals):
-        if {k: v.expression_id for k, v in outputs.items()} != dict(published.expression_ids):
+        if any(node.expression_id != published.expression_ids.get(name) for name, node in outputs.items()):
             raise ValidationError("as fórmulas carregadas diferem da previsão publicada")
         values = {leaf.expression_id: np.array([[
             actuals[leaf.name] if leaf.mode in ("forecast", "known") else float(leaf.source)
@@ -470,8 +587,34 @@ class MonthlyWorkflow:
 
     def _closing_scores(self, state, tree, outputs, previous, actuals):
         realized = self._realized_outputs(outputs, previous, actuals)
-        return tuple(self._score(state["workflow_id"], node, previous, realized[node.output_name],
-                                 state["pit_clip"]) for node in tree.nodes)
+        scores = []
+        for node in tree.nodes:
+            output = node.output_name
+            actual = realized[output]
+            score = self._score(state["workflow_id"], node, previous, actual, state["pit_clip"])
+            score["attribution"] = self._closing_attribution(previous, outputs[output], output, actuals, actual)
+            scores.append(score)
+        return tuple(scores)
+
+    def _closing_attribution(self, forecast, expression, output, actuals, actual):
+        if not forecast.input_paths:
+            return {"status": "unavailable", "reason": "missing_input_paths"}
+        result = {"status": "ok"}
+        try:
+            report = self.engine.explain_projection(
+                forecast, expression, output=output, period=1, baseline=forecast.metadata["attribution_baseline"],
+            )
+            result["projection"] = {**asdict(report), "delta": report.delta}
+        except ValidationError as exc:
+            result.update(status="partial", projection_reason=str(exc))
+        try:
+            report = self.engine.explain_projection_error(
+                forecast, expression, output=output, period=1, actuals=actuals, actual=actual,
+            )
+            result["error"] = {**asdict(report), "error": report.error, "context_gap": report.context_gap}
+        except ValidationError as exc:
+            result.update(status="partial" if "projection" in result else "unavailable", error_reason=str(exc))
+        return result
 
     def _save_closing(self, state, month, previous, forecast, actuals, known_actuals, vintages, scores):
         workflow_id = state["workflow_id"]
@@ -855,10 +998,6 @@ class MonthlyWorkflow:
             self.repository._sql("DELETE FROM detector_checkpoints WHERE workflow_id=?", workflow_id)
             self._update({**state, "forecast_id": forecast.forecast_id})
             return forecast
-
-
-def _identity(values):
-    return values
 
 
 def _validate_selection_config(config, policy):

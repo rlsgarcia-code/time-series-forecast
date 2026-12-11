@@ -198,6 +198,12 @@ def test_end_to_end_composition_is_causal_persisted_and_pathwise_coherent() -> N
         forecast.paths["total"], forecast.paths["leaf/a"] + forecast.paths["leaf/b"]
     )
     assert repository.get_composed_forecast(forecast.forecast_id) == forecast
+    metrics = engine.get_backtest_metrics(forecast.forecast_id, output="leaf/a")
+    assert metrics["selection_run_id"] == metrics["composition_run_id"] == run.composition_run_id
+    assert metrics["metrics"] == run.scores[0]["by_output"]["leaf/a"]
+    assert metrics["reason"] is None
+    with pytest.raises(ValidationError, match="saída ausente"):
+        engine.get_backtest_metrics(forecast, output="missing")
     risk = engine.assess_risk(
         forecast.distributions["total"], ThresholdRisk(limit=3.0, n_paths=500, seed=2)
     )

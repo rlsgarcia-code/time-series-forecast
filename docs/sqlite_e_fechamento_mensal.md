@@ -159,6 +159,82 @@ especificações, publica uma previsão no corte corrente e reinicia os detector
 e árvores anteriores continuam acessíveis por ID. Um conjunto diferente de entradas exige
 um novo workflow.
 
+### Explicar a projeção de um mês com valores de Shapley
+
+`MonthlyWorkflow.explain_projection()` explica uma folha, grupo ou total pelo nome
+da saída. O método compara o mês escolhido com os últimos realizados de cada entrada
+no corte da emissão. Os valores de referência ficam associados àquela edição,
+inclusive após uma recarga retroativa.
+
+```python
+with open_engine(database) as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    impacto = workflow.explain_projection(WORKFLOW_ID, output="total", period=1)
+    print(impacto.target, impacto.baseline_mean, impacto.forecast_mean)
+    print(impacto.contributions)
+```
+
+No exemplo, o impacto de `b` atribui a diferença entre o calendário divulgado para
+o alvo e o último `b` realizado. O impacto de `d` inclui sua participação nas duas
+folhas. Use `baseline={"a": 10.0, "b": 1.17, "c": 4.0, "d": 2.0}` para comparar
+com valores planejados. Para consultar uma edição anterior com trajetórias arquivadas,
+informe `forecast_id` e mantenha a versão original das fórmulas registrada.
+[Formulação matemática e API de baixo nível](engine_api.md#impacto-das-entradas-em-uma-projeção)
+
+### Explicar o erro no fechamento e a partir de uma data-base
+
+O fechamento mensal inclui atribuição por variável em `score["attribution"]` para
+cada folha, grupo e total. Isso vale tanto para `close_month()` quanto para uma
+`reload_history()` que fecha o mês seguinte. Nos dois casos, `get_closing()` devolve
+o resultado arquivado com a edição usada para pontuar o mês; reenviar o lote devolve
+a mesma atribuição.
+
+```python
+with open_engine(database) as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    fechamento = workflow.get_closing(WORKFLOW_ID, mes)
+    score = next(s for s in fechamento["scores"] if s["output_name"] == "total")
+    if score["attribution"]["status"] == "ok":
+        print(score["attribution"]["projection"]["contributions"])
+        print(score["attribution"]["error"]["contributions"])
+```
+
+Para analisar um mês a partir de um corte anterior, use `analyze_month()`. Aqui
+`CUTOFF` é a data-base da primeira publicação e `mes` é a competência analisada.
+O período também pode ser um horizonte inteiro contado a partir da edição escolhida.
+
+```python
+with open_engine(database) as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    analise = workflow.analyze_month(
+        WORKFLOW_ID, output="total", base_date=CUTOFF, period=mes,
+    )
+    print(analise["projection"].contributions)
+    erro = analise["error"]
+    if erro is not None:
+        print(erro.forecast_mean, erro.actual, erro.error, erro.contributions)
+```
+
+`base_date` seleciona a última edição arquivada **naquele corte**. Se houve
+republicação no mesmo corte, use `forecast_id` para especificar a edição que você
+quer comparar. Sem esses dois argumentos, o método usa a publicação vigente.
+Antes de fechar o alvo, a consulta retorna a atribuição da projeção e `error=None`.
+Por padrão, depois do fechamento ela usa os realizados originais. Para usar valores
+corrigidos, passe `actuals_version="revised"` e, se quiser reproduzir um ponto no
+tempo, `available_at=<instante com fuso>`. A consulta lê a previsão, a árvore e os
+realizados arquivados. Os detectores só avançam no fechamento operacional.
+
+O erro é assinado, `realizado - média prevista`. Contribuições positivas indicam
+quanto a entrada puxou o realizado para cima em relação à projeção. Para fórmulas
+mensais como `a * b * c + d`, as contribuições somam o erro, salvo arredondamento.
+Se uma transformação usar outros períodos, `context_gap` identifica a diferença
+entre o contexto dos caminhos publicados e o cálculo do realizado com as entradas
+da competência. Previsões antigas sem trajetórias de entrada ficam com atribuição
+indisponível no fechamento. Caso uma substituição gere um valor indefinido, como
+uma divisão por zero, o fechamento registra que aquela explicação está indisponível
+ou incompleta e preserva a pontuação operacional.
+[Método e exemplo matemático](engine_api.md#impacto-no-erro-de-projeção)
+
 ## Recarga completa e revisão retroativa
 
 Uma extração mensal pode trazer o próximo realizado e corrigir competências já fechadas.
@@ -296,6 +372,28 @@ avaliação torna obsoletas as aprovações ainda pendentes. Após uma revisão 
 `review_models()` identifica seus resultados como exploratórios e `approve_selection()`
 bloqueia a promoção. A seleção com reconstrução de dados por origem fica para uma próxima etapa.
 [Relacionamentos e histórico de cargas](relacionamentos_banco.md#3-cargas-com-revisões-retroativas)
+
+## Consultar o backtest da seleção por folha
+
+`MonthlyWorkflow.get_backtest_metrics()` consulta as métricas que embasaram a
+seleção associada a uma previsão. Use o nome da saída cadastrado na árvore.
+
+```python
+with open_engine(database) as engine:
+    workflow = MonthlyWorkflow(engine, formulas=formulas)
+    resultado = workflow.get_backtest_metrics(WORKFLOW_ID, output="y", base_date=CUTOFF)
+    if resultado["metrics"] is not None:
+        folha = resultado["metrics"]
+        print(folha["crps"], folha["coverage"])
+        print(folha["by_horizon"][24])
+```
+
+Sem data-base ou ID, a consulta usa a publicação vigente. `base_date` escolhe
+a última edição daquele corte. Use `forecast_id` para escolher uma edição
+específica. Reajustes mensais mantêm o vínculo com o backtest da seleção.
+Quando uma troca de fórmula ou de árvore gera uma edição sem backtest
+arquivado, o método retorna `metrics=None` e informa o motivo em `reason`.
+[Campos do retorno e API do motor](engine_api.md#métricas-de-backtest-da-combinação-selecionada)
 
 ## Revisar e aprovar a seleção
 

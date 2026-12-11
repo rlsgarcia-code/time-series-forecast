@@ -15,7 +15,9 @@ fechamentos e decisões de seleção entre reinícios.
 | Implantação | `start_workflow()` | Valida históricos e calendário, faz o backtest das combinações e publica os próximos **24 meses** para folhas, grupos e total. |
 | A cada mês fechado | `close_month()` | Calcula os realizados das folhas e dos agregados e os compara com a **previsão de um mês à frente já publicada**. Atualiza PIT, CUSUM e EWMA, incorpora os dados, reajusta os parâmetros das mesmas especificações e publica uma nova janela de 24 meses. |
 | Consulta e auditoria | `get_latest_forecast()`, `get_closing()`, `get_hierarchy()` | Recupera distribuições, sinais e a versão da árvore usada no fechamento. O mesmo lote reenviado retorna o resultado gravado. |
+| Impacto por variável | `explain_projection()`, `analyze_month()` | Usa Shapley para explicar a projeção e o erro assinado quando há realizado. O fechamento guarda as duas atribuições, e a consulta aceita uma data-base histórica. [Exemplo mensal](docs/sqlite_e_fechamento_mensal.md#explicar-o-erro-no-fechamento-e-a-partir-de-uma-data-base) |
 | Fim do trimestre ou desvio persistente | `review_models()` | Compara a combinação vigente e as alternativas nas mesmas origens e vintages. Retorna CRPS, cobertura e número de avaliações por horizonte. A aplicação decide quando disparar a revisão. |
+| Métricas por folha | `get_backtest_metrics()` | Consulta o desempenho da combinação selecionada por saída e horizonte na edição atual ou histórica. [Exemplo de consulta](docs/sqlite_e_fechamento_mensal.md#consultar-o-backtest-da-seleção-por-folha) |
 | Troca aprovada | `approve_selection()` | Registra a decisão do analista e usa a combinação aprovada na próxima emissão. A previsão anterior continua disponível pelo seu ID. |
 
 Por exemplo, para a folha $Y=A\cdot B\cdot C+D$, os realizados de $A$, $C$ e $D$ atualizam

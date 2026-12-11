@@ -153,6 +153,15 @@ def test_monthly_restart_rollback_and_tree_versions(workflow_setup, monkeypatch)
     with open_engine(path) as engine:
         app = MonthlyWorkflow(engine, formulas=FORMULAS)
         np.testing.assert_array_equal(app.get_latest_forecast("budget").paths["y"], initial.paths["y"])
+        old_attribution = app.explain_projection("budget", output="total", period=1)
+        assert set(old_attribution.contributions) == {"a", "b", "c", "d"}
+        assert old_attribution.baseline_values["b"] == b.iloc[56]
+        assert old_attribution.contributions["b"] != 0
+        assert old_attribution.forecast_mean == initial.distributions["total"].mean[0]
+        assert old_attribution.reconciliation_error == pytest.approx(0)
+        awaiting = app.analyze_month("budget", output="total", base_date=dates[56], period=dates[57])
+        assert awaiting["projection"] == old_attribution
+        assert awaiting["error"] is None and awaiting["error_status"] == "actual_unavailable"
         with pytest.raises(ValidationError, match="próximo mês"):
             app.close_month("budget", dates[58], actuals[1], {"b": b.iloc[58]})
         with pytest.raises(ValidationError, match="incompleto"):
@@ -174,6 +183,12 @@ def test_monthly_restart_rollback_and_tree_versions(workflow_setup, monkeypatch)
         assert score["actual"] == value
         assert score["pit"] == np.mean(initial.paths["y"][:, 0] <= value)
         assert score["ewma"]["sequence"] == 1
+        report = score["attribution"]
+        assert report["status"] == "ok"
+        assert report["error"]["actual"] == score["actual"]
+        assert report["error"]["forecast_id"] == initial.forecast_id
+        assert report["error"]["context_gap"] == pytest.approx(0)
+        assert sum(report["error"]["contributions"].values()) == pytest.approx(report["error"]["error"])
     with open_engine(path) as engine:
         app = MonthlyWorkflow(engine, formulas=FORMULAS)
         repeat = app.close_month("budget", dates[57], actuals[0], {"b": b.iloc[57]}, vintages=vintage)
@@ -199,6 +214,23 @@ def test_monthly_restart_rollback_and_tree_versions(workflow_setup, monkeypatch)
         assert app.get_hierarchy("budget", old_version) == tree()
         assert app.get_hierarchy("budget") == tree("2")
         assert app.get_closing("budget", dates[58])["hierarchy_id"] == old_version
+        assert app.explain_projection("budget", output="total", period=dates[57],
+                                      forecast_id=initial.forecast_id) == old_attribution
+        replay_analysis = app.analyze_month("budget", output="total", base_date="2024-09-30", period=dates[58])
+        error = replay_analysis["error"]
+        assert replay_analysis["forecast_id"] == initial.forecast_id
+        assert error.horizon == 2
+        assert error.forecast_mean == initial.distributions["total"].mean[1]
+        assert error.actual == next(s["actual"] for s in second["scores"] if s["output_name"] == "total")
+        assert error.reconciliation_error == pytest.approx(0)
+        most_recent_at_cutoff = app.analyze_month("budget", output="total", base_date=dates[58], period=1)
+        assert most_recent_at_cutoff["forecast_id"] == activated.forecast_id
+        unscored = app.get_backtest_metrics("budget", output="y")
+        assert unscored["forecast_id"] == activated.forecast_id
+        assert unscored["metrics"] is None and unscored["reason"] == "no_archived_scores"
+        historical = app.get_backtest_metrics("budget", output="y", base_date=dates[56])
+        assert historical["forecast_id"] == initial.forecast_id
+        assert historical["metrics"]["by_horizon"][24]["n"] == 4
 
 
 def test_model_review_scores_incumbent_and_horizons(workflow_setup):
@@ -251,6 +283,13 @@ def test_approved_selection_only_changes_the_next_issue(workflow_setup):
         assert engine.get_composition_run(new.composition_run_id).selected_specs == (
             engine.get_composition_run(review["challenger_id"]).selected_specs
         )
+        metrics = app.get_backtest_metrics("budget", output="y", forecast_id=new.forecast_id)
+        challenger = engine.get_composition_run(review["challenger_id"])
+        expected = next(score for score in challenger.scores
+                        if score["combination_id"] == review["challenger"]["combination_id"])
+        assert metrics["selection_run_id"] == review["challenger_id"]
+        assert metrics["composition_run_id"] == new.composition_run_id != metrics["selection_run_id"]
+        assert metrics["metrics"] == expected["by_output"]["y"]
 
 
 def test_simultaneous_duplicate_closings_commit_once(workflow_setup):
@@ -299,6 +338,7 @@ def test_reload_with_new_month_and_later_revised_scores(workflow_setup):
         original = app.get_closing("budget", month)
         assert original["forecast_id"] == batch["forecast_id"]
         assert all(s["ewma"]["sequence"] == 1 for s in original["scores"])
+        assert all(s["attribution"]["error"]["forecast_id"] == initial.forecast_id for s in original["scores"])
         assert app.close_month("budget", month, actuals[0], {"b": b.iloc[57]}, vintages=vintages)["idempotent_replay"]
         before = app.get_actuals_as_of("budget", release - pd.Timedelta(minutes=1))
         assert before["d"].iloc[0] == pytest.approx(payload["histories"]["d"].iloc[0] - 2)
@@ -322,6 +362,17 @@ def test_reload_with_new_month_and_later_revised_scores(workflow_setup):
         assert latest.selected_model_runs == prior.selected_model_runs
         np.testing.assert_array_equal(latest.paths["total"], latest.paths["y"] + latest.paths["w"])
         assert app.get_closing("budget", month) == original
+        operational = app.analyze_month("budget", output="y", forecast_id=initial.forecast_id, period=month)
+        revised = app.analyze_month("budget", output="y", forecast_id=initial.forecast_id, period=month,
+                                    actuals_version="revised")
+        unavailable = app.analyze_month("budget", output="y", forecast_id=initial.forecast_id, period=month,
+                                        actuals_version="revised", available_at=release - pd.Timedelta(minutes=1))
+        assert unavailable["error"] is None
+        assert operational["error"].actual_values["b"] == b.iloc[57]
+        assert revised["error"].actual_values["b"] == revised_b
+        assert operational["projection"] == revised["projection"]
+        assert operational["error"].forecast_mean == revised["error"].forecast_mean
+        assert revised["error"].reconciliation_error == pytest.approx(0)
         old_tree = latest.metadata["hierarchy_id"]
         score = next(s for s in app.score_revised_month("budget", month)["scores"] if s["node_id"] == "y")
         expected = actuals[0]["a"] * revised_b * actuals[0]["c"] + actuals[0]["d"]
@@ -427,6 +478,7 @@ def test_migration_seeds_only_current_snapshot_and_keeps_original_closing(workfl
                                   vintages=(KnownVintage("b", dates[81], dates[57], b.iloc[81]),))
     with sqlite3.connect(path) as conn:
         conn.executescript("""
+            DROP TABLE workflow_publications;
             DROP TABLE batch_series_revisions;
             DROP TABLE actual_versions;
             DROP TABLE source_batches;
@@ -434,9 +486,10 @@ def test_migration_seeds_only_current_snapshot_and_keeps_original_closing(workfl
         """)
     with open_engine(path) as engine:
         app = MonthlyWorkflow(engine, formulas=FORMULAS)
-        assert engine.repository._sql("PRAGMA user_version").fetchone()[0] == 2
+        assert engine.repository._sql("PRAGMA user_version").fetchone()[0] == 3
         assert engine.repository._sql("PRAGMA foreign_key_check").fetchall() == []
         baseline = app.get_reload("budget", "__migration__")
+        assert app.analyze_month("budget", output="y", base_date=dates[56], period=dates[57])["error"] is not None
         assert baseline["cutoff"] == dates[57]
         with pytest.raises(ValidationError, match="indisponível"):
             app.get_actuals_as_of("budget", baseline["available_at"] - pd.Timedelta(seconds=1))
@@ -447,6 +500,24 @@ def test_migration_seeds_only_current_snapshot_and_keeps_original_closing(workfl
         later = app.reload_history("budget", batch_id="post-migration", available_at=baseline["available_at"],
                                    **reload_data(app))
         assert not later["republished"]
+
+
+def test_closing_preserves_monitoring_when_prior_forecast_has_no_input_paths(workflow_setup):
+    path, dates, b, actuals, initial, *_ = workflow_setup
+    month = dates[57]
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        header = engine.repository._record(
+            "SELECT payload FROM composed_forecasts WHERE id=?", initial.forecast_id,
+        )
+        header.pop("input_paths")
+        engine.repository._sql("UPDATE composed_forecasts SET payload=? WHERE id=?",
+                               pack(header), initial.forecast_id)
+        result = app.close_month("budget", month, actuals[0], {"b": b.iloc[57]},
+                                 vintages=(KnownVintage("b", dates[81], month, b.iloc[81]),))
+        assert all(score["attribution"] == {"status": "unavailable", "reason": "missing_input_paths"}
+                   and score["ewma"]["sequence"] == 1 for score in result["scores"])
+        assert app.analyze_month("budget", output="total", period=1)["projection"].forecast_id == result["forecast_id"]
 
 
 def test_simultaneous_reloads_and_retry_after_next_closing(workflow_setup):

@@ -1,6 +1,7 @@
 """Ferramentas didáticas para o Time Series Lab."""
 
 from .engine import ForecastEngine
+from .attribution import ProjectionAttribution, ProjectionErrorAttribution
 from .monthly_workflow import HierarchyNode, HierarchyVersion, KnownVintage, MonthlyWorkflow
 from .sqlite_repository import SQLiteRepository, open_engine
 from .composition import (
@@ -168,6 +169,8 @@ __all__ = [
     "CandidatePlan",
     "CandidatePolicy",
     "ComposedForecast",
+    "ProjectionAttribution",
+    "ProjectionErrorAttribution",
     "CompositionPolicy",
     "CompositionRun",
     "CycleResult",

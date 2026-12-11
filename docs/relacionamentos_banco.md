@@ -93,9 +93,10 @@ simples do exemplo.
 | Relação | Cardinalidade | Chave ou vínculo |
 |---|---|---|
 | Composição → previsões compostas | 1 para várias possíveis | `composed_forecasts.run_id → composition_runs.id`. O cabeçalho guarda os alvos, a linhagem e `metadata["hierarchy_id"]`. |
+| Workflow → publicações por data-base | 1 para várias | `workflow_publications` vincula `workflow_id`, `cutoff` e `forecast_id`. `sequence` ordena edições no mesmo corte e a consulta por ID escolhe uma edição específica. |
 | Previsão → distribuições | 1 para várias | `composed_outputs` tem chave `(forecast_id, name)`. `name` corresponde ao `output_name` do nó na versão indicada pelo cabeçalho. A distribuição contém os horizontes da saída. |
 | Workflow → fechamentos | 1 para vários | `monthly_closings` tem chave `(workflow_id, month)`. Cada fechamento tem três referências: versão da árvore, previsão avaliada (`previous_forecast_id`) e previsão emitida (`forecast_id`). |
-| Fechamento → pontuações | 1 por nó avaliado | `monthly_scores` tem chave `(workflow_id, month, node_id)` e referência ao fechamento. A versão do nó vem de `monthly_closings.hierarchy_id`. O registro inclui realizado, PIT e sinais. |
+| Fechamento → pontuações | 1 por nó avaliado | `monthly_scores` tem chave `(workflow_id, month, node_id)` e referência ao fechamento. A versão do nó vem de `monthly_closings.hierarchy_id`. O registro inclui realizado, PIT, sinais e atribuição da saída quando disponível. |
 | Workflow e nó → estado do detector | 1 estado corrente por nó monitorado | `detector_checkpoints` tem chave `(workflow_id, node_id)`. Guarda os acumuladores usados no próximo fechamento. |
 | Workflow → revisões de modelo → aprovações | Várias revisões, 0 ou 1 aprovação por revisão | `model_reviews` referencia o workflow e a composição candidata. `selection_approvals.review_id` é chave primária e referência à revisão. |
 
@@ -112,7 +113,7 @@ aplicação. As referências materializadas por chaves estrangeiras estão no DD
 
 ## 3. Cargas com revisões retroativas
 
-O esquema SQLite v2 preserva os valores recebidos pela recarga completa e pelo
+O esquema SQLite preserva os valores recebidos pela recarga completa e pelo
 fechamento incremental. A mesma competência pode aparecer em várias cargas, com
 valores diferentes.
 

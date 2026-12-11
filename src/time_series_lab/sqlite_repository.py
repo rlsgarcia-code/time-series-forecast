@@ -13,7 +13,7 @@ from .contracts import CycleResult, RepositoryConflictError, ValidationError, ut
 from .engine import ForecastEngine
 
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _SCHEMA = """
 CREATE TABLE series (id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
     FOREIGN KEY(id, revision) REFERENCES series_revisions(series_id, revision)
@@ -128,6 +128,14 @@ CREATE TABLE batch_series_revisions (
     FOREIGN KEY(series_id, new_revision) REFERENCES series_revisions(series_id, revision));
 """
 
+_PUBLICATION_SCHEMA = """
+CREATE TABLE workflow_publications (
+    sequence INTEGER PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES workflows(id)
+    DEFERRABLE INITIALLY DEFERRED,
+    cutoff TEXT NOT NULL, forecast_id TEXT NOT NULL UNIQUE REFERENCES composed_forecasts(id));
+CREATE INDEX publications_by_cutoff ON workflow_publications(workflow_id, cutoff, sequence);
+"""
+
 
 def _timestamp_key(value):
     return pd.Timestamp(value).tz_convert("UTC").isoformat(timespec="nanoseconds")
@@ -156,14 +164,18 @@ class SQLiteRepository:
                         self._create_tables(_RELOAD_SCHEMA)
                         if version == 1:
                             self._seed_legacy_batches()
-                        self._connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+                    if version < 3:
+                        self._create_tables(_PUBLICATION_SCHEMA)
+                        if version:
+                            self._index_archived_publications()
+                    self._connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
         except BaseException:
             self.close()
             raise
 
     def _schema_version(self):
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, _SCHEMA_VERSION):
+        if version not in (0, 1, 2, _SCHEMA_VERSION):
             raise ValidationError(f"versão de banco SQLite incompatível: {version}")
         return version
 
@@ -190,6 +202,22 @@ class SQLiteRepository:
                 "kind": "migration", "request_hash": "legacy-snapshot",
                 "forecast_id": state["forecast_id"],
             }, values, revisions)
+
+    def _index_archived_publications(self):
+        workflow_ids = {row[0] for row in self._sql("SELECT id FROM workflows")}
+        if not workflow_ids:
+            return
+        for forecast_id, payload in self._sql("SELECT id, payload FROM composed_forecasts ORDER BY rowid"):
+            metadata = unpack(payload)["metadata"]
+            if metadata.get("workflow_id") in workflow_ids and "cutoff" in metadata:
+                self._save_publication(metadata["workflow_id"], metadata["cutoff"], forecast_id)
+
+    def _save_publication(self, workflow_id, cutoff, forecast_id):
+        self._sql(
+            "INSERT INTO workflow_publications (workflow_id, cutoff, forecast_id) VALUES (?, ?, ?) "
+            "ON CONFLICT(forecast_id) DO NOTHING",
+            workflow_id, _timestamp_key(cutoff), forecast_id,
+        )
 
     def _save_source_batch(self, batch, values, revisions):
         workflow_id, batch_id = batch["workflow_id"], batch["batch_id"]

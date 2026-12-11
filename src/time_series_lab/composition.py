@@ -306,6 +306,7 @@ class ComposedForecast:
     scenario: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utc_now)
+    input_paths: Mapping[str, FloatArray] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         targets = pd.DatetimeIndex(self.targets).copy()
@@ -320,6 +321,15 @@ class ComposedForecast:
         object.__setattr__(self, "selected_model_runs", dict(self.selected_model_runs))
         object.__setattr__(self, "input_revisions", dict(self.input_revisions))
         object.__setattr__(self, "metadata", dict(self.metadata))
+        shapes = {distribution.paths.shape for distribution in distributions.values()}
+        inputs = {}
+        for name, values in self.input_paths.items():
+            paths = np.array(values, dtype=float, copy=True)
+            if shapes != {paths.shape} or not np.isfinite(paths).all():
+                raise ValidationError(f"{name}: trajetórias de entrada incompatíveis com o forecast")
+            paths.setflags(write=False)
+            inputs[name] = paths
+        object.__setattr__(self, "input_paths", inputs)
 
     @property
     def paths(self) -> Mapping[str, FloatArray]:
@@ -1104,7 +1114,7 @@ def compose_outputs(
     if expression_ids != dict(run.expression_ids):
         raise ValidationError("a expressão reconstruída não corresponde ao CompositionRun")
     forecast_leaves = tuple(item for item in leaves.values() if item.mode == "forecast")
-    _, aligned = _aligned_series(engine, forecast_leaves)
+    _aligned_series(engine, forecast_leaves)
     raw_paths: dict[str, FloatArray] = {}
     targets: pd.DatetimeIndex | None = None
     input_revisions: dict[str, int] = {}
@@ -1138,6 +1148,8 @@ def compose_outputs(
     )
     evaluated = evaluate_outputs(outputs, leaf_paths)
     distributions = {name: EmpiricalDistribution(paths) for name, paths in evaluated.items()}
+    input_paths = {leaf.name: leaf_paths[leaf.expression_id] for leaf in leaves.values()
+                   if leaf.mode != "constant"}
     payload = {
         "composition_run_id": run.composition_run_id,
         "targets": targets,
@@ -1145,6 +1157,7 @@ def compose_outputs(
         "input_revisions": input_revisions,
         "scenario": scenario,
         "paths": {name: content_id("paths", paths) for name, paths in evaluated.items()},
+        "input_paths": {name: content_id("paths", paths) for name, paths in input_paths.items()},
         "metadata": metadata or {},
     }
     result = ComposedForecast(
@@ -1158,6 +1171,7 @@ def compose_outputs(
         dependency,
         scenario,
         metadata or {},
+        input_paths=input_paths,
     )
     if hasattr(engine.repository, "save_composed_forecast"):
         engine.repository.save_composed_forecast(result)

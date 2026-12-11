@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -11,6 +12,7 @@ import pandas as pd
 from scipy.stats import norm
 
 from .adapters import built_in_adapters
+from .attribution import ProjectionAttribution, ProjectionErrorAttribution, explain_projection, explain_projection_error
 from .candidate_policy import CandidatePlan, CandidatePolicy
 from .composition import (
     ComposedForecast,
@@ -622,6 +624,45 @@ class ForecastEngine:
             metadata=metadata,
         )
 
+    def explain_projection(
+        self,
+        forecast: ComposedForecast | str,
+        expression: ForecastVariable,
+        *,
+        output: str,
+        period: int | str | pd.Timestamp,
+        baseline: Mapping[str, float],
+        n_permutations: int = 128,
+        seed: int | None = None,
+    ) -> ProjectionAttribution:
+        """Atribui a média composta de um alvo às entradas, em relação a uma referência."""
+        if isinstance(forecast, str):
+            forecast = self.get_composed_forecast(forecast)
+        return explain_projection(
+            forecast, expression, output=output, period=period, baseline=baseline,
+            n_permutations=n_permutations, seed=self.config.default_seed if seed is None else seed,
+        )
+
+    def explain_projection_error(
+        self,
+        forecast: ComposedForecast | str,
+        expression: ForecastVariable,
+        *,
+        output: str,
+        period: int | str | pd.Timestamp,
+        actuals: Mapping[str, float],
+        actual: float | None = None,
+        n_permutations: int = 128,
+        seed: int | None = None,
+    ) -> ProjectionErrorAttribution:
+        """Atribui o erro assinado ao substituir entradas previstas pelos respectivos realizados."""
+        if isinstance(forecast, str):
+            forecast = self.get_composed_forecast(forecast)
+        return explain_projection_error(
+            forecast, expression, output=output, period=period, actuals=actuals, actual=actual,
+            n_permutations=n_permutations, seed=self.config.default_seed if seed is None else seed,
+        )
+
     # -------------------------------------------------------- forecast e risco
     def _resolve_run(self, series_id: str, model_ref: str | None) -> ModelRun:
         reference = model_ref or self.config.default_alias
@@ -992,6 +1033,38 @@ class ForecastEngine:
 
     def get_composed_forecast(self, forecast_id: str) -> ComposedForecast:
         return self.repository.get_composed_forecast(forecast_id)
+
+    def get_backtest_metrics(
+        self, forecast: ComposedForecast | str, *, output: str,
+    ) -> dict[str, Any]:
+        """Recupera o backtest que embasou a seleção publicada para uma saída composta."""
+        if isinstance(forecast, str):
+            forecast = self.get_composed_forecast(forecast)
+        if output not in forecast.distributions:
+            raise ValidationError(f"saída ausente no forecast: {output}")
+        selection_id = forecast.metadata.get("selection_run_id", forecast.composition_run_id)
+        selection = self.get_composition_run(selection_id)
+        combination_id = content_id("combination", selection.selected_specs)
+        score = next((row for row in selection.scores if row["combination_id"] == combination_id), None)
+
+        metrics, reason = None, None
+        if score is None:
+            reason = "no_archived_scores"
+        elif selection.expression_ids.get(output) != forecast.expression_ids[output]:
+            reason = "output_not_scored"
+        else:
+            metrics = score["by_output"].get(output)
+            if metrics is None:
+                reason = "output_not_scored"
+        return {
+            "output": output,
+            "forecast_id": forecast.forecast_id,
+            "composition_run_id": forecast.composition_run_id,
+            "selection_run_id": selection.composition_run_id,
+            "combination_id": combination_id,
+            "metrics": deepcopy(metrics),
+            "reason": reason,
+        }
 
     def list_events(self, series_id: str) -> tuple[EngineEvent, ...]:
         return tuple(self.repository.list_events(series_id))
