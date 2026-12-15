@@ -260,6 +260,7 @@ def _validate_bindings(rows, nodes, inputs, formulas):
     for name, (_, row) in inputs.items():
         if name not in linked:
             raise row.error("input_name", f"entrada {name!r} sem vínculo em leaf_inputs")
+    return names_by_leaf
 
 
 def _read_actuals(rows, config, inputs):
@@ -288,11 +289,6 @@ def _read_actuals(rows, config, inputs):
             raise location.error("month", f"{name!r} tem lacuna em {missing_month:%Y-%m-%d} até o corte")
         series = pd.Series([records[t][0] for t in expected], index=expected, name=name, dtype=float)
         (histories if mode == "forecast" else known)[name] = series
-    common_start = max(series.index[0] for series in histories.values())
-    for name, series in known.items():
-        if series.index[0] > common_start:
-            first_row = actuals[name][series.index[0]][1]
-            raise first_row.error("month", f"{name!r} deve ter realizados desde {common_start:%Y-%m-%d}")
     return histories, known
 
 
@@ -313,29 +309,33 @@ def _read_calendar(rows, config, known):
     return tuple(vintages.values())
 
 
-def _validate_initial_coverage(batch):
+def _validate_initial_coverage(batch, names_by_leaf):
     config, backtest = batch.config, BACKTEST
-    start = max(series.index[0] for series in batch.histories.values())
-    common = pd.date_range(start, config.cutoff, freq=MONTH_END)
-    minimum = backtest.initial_train_size + backtest.horizon
-    if len(common) < minimum:
-        raise WorkbookError(f"config!linha 2 [cutoff] backtest exige {minimum} meses comuns; recebido {len(common)}")
+    start = min(series.index[0] for series in batch.histories.values())
+    calendar = pd.date_range(start, config.cutoff, freq=MONTH_END)
     earliest_release = {}
     for row in batch.vintages:
         key = row.input_name, row.target
         earliest_release[key] = min(row.as_of, earliest_release.get(key, row.as_of))
     future = pd.date_range(config.cutoff + MONTH_END, periods=backtest.horizon, freq=MONTH_END)
-    windows = [(config.cutoff, future)]
-    windows.extend((common[i - 1], common[i:i + backtest.horizon])
-                   for i in range(backtest.initial_train_size, len(common) - backtest.horizon + 1, backtest.step))
-    for cutoff, targets in windows:
-        for name in batch.known_actuals:
+
+    def check(names, cutoff, targets):
+        for name in sorted(names):
             for target in targets:
                 as_of = earliest_release.get((name, target))
                 if as_of is None or as_of > cutoff:
                     raise WorkbookError("calendar!linha 1 [input_name, target, as_of] "
                                         f"falta divulgação de {name!r} para {target:%Y-%m-%d} "
                                         f"disponível no corte {cutoff:%Y-%m-%d}")
+
+    check(batch.known_actuals, config.cutoff, future)
+    for origin in range(backtest.initial_train_size, len(calendar), backtest.step):
+        cutoff, first_target = calendar[origin - 1], calendar[origin]
+        active = {name for name, series in batch.histories.items() if series.index[0] <= cutoff}
+        active_known = {name for name, series in batch.known_actuals.items() if series.index[0] <= first_target}
+        required = set().union(*(names & active_known for names in names_by_leaf.values()
+                                 if names <= active | active_known))
+        check(required, cutoff, calendar[origin:origin + backtest.horizon])
 
 
 def load_workbook(path: str | Path, *, formulas: FormulaRegistry) -> WorkbookInput:
@@ -351,7 +351,7 @@ def load_workbook(path: str | Path, *, formulas: FormulaRegistry) -> WorkbookInp
         config = _read_config(list(_read_rows(book, "config")))
         hierarchy, nodes = _read_hierarchy(_read_rows(book, "nodes"))
         inputs = _read_inputs(_read_rows(book, "inputs"))
-        _validate_bindings(_read_rows(book, "leaf_inputs"), nodes, inputs, formulas)
+        names_by_leaf = _validate_bindings(_read_rows(book, "leaf_inputs"), nodes, inputs, formulas)
         histories, known = _read_actuals(_read_rows(book, "actuals"), config, inputs)
         vintages = _read_calendar(_read_rows(book, "calendar"), config, known)
     except ParseError as exc:
@@ -360,7 +360,7 @@ def load_workbook(path: str | Path, *, formulas: FormulaRegistry) -> WorkbookInp
         book.close()
     batch = WorkbookInput(config, hierarchy, histories, known, vintages)
     if config.batch_id is None:
-        _validate_initial_coverage(batch)
+        _validate_initial_coverage(batch, names_by_leaf)
     return batch
 
 

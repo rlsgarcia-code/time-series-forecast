@@ -41,10 +41,14 @@ def _statsmodels_tuple(function: Callable[..., Any], *args: Any, **kwargs: Any) 
 
 
 def _acf_tuple(values: np.ndarray, lag: int) -> tuple[float, ...]:
+    if not values.size or np.all(values == values[0]):
+        return (1.0,) + (np.nan,) * lag
     return tuple(float(value) for value in acf(values, nlags=lag, fft=True))
 
 
 def _pacf_tuple(values: np.ndarray, lag: int) -> tuple[float, ...]:
+    if not values.size or np.all(values == values[0]):
+        return (1.0,) + (np.nan,) * lag
     return tuple(float(value) for value in pacf(values, nlags=lag, method="ywm"))
 
 
@@ -52,8 +56,23 @@ def characterize_series(series: TimeSeries, *, max_lag: int = 24) -> SeriesProfi
     """Extrai evidências descritivas; não seleciona modelo automaticamente."""
 
     values = np.asarray(series.values, dtype=float)
-    if values.size < 12:
-        raise ValidationError("caracterização exige ao menos 12 observações")
+    constant = bool(np.all(values == values[0]))
+    if constant or values.size < 12:
+        reason = "nível observado invariável" if constant else "menos de 12 observações para os testes estatísticos"
+        correlations = (1.0, np.nan)
+        level = float(values.mean())
+        families = ("constant",) if constant else ("empirical_level",)
+        return SeriesProfile(
+            series.series_id, len(values),
+            {"mean": level, "std": 0.0 if constant else float(np.std(values, ddof=1)),
+             "min": float(values.min()), "max": float(values.max()), "median": float(np.median(values)),
+             "skewness": np.nan, "excess_kurtosis": np.nan, "trend_slope": 0.0, "trend_strength": 0.0,
+             "zero_fraction": float(np.mean(values == 0))},
+            correlations, correlations, np.nan, np.nan, np.nan,
+            series.timestamps, values, np.full_like(values, level), values - level, np.diff(values),
+            correlations, correlations, correlations, np.nan, np.nan, np.nan, np.nan, 0.0,
+            (ModelChoiceEvidence("history", reason, reason, families),), families,
+        )
     lag = _safe_lag(values.size, max_lag)
     time = np.arange(values.size, dtype=float)
     slope, intercept = np.polyfit(time, values, 1)
@@ -158,6 +177,7 @@ def characterize_series(series: TimeSeries, *, max_lag: int = 24) -> SeriesProfi
             "excess_kurtosis": float(stats.kurtosis(values, bias=False)),
             "trend_slope": float(slope),
             "trend_strength": trend_strength,
+            "zero_fraction": float(np.mean(values == 0)),
         },
         acf=_acf_tuple(values, lag),
         pacf=_pacf_tuple(values, lag),
@@ -205,7 +225,13 @@ def _residual_components(
     family = run.spec.family
     variance: np.ndarray | None = None
 
-    if family == "ar1":
+    if family in {"constant", "empirical_level"}:
+        level = run.state["level"] if family == "constant" else np.mean(run.state["values"])
+        fitted = np.full_like(values, level)
+        observed, timestamps = values, series.timestamps
+        residuals = observed - fitted
+        variance = np.full_like(values, np.var(residuals))
+    elif family == "ar1":
         fitted = float(run.state["intercept"]) + float(run.state["phi"]) * values[:-1]
         observed = values[1:]
         timestamps = series.timestamps[1:]
@@ -275,10 +301,24 @@ def diagnose_residuals(
     timestamps, observed, fitted, residuals, variance = _residual_components(series, run)
     mask = np.isfinite(observed) & np.isfinite(fitted) & np.isfinite(residuals)
     if variance is not None:
-        mask &= np.isfinite(variance) & (variance > 0)
+        mask &= np.isfinite(variance) & (variance >= 0)
     timestamps = timestamps[mask]
     observed, fitted, residuals = observed[mask], fitted[mask], residuals[mask]
     variance = None if variance is None else np.asarray(variance)[mask]
+    if residuals.size and (residuals.size < 12 or np.all(residuals == residuals[0])) and run.spec.family in {
+        "constant", "empirical_level",
+    }:
+        scale = residuals.std()
+        standardized = np.zeros_like(residuals) if scale == 0 else residuals / scale
+        theoretical, sample = stats.probplot(standardized, dist="norm", fit=False)
+        return ResidualDiagnostics(
+            series.series_id, run.model_run_id, run.spec.family, timestamps, observed, fitted, residuals,
+            standardized, variance, (1.0, np.nan), (1.0, np.nan), (1.0, np.nan), theoretical, sample,
+            {"residual_mean": float(residuals.mean()), "residual_std": float(residuals.std()),
+             "ljung_box_pvalue": np.nan, "squared_ljung_box_pvalue": np.nan,
+             "jarque_bera_pvalue": np.nan, "arch_lm_pvalue": np.nan},
+            ("testes residuais indisponíveis por tamanho ou ausência de variação",),
+        )
     if residuals.size < 12:
         raise ValidationError("diagnóstico residual exige ao menos 12 resíduos válidos")
     scale = np.sqrt(variance) if variance is not None else np.repeat(np.std(residuals, ddof=1), residuals.size)

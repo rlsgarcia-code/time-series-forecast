@@ -80,6 +80,43 @@ caminhos marginais ───────────────► caminhos con
 O treinamento termina em um `CompositionRun`. O forecast operacional posterior reconstrói os
 caminhos a partir desse manifesto e devolve um `ComposedForecast`.
 
+### Históricos de comprimentos diferentes e séries intermitentes
+
+As entradas previstas compartilham frequência, fuso e corte operacional. Cada ajuste
+usa o prefixo disponível da própria série. O calendário de avaliação começa após o
+treino inicial contado desde a série mais longa. Uma saída pode ser pontuada quando
+suas entradas previstas já têm histórico e seus realizados estão disponíveis. Por
+isso, uma folha antiga pode ter mais origens avaliadas que o total da árvore.
+Os cálculos usam divulgações de entradas conhecidas com `as_of <= cutoff` em cada origem.
+
+Cada origem pontua os alvos já observados, até o horizonte configurado. Com 38 meses
+e treino inicial de 30, a primeira origem pode pontuar até o oitavo horizonte. As
+seguintes pontuam menos. A emissão mensal continua a projetar 24 meses. Consulte
+`by_horizon[h]["n"]` para distinguir evidência disponível de um horizonte com `n=0`.
+Uma saída sem origens avaliáveis fica sem métricas arquivadas. Se nenhuma saída tem
+origens, a inicialização pode emitir o baseline e o manifesto fica sem scores.
+
+O motor verifica em cada origem se a especificação pode ser estimada. Uma regressão
+AR(1) com intercepto exige que as defasagens tenham variação, por exemplo. O backtest
+univariado registra a rejeição em `BacktestReport.rejections` e usa as origens comuns
+às candidatas restantes na seleção. No backtest composto, o manifesto registra a
+rejeição e o fallback declarado, permitindo comparar as combinações nas mesmas origens.
+`CompositionRun.rejections` informa entrada, corte, motivo e família de fallback.
+Cada score também informa quantas origens foram processadas por família efetiva.
+Erros de contrato, de código ou de cobertura de vintages continuam sendo reportados.
+
+- `ConstantSpec` é uma distribuição pontual para um histórico observado invariável.
+  Se todos os realizados são zero, cada caminho contém zero em todos os horizontes.
+- `EmpiricalLevelSpec` usa a distribuição empírica dos valores observados como
+  baseline para históricos curtos ou intermitentes. Se ocorreram $k$ zeros em $n$
+  meses, a massa marginal em zero é $k/n$. A simulação usa reamostragem dos valores
+  observados. O baseline assume frequência e magnitude estáveis e carece de dinâmica
+  própria de sazonalidade, tendência e intervalos entre ocorrências.
+- Falta de dado permanece distinta de zero observado. Informe pelo menos um valor
+  para cada entrada prevista. Um início tardio indica que a observação anterior
+  é desconhecida. Lacunas internas, células vazias e valores não finitos exigem
+  correção na origem.
+
 ## 4. Entradas e grafo
 
 Um único tipo imutável, `ForecastVariable`, representa folhas e nós derivados. As folhas possuem
@@ -189,10 +226,16 @@ O motor converte o PIT para uma escala comum:
 $$z_{i,t}=\Phi^{-1}(\operatorname{clip}(u_{i,t},10^{-6},1-10^{-6})).$$
 
 Essa normalização não afirma que $X_i$ seja normal. A hipótese marginal continua sendo a do
-adaptador. Para CDF empírica, os PITs ficam numa grade de passo $1/M$ e carregam erro de Monte
-Carlo.
+adaptador. Para distribuições empíricas, o motor usa o ponto médio do salto,
+$u=(F(x^-)+F(x))/2$. Uma previsão pontual confirmada tem PIT $0{,}5$ e $z=0$.
+Uma observação fora do ponto cai na cauda correspondente após o clipping.
+O PIT de ponto médio é discreto e sua distribuição esperada depende das massas.
 
 ## 8. Dependência residual sincronizada
+
+A estimação deixa marginais pontuais e entradas com pouca evidência emparelhada
+fora do bloco de correlação quando há dados suficientes para estimar esse bloco
+nas outras séries. Na simulação, trajetórias pontuais permanecem idênticas.
 
 ### 8.1 Matriz de erros
 

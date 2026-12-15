@@ -17,11 +17,14 @@ from .contracts import (
     ARIMASpec,
     AdditiveShockScenario,
     BaselineScenario,
+    ConstantSpec,
     EmpiricalDistribution,
+    EmpiricalLevelSpec,
     ForcedRegimeScenario,
     GARCH11Spec,
     GaussianDistribution,
     GaussianMixtureDistribution,
+    IneligibleModelError,
     LocalLevelSpec,
     ModelAdapter,
     ModelCapabilities,
@@ -78,6 +81,99 @@ def _ar1_covariance(phi: float, sigma: float, horizon: int) -> np.ndarray:
     return covariance
 
 
+def _is_constant(values: np.ndarray) -> bool:
+    return bool(np.all(values == values[0]))
+
+
+def validate_fit(series: TimeSeries, spec: ModelSpec) -> None:
+    """Reject structurally ineligible built-in specs before numerical fitting."""
+    values = series.values
+    if isinstance(spec, ConstantSpec):
+        if not _is_constant(values):
+            raise IneligibleModelError("modelo constante exige nível observado invariável")
+        return
+    if isinstance(spec, EmpiricalLevelSpec):
+        return
+    if not isinstance(spec, (AR1Spec, ARIMASpec, LocalLevelSpec, GARCH11Spec, TwoRegimeGaussianSpec)):
+        return
+    if _is_constant(values):
+        raise IneligibleModelError("histórico sem variação")
+    minimum = 30 if isinstance(spec, GARCH11Spec) else 8 if isinstance(spec, TwoRegimeGaussianSpec) else 4
+    if isinstance(spec, ARIMASpec):
+        p, d, q = spec.order
+        minimum = max(minimum, p + d + q + 3)
+    if len(values) < minimum:
+        raise IneligibleModelError(f"histórico exige ao menos {minimum} observações")
+    if isinstance(spec, AR1Spec):
+        lagged = values[:-1]
+        if spec.include_intercept and np.linalg.matrix_rank(np.column_stack((np.ones_like(lagged), lagged))) < 2:
+            raise IneligibleModelError("AR(1) exige variação nos valores defasados")
+        if not spec.include_intercept and not np.any(lagged):
+            raise IneligibleModelError("AR(1) sem intercepto exige regressor não nulo")
+    if isinstance(spec, ARIMASpec) and _is_constant(np.diff(values, n=spec.order[1])):
+        raise IneligibleModelError("histórico diferenciado sem variação")
+    if isinstance(spec, TwoRegimeGaussianSpec):
+        _, counts = np.unique(values, return_counts=True)
+        if len(values) - counts.max() < 2:
+            raise IneligibleModelError("dois regimes exigem variação além de uma ocorrência isolada")
+
+
+def operational_spec(engine, series, preferred):
+    """Resolve the deployed family using only the history available at this cutoff."""
+    if _is_constant(series.values) and "constant" in engine.models.families:
+        return ConstantSpec()
+    try:
+        validate_fit(series, preferred)
+    except IneligibleModelError:
+        if "empirical_level" not in engine.models.families:
+            raise
+        return EmpiricalLevelSpec()
+    return preferred
+
+
+class EmpiricalLevelAdapter:
+    family = "empirical_level"
+    version = "1.0"
+    capabilities = ModelCapabilities()
+
+    def fit(self, series, spec):
+        if not isinstance(spec, EmpiricalLevelSpec):
+            raise ValidationError("EmpiricalLevelAdapter exige EmpiricalLevelSpec")
+        return {"values": series.values}, {"nobs": len(series.values), "n_nonzero": int(np.count_nonzero(series.values))}
+
+    def forecast(self, run, horizon, *, seed):
+        _validate_horizon_paths(horizon, 1)
+        values = run.state["values"]
+        if len(values) == 1:
+            return EmpiricalDistribution(np.full((2, horizon), values[0]))
+        rng = np.random.default_rng(seed)
+        return EmpiricalDistribution(np.column_stack([rng.permutation(values) for _ in range(horizon)]))
+
+    def simulate(self, run, horizon, n_paths, *, scenario, seed):
+        _validate_horizon_paths(horizon, n_paths)
+        paths = np.random.default_rng(seed).choice(run.state["values"], size=(n_paths, horizon))
+        return _post_process_scenario(paths, scenario)
+
+
+class ConstantAdapter:
+    family = "constant"
+    version = "1.0"
+    capabilities = ModelCapabilities()
+
+    def fit(self, series, spec):
+        if not isinstance(spec, ConstantSpec):
+            raise ValidationError("ConstantAdapter exige ConstantSpec")
+        validate_fit(series, spec)
+        return {"level": float(series.values[-1])}, {"nobs": len(series.values)}
+
+    def forecast(self, run, horizon, *, seed):
+        return EmpiricalDistribution(self.simulate(run, horizon, 2, scenario=BaselineScenario(), seed=seed))
+
+    def simulate(self, run, horizon, n_paths, *, scenario, seed):
+        _validate_horizon_paths(horizon, n_paths)
+        return _post_process_scenario(np.full((n_paths, horizon), run.state["level"]), scenario)
+
+
 class AR1Adapter:
     family = "ar1"
     version = "1.0"
@@ -90,15 +186,19 @@ class AR1Adapter:
     ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
         if not isinstance(spec, AR1Spec):
             raise ValidationError("AR1Adapter exige AR1Spec")
-        fit = fit_ar1_ols(series.values)
-        intercept = fit.intercept if spec.include_intercept else 0.0
+        validate_fit(series, spec)
+        intercept = 0.0
         if not spec.include_intercept:
             lagged, response = series.values[:-1], series.values[1:]
             phi = float(lagged @ response / (lagged @ lagged))
             residuals = response - phi * lagged
             sigma = float(np.sqrt(residuals @ residuals / (response.size - 1)))
         else:
-            phi, sigma, residuals = fit.phi, fit.sigma, fit.residuals
+            try:
+                fit = fit_ar1_ols(series.values)
+            except np.linalg.LinAlgError as exc:
+                raise IneligibleModelError("regressão AR(1) numericamente singular") from exc
+            intercept, phi, sigma, residuals = fit.intercept, fit.phi, fit.sigma, fit.residuals
         state = {
             "intercept": float(intercept),
             "phi": float(phi),
@@ -106,7 +206,7 @@ class AR1Adapter:
             "last_value": float(series.values[-1]),
         }
         diagnostics = {
-            "nobs": int(fit.nobs),
+            "nobs": len(series.values) - 1,
             "residual_mean": float(np.mean(residuals)),
             "residual_std": float(np.std(residuals, ddof=1)),
             "stationary": bool(abs(phi) < 1),
@@ -127,6 +227,8 @@ class AR1Adapter:
             mean = last + c * h
         else:
             mean = phi**h * last + c * (1 - phi**h) / (1 - phi)
+        if sigma == 0:
+            return EmpiricalDistribution(np.broadcast_to(mean, (2, horizon)))
         return GaussianDistribution(mean, _ar1_covariance(phi, sigma, horizon))
 
     def simulate(
@@ -180,9 +282,14 @@ class ARIMAAdapter:
         if not isinstance(spec, ARIMASpec):
             raise ValidationError("ARIMAAdapter exige ARIMASpec")
         trend = spec.trend if spec.trend is not None else ("c" if spec.order[1] == 0 else "n")
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", ConvergenceWarning)
-            result = ARIMA(series.values, order=spec.order, trend=trend).fit()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", ConvergenceWarning)
+                result = ARIMA(series.values, order=spec.order, trend=trend).fit()
+        except np.linalg.LinAlgError as exc:
+            raise IneligibleModelError("ajuste ARIMA numericamente singular") from exc
+        if not np.isfinite(result.params).all() or not np.isfinite(result.llf):
+            raise IneligibleModelError("ajuste ARIMA produziu parâmetros ou verossimilhança não finitos")
         state = {
             "history": tuple(float(value) for value in series.values),
             "order": tuple(spec.order),
@@ -528,6 +635,8 @@ class TwoRegimeGaussianAdapter:
 
 def built_in_adapters() -> tuple[ModelAdapter, ...]:
     return (
+        ConstantAdapter(),
+        EmpiricalLevelAdapter(),
         AR1Adapter(),
         ARIMAAdapter(),
         LocalLevelAdapter(),

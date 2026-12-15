@@ -13,7 +13,7 @@ fechamentos e decisões de seleção entre reinícios.
 | Quando | Operação | O que acontece |
 |---|---|---|
 | Implantação | `start_workflow()` | Valida históricos e calendário, faz o backtest das combinações e publica os próximos **24 meses** para folhas, grupos e total. |
-| A cada mês fechado | `close_month()` | Calcula os realizados das folhas e dos agregados e os compara com a **previsão de um mês à frente já publicada**. Atualiza PIT, CUSUM e EWMA, incorpora os dados, reajusta os parâmetros das mesmas especificações e publica uma nova janela de 24 meses. |
+| A cada mês fechado | `close_month()` | Compara os realizados com a **previsão de um mês à frente já publicada**, atualiza PIT, CUSUM e EWMA e emite mais 24 meses. Reajusta as especificações elegíveis e atualiza o baseline de entradas que mudaram de estado. |
 | Consulta e auditoria | `get_latest_forecast()`, `get_closing()`, `get_hierarchy()` | Recupera distribuições, sinais e a versão da árvore usada no fechamento. O mesmo lote reenviado retorna o resultado gravado. |
 | Impacto por variável | `explain_projection()`, `analyze_month()` | Usa Shapley para explicar a projeção e o erro assinado quando há realizado. O fechamento guarda as duas atribuições, e a consulta aceita uma data-base histórica. [Exemplo mensal](docs/sqlite_e_fechamento_mensal.md#explicar-o-erro-no-fechamento-e-a-partir-de-uma-data-base) |
 | Fim do trimestre ou desvio persistente | `review_models()` | Compara a combinação vigente e as alternativas nas mesmas origens e vintages. Retorna CRPS, cobertura e número de avaliações por horizonte. A aplicação decide quando disparar a revisão. |
@@ -23,6 +23,10 @@ fechamentos e decisões de seleção entre reinícios.
 Por exemplo, para a folha $Y=A\cdot B\cdot C+D$, os realizados de $A$, $C$ e $D$ atualizam
 as séries previstas. O $B$ realizado entra no cálculo de $Y$ naquele mês. As versões divulgadas
 do calendário de $B$ entram na projeção seguinte.
+
+Séries com inícios diferentes mantêm seus históricos individuais. Séries constantes
+podem ter variância zero, e o backtest usa os horizontes já observados de cada saída.
+[Método para históricos diferentes e séries intermitentes](docs/metodo_composicao_probabilistica.md#históricos-de-comprimentos-diferentes-e-séries-intermitentes)
 
 O exemplo a seguir usa um banco de origem sintético. Ele percorre a árvore, lê o vínculo de
 cada folha com suas entradas e busca o histórico de cada série distinta em uma única consulta

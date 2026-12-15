@@ -12,6 +12,8 @@ import pandas as pd
 from .contracts import (
     AR1Spec,
     ARIMASpec,
+    ConstantSpec,
+    EmpiricalLevelSpec,
     GARCH11Spec,
     LocalLevelSpec,
     ModelSpec,
@@ -143,6 +145,7 @@ class CandidatePolicy:
         *,
         series_kind: str = "level",
         available_families: Sequence[str] = (
+            "constant", "empirical_level",
             "ar1",
             "arima",
             "local_level",
@@ -154,6 +157,18 @@ class CandidatePolicy:
             raise ValidationError("series_kind deve ser level ou returns")
 
         available = set(available_families)
+        if profile.suggested_models in (("constant",), ("empirical_level",)):
+            spec = ConstantSpec() if profile.suggested_models == ("constant",) else EmpiricalLevelSpec()
+            if spec.family not in available:
+                raise ValidationError(f"adaptador {spec.family} não está registrado no motor")
+            reason = profile.evidence[0].interpretation
+            decision = CandidateDecision("included", "limited_history", spec.family, spec, reason, {})
+            return CandidatePlan(
+                content_id("candidate_plan", (profile.series_id, spec, profile.nobs, self)),
+                profile.series_id, (spec,), (decision,),
+                {"series_kind": series_kind, "candidate_count": 1, "candidate_budget": self.max_candidates},
+                asdict(self),
+            )
         decisions: list[CandidateDecision] = []
         candidates: list[ModelSpec] = []
         seen: set[ModelSpec] = set()
@@ -231,6 +246,13 @@ class CandidatePolicy:
                 CandidateDecision(
                     "excluded", rule, family, spec, reason, dict(evidence or {})
                 )
+            )
+
+        if profile.summary.get("zero_fraction", 0.0) >= 0.5 and "empirical_level" in available:
+            add(
+                EmpiricalLevelSpec(), rule="intermittent_benchmark",
+                reason="ao menos metade dos realizados é zero; baseline preserva a massa observada em zero",
+                evidence={"zero_fraction": profile.summary["zero_fraction"]},
             )
 
         # Benchmarks simples permanecem mesmo quando a caracterização é ambígua.

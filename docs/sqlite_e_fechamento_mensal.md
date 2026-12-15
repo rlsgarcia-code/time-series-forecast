@@ -98,6 +98,10 @@ são séries pandas ou `TimeSeries`. Cada entrada conhecida tem uma série de va
 e uma sequência de `KnownVintage(input_name, target, as_of, value)`. O calendário disponível
 no corte deve cobrir os 24 alvos. As versões históricas precisam cobrir os alvos do backtest.
 Por padrão, a seleção inicial usa treino inicial de 30 meses, horizonte de 24 e avanço mensal.
+Cada entrada aproveita seu histórico. Avalie a quantidade de evidência em
+`get_backtest_metrics()["metrics"]["by_horizon"][h]["n"]`, quando houver métricas para a saída.
+Uma entrada com somente zeros observados pode iniciar com projeção pontual em zero.
+[Históricos diferentes e séries intermitentes](metodo_composicao_probabilistica.md#históricos-de-comprimentos-diferentes-e-séries-intermitentes)
 `selected_run` aceita um `CompositionRun` causal compatível com o grafo, com os modelos já
 armazenados na base e ajustados às revisões atuais.
 
@@ -134,8 +138,11 @@ with open_engine(database) as engine:
 ```
 
 - O fechamento usa o forecast anterior de um passo, persiste PIT, CUSUM e EWMA e publica
-  24 meses após reajustar as mesmas especificações. A dependência permanece fixa até a aprovação
-  de uma nova seleção. Cada série aleatória registrada no serviço pertence a um workflow.
+  24 meses após reajustar as especificações elegíveis. Quando chega a primeira ocorrência
+  em uma série antes invariável, o motor passa para o baseline empírico, até uma seleção
+  posterior. A edição registra o ajuste efetivo em `selected_model_runs`, e
+  `selection_run_id` preserva a decisão que a embasou. A dependência aprovada permanece
+  em vigor, e caminhos pontuais mantêm variância zero.
 - O commit reúne valores realizados, calendário, ajustes, previsões, estado dos detectores e
   ponteiro de publicação. Se houver falha, repita o mesmo pedido. O reenvio idêntico devolve o
   resultado anterior com `idempotent_replay=True`. Um conteúdo diferente para o mesmo mês gera

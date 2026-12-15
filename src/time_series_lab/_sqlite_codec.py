@@ -13,7 +13,7 @@ import pandas as pd
 
 from .composition import ComposedForecast, CompositionRun, DependencyDiagnostics
 from .contracts import (
-    AR1Spec, ARIMASpec, CycleResult, EmpiricalDistribution, EngineEvent, Forecast,
+    AR1Spec, ARIMASpec, ConstantSpec, CycleResult, EmpiricalDistribution, EmpiricalLevelSpec, EngineEvent, Forecast,
     GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LocalLevelSpec,
     ModelRun, MonitoringEvent, MonitoringPolicy, MonitoringSession, Observation,
     TimeSeries, TwoRegimeGaussianSpec, ValidationError,
@@ -22,7 +22,7 @@ from .contracts import (
 
 _TYPES = {
     cls.__name__: cls for cls in (
-        AR1Spec, ARIMASpec, CycleResult, EmpiricalDistribution, EngineEvent, Forecast,
+        AR1Spec, ARIMASpec, ConstantSpec, CycleResult, EmpiricalDistribution, EmpiricalLevelSpec, EngineEvent, Forecast,
         GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LocalLevelSpec,
         ModelRun, MonitoringEvent, MonitoringPolicy, MonitoringSession, Observation,
         TimeSeries, TwoRegimeGaussianSpec, ComposedForecast, CompositionRun,

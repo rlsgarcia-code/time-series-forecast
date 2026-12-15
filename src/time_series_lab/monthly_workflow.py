@@ -11,13 +11,17 @@ import pandas as pd
 from scipy.stats import norm
 
 from ._sqlite_codec import pack
+from .adapters import operational_spec
 from .attribution import ProjectionAttribution, _target_position, identity
 from .candidate_policy import CandidatePolicy
 from .composition import (
     ComposedForecast, CompositionPolicy, CompositionRun, ForecastVariable,
     collect_leaves, evaluate_outputs,
 )
-from .contracts import BacktestConfig, Observation, RepositoryConflictError, TimeSeries, ValidationError, content_id, utc_now
+from .contracts import (
+    BacktestConfig, EmpiricalLevelSpec, IneligibleModelError, Observation, RepositoryConflictError,
+    TimeSeries, ValidationError, content_id, utc_now,
+)
 from .detectors import CusumDetector, EwmaDetector
 from .engine import ForecastEngine
 from .sqlite_repository import SQLiteRepository, _timestamp_key
@@ -479,10 +483,8 @@ class MonthlyWorkflow:
             if any(s.cutoff != cutoff or str(s.timestamps.tz) != zone for s in registered):
                 raise ValidationError("históricos exigem mesmo corte e fuso")
             past = {name: _dated_values(series, zone, cutoff) for name, series in known_actuals.items()}
-            common_start = max(series.timestamps[0] for series in registered)
-            common_history = pd.date_range(common_start, cutoff, freq="ME")
             for name, values in past.items():
-                if any(target not in values for target in common_history):
+                if not values or any(target not in values for target in pd.date_range(min(values), cutoff, freq="ME")):
                     raise ValidationError(f"histórico realizado de {name} incompleto")
 
             config = backtest or BacktestConfig(30, horizon=24, seed=seed)
@@ -546,8 +548,8 @@ class MonthlyWorkflow:
             raise ValidationError("as fórmulas carregadas diferem da seleção aprovada")
         fits = {}
         for name, sid in state["series"].items():
-            spec = champion.selected_specs[name]
             series = self.engine.get_series(sid)
+            spec = operational_spec(self.engine, series, champion.selected_specs[name])
             reusable = () if previous is None else (
                 previous.selected_model_runs[name], champion.selected_model_runs[name],
             )
@@ -559,11 +561,17 @@ class MonthlyWorkflow:
                     fits[name] = run
                     break
             else:
-                fits[name] = self.engine.fit(sid, spec)
+                try:
+                    fits[name] = self.engine.fit(sid, spec)
+                except IneligibleModelError:
+                    fallback = operational_spec(self.engine, series, EmpiricalLevelSpec())
+                    if fallback == spec or fallback.family not in self.engine.models.families:
+                        raise
+                    fits[name] = self.engine.fit(sid, fallback)
         models = {name: run.model_run_id for name, run in fits.items()}
         refit = CompositionRun(
             content_id("refit", (champion.composition_run_id, ids, models)), ids, models,
-            champion.selected_specs, {name: fit.series_revision for name, fit in fits.items()},
+            {name: fit.spec for name, fit in fits.items()}, {name: fit.series_revision for name, fit in fits.items()},
             {}, (), champion.dependency, champion.causal,
         )
         self.repository.save_composition_run(refit)
@@ -889,6 +897,8 @@ class MonthlyWorkflow:
             policy = composition_policy or CompositionPolicy(**state["composition_policy"])
             _validate_selection_config(config, policy)
             policy = replace(policy, coverage_range=None)
+        incumbent = {name: operational_spec(self.engine, series, champion.selected_specs[name])
+                     for name, series in histories.items()}
         with SQLiteRepository(":memory:") as scratch:
             reviewer = ForecastEngine(
                 repository=scratch, config=self.engine.config, models=self.engine.models,
@@ -898,7 +908,7 @@ class MonthlyWorkflow:
                 scratch.add_series(series)
             challenger = reviewer.backtest_expression(
                 outputs, backtest=config, candidate_policy=candidates, policy=policy,
-                incumbent=champion.selected_specs,
+                incumbent=incumbent,
             )
             fits = [scratch.get_model_run(ref) for ref in challenger.selected_model_runs.values()]
         if exploratory:
@@ -919,7 +929,7 @@ class MonthlyWorkflow:
                 key = content_id("combination", specs)
                 return next(row for row in challenger.scores if row["combination_id"] == key)
 
-            baseline, candidate = score(champion.selected_specs), score(challenger.selected_specs)
+            baseline, candidate = score(incumbent), score(challenger.selected_specs)
             data_revision = state.get("data_revision", 0)
             review_id = content_id("review", (
                 workflow_id, state["hierarchy_id"], state["champion_id"],
@@ -966,10 +976,10 @@ class MonthlyWorkflow:
                 raise RepositoryConflictError("a série mudou fora do fechamento")
             baseline = review["incumbent"]["aggregate_normalized_crps"]
             challenger = review["challenger"]
-            output = challenger["by_output"][review["root_output"]]
+            output = challenger["by_output"].get(review["root_output"])
             if (not long_horizon_adequate or baseline <= 0
                     or challenger["aggregate_normalized_crps"] > .95 * baseline
-                    or output["coverage"] < .80
+                    or output is None or output["coverage"] < .80
                     or any(output["by_horizon"].get(h, {}).get("n", 0) <= 0 for h in range(13, 25))):
                 raise ValidationError("challenger não atende aos critérios de promoção")
             approval["approved_at"] = utc_now()
@@ -1044,7 +1054,7 @@ def _closing_hash(workflow_id, month, actuals, known_actuals, vintages):
 
 
 def _pit_z(paths, actual, clip):
-    pit = float(np.mean(paths <= actual))
+    pit = float((np.mean(paths < actual) + np.mean(paths <= actual)) / 2)
     return pit, float(norm.ppf(np.clip(pit, clip, 1 - clip)))
 
 

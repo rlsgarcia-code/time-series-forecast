@@ -109,10 +109,12 @@ else:
 
 - `metrics` inclui MAE, RMSE, CRPS, CRPS normalizado, cobertura, largura média do
   intervalo e escala. `by_horizon[h]` inclui CRPS, CRPS normalizado, cobertura
-  e `n`, o número de avaliações naquele horizonte.
+  e `n`, o número de avaliações naquele horizonte. Quando `n=0`, só a
+  contagem está disponível.
 - `selection_run_id` identifica a seleção arquivada. `composition_run_id`
   identifica o ajuste usado na emissão. O retorno também inclui `forecast_id`
-  e `combination_id` para auditoria.
+  e `combination_id` para auditoria. Em seleções recentes, `effective_families`
+  informa por entrada quantas origens usaram cada família durante a avaliação.
 - Quando a edição carece de métricas arquivadas para a combinação ou para a
   expressão da saída, o método retorna `metrics=None`, com
   `reason="no_archived_scores"` ou `"output_not_scored"`. Um nome que não

@@ -6,6 +6,7 @@ trajetórias e estima a dependência usada pelo :class:`ForecastEngine`.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from heapq import heappop, heappush
@@ -16,15 +17,22 @@ import pandas as pd
 from numpy.typing import NDArray
 from scipy.stats import norm
 
+from .adapters import operational_spec
 from .candidate_policy import CandidatePolicy
 from .contracts import (
     BacktestConfig,
+    AR1Spec,
+    ConstantSpec,
     EmpiricalDistribution,
+    EmpiricalLevelSpec,
+    IneligibleModelError,
+    LocalLevelSpec,
     ModelSpec,
     PredictiveDistribution,
     TimeSeries,
     ValidationError,
     content_id,
+    pit_probability,
     utc_now,
 )
 
@@ -268,6 +276,7 @@ class CompositionRun:
     dependency: DependencyDiagnostics
     causal: bool
     created_at: datetime = field(default_factory=utc_now)
+    rejections: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -290,6 +299,7 @@ class CompositionRun:
             "causal": self.causal,
             # selected_specs é necessário para auditoria, mas nenhuma árvore/função é persistida.
             "selected_specs": self.selected_specs,
+            "rejections": self.rejections,
         }
 
 
@@ -438,10 +448,20 @@ def estimate_dependency(
     identity = np.eye(dimension)
     if dimension <= 1:
         return DependencyDiagnostics(names, identity, len(errors), 1.0, False, "uma variável")
-    paired = errors.reindex(columns=names).dropna()
+    # A marginal with too few PITs must not remove evidence from longer histories.
+    active = [i for i, name in enumerate(names)
+              if name in errors and errors[name].count() >= min_paired_errors and errors[name].nunique() > 1]
+    if len(active) < 2:
+        active = [i for i, name in enumerate(names) if name in errors and errors[name].nunique() > 1]
+    paired = errors.reindex(columns=[names[i] for i in active]).dropna()
+    while len(active) > 2 and len(paired) < min_paired_errors:
+        active.remove(min(active, key=lambda i: errors[names[i]].count()))
+        paired = errors.reindex(columns=[names[i] for i in active]).dropna()
     n_pairs = len(paired)
     if mode == "independent":
         return DependencyDiagnostics(names, identity, n_pairs, 1.0, True, "independência solicitada")
+    if len(active) < 2:
+        return DependencyDiagnostics(names, identity, n_pairs, 1.0, True, "menos de duas séries com variação no PIT")
     if n_pairs < min_paired_errors:
         return DependencyDiagnostics(
             names,
@@ -451,16 +471,13 @@ def estimate_dependency(
             True,
             f"{n_pairs} erros emparelhados; mínimo={min_paired_errors}",
         )
-    sample = np.corrcoef(paired.to_numpy(dtype=float), rowvar=False)
-    sample = np.atleast_2d(sample)
-    sample = np.nan_to_num(sample, nan=0.0, posinf=0.0, neginf=0.0)
-    np.fill_diagonal(sample, 1.0)
+    sample = _correlation(paired.to_numpy(dtype=float))
     amount = (
-        min(1.0, (dimension + 1) / max(n_pairs - 1, 1))
+        min(1.0, (len(active) + 1) / max(n_pairs - 1, 1))
         if shrinkage == "auto"
         else float(shrinkage)
     )
-    correlation = (1 - amount) * sample + amount * identity
+    correlation = (1 - amount) * sample + amount * np.eye(len(active))
     eigenvalues, eigenvectors = np.linalg.eigh(correlation)
     correlation = (eigenvectors * np.clip(eigenvalues, 1e-8, None)) @ eigenvectors.T
     scale = np.sqrt(np.diag(correlation))
@@ -468,12 +485,28 @@ def estimate_dependency(
     np.fill_diagonal(correlation, 1.0)
     return DependencyDiagnostics(
         names,
-        correlation,
+        _embed_correlation(identity, active, correlation),
         n_pairs,
         amount,
         False,
-        "cópula gaussiana estimada de erros PIT sincronizados",
+        ("cópula gaussiana estimada de erros PIT sincronizados"
+         if len(active) == dimension else
+         f"cópula estimada para {len(active)}/{dimension} entradas; demais independentes"),
     )
+
+
+def _correlation(values):
+    centered = values - values.mean(axis=0)
+    lengths = np.linalg.norm(centered, axis=0)
+    unit = np.divide(centered, lengths, out=np.zeros_like(centered), where=lengths > 0)
+    matrix = unit.T @ unit
+    np.fill_diagonal(matrix, 1.0)
+    return matrix
+
+
+def _embed_correlation(matrix, active, correlation):
+    matrix[np.ix_(active, active)] = correlation
+    return matrix
 
 
 def impose_rank_dependence(
@@ -496,6 +529,10 @@ def impose_rank_dependence(
     realized_scores = np.empty((n_paths, len(names)))
     for column, name in enumerate(names):
         original = np.asarray(paths[name], dtype=float)
+        variable_columns = np.any(original != original[0], axis=0)
+        if not variable_columns.any():
+            realized_scores[:, column] = 0.0
+            continue
         scale = np.std(original, axis=0, ddof=1)
         scale = np.where(scale > 1e-12, scale, 1.0)
         severity = np.mean((original - np.mean(original, axis=0)) / scale, axis=1)
@@ -511,7 +548,7 @@ def impose_rank_dependence(
         realized = np.ones((1, 1))
     else:
         ranks = pd.DataFrame(realized_scores).rank().to_numpy()
-        realized = np.corrcoef(ranks, rowvar=False)
+        realized = _correlation(ranks)
     updated = DependencyDiagnostics(
         names,
         diagnostics.correlation,
@@ -625,30 +662,15 @@ def materialize_leaves(
     return values
 
 
-def _aligned_series(engine: Any, leaves: Sequence[ForecastVariable]) -> tuple[pd.DatetimeIndex, dict[str, TimeSeries]]:
+def _forecast_histories(engine: Any, leaves: Sequence[ForecastVariable]) -> tuple[pd.DatetimeIndex, dict[str, TimeSeries]]:
     original = {leaf.name: engine.get_series(str(leaf.source)) for leaf in leaves}
     frequencies = {series.frequency for series in original.values()}
     cutoffs = {series.cutoff for series in original.values()}
     timezones = {str(series.timestamps.tz) for series in original.values()}
     if len(frequencies) != 1 or len(cutoffs) != 1 or len(timezones) != 1:
         raise ValidationError("variáveis previstas exigem frequência, timezone e cutoff comuns")
-    common = next(iter(original.values())).timestamps
-    for series in original.values():
-        common = common.intersection(series.timestamps)
-    if len(common) < 5:
-        raise ValidationError("histórico comum insuficiente para composição")
-    aligned: dict[str, TimeSeries] = {}
-    for name, series in original.items():
-        positions = series.timestamps.get_indexer(common)
-        aligned[name] = TimeSeries(
-            series.series_id,
-            common,
-            series.values[positions],
-            series.frequency,
-            series.metadata,
-            series.revision,
-        )
-    return common, aligned
+    # All series end at the same cutoff, so the longest index is the union.
+    return min(original.values(), key=lambda series: series.timestamps[0]).timestamps, original
 
 
 def _univariate_records(
@@ -657,43 +679,59 @@ def _univariate_records(
     specs: Sequence[ModelSpec],
     config: BacktestConfig,
     *,
+    calendar: pd.DatetimeIndex,
+    origins: Sequence[int],
     n_paths: int,
     seed_offset: int,
+    rejections: list[dict[str, Any]],
+    name: str,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[tuple[str, int], FloatArray]]:
     records: dict[str, list[dict[str, Any]]] = {}
     path_cache: dict[tuple[str, int], FloatArray] = {}
-    origins = list(
-        range(config.initial_train_size, len(series.values) - config.horizon + 1, config.step)
-    )
-    if not origins:
-        raise ValidationError("configuração não produz origens comuns de backtest")
-    for candidate_number, spec in enumerate(specs):
-        candidate_id = _spec_id(spec)
-        candidate_records: list[dict[str, Any]] = []
-        for origin_number, origin in enumerate(origins):
-            train = TimeSeries(
-                series.series_id,
-                series.timestamps[:origin],
-                series.values[:origin],
-                series.frequency,
-                series.metadata,
-                revision=origin_number,
-            )
-            run = engine._make_run(train, spec)
-            adapter = engine.models.get(spec.family)
+    for origin in origins:
+        cutoff = calendar[origin - 1]
+        end = series.timestamps.searchsorted(cutoff, side="right")
+        if not end:
+            continue
+        targets = calendar[origin : origin + config.horizon]
+        actual = series.values[end : end + len(targets)]
+        train = TimeSeries(
+            series.series_id, series.timestamps[:end], series.values[:end],
+            series.frequency, series.metadata, revision=origin,
+        )
+        fits = {}
+        rejected = {}
+        for candidate_number, spec in enumerate(specs):
+            candidate_id = _spec_id(spec)
+            effective = spec
+            if spec not in fits and spec not in rejected:
+                try:
+                    fits[spec] = engine._make_run(train, spec)
+                except IneligibleModelError as exc:
+                    rejected[spec] = str(exc)
+            if spec in rejected:
+                effective = operational_spec(engine, train, EmpiricalLevelSpec())
+                available = effective.family in engine.models.families
+                rejections.append({"input": name, "candidate_id": candidate_id, "family": spec.family,
+                                   "cutoff": cutoff, "reason": rejected[spec],
+                                   "fallback": effective.family if available else None})
+                if not available:
+                    continue
+            if effective not in fits:
+                fits[effective] = engine._make_run(train, effective)
+            run = fits[effective]
+            adapter = engine.models.get(effective.family)
             seed = config.seed + seed_offset + candidate_number * 100_000 + origin
             distribution: PredictiveDistribution = adapter.forecast(
-                run, config.horizon, seed=seed
+                run, len(targets), seed=seed
             )
             paths = distribution.sample(n_paths, seed=seed + 1)
-            actual = series.values[origin : origin + config.horizon]
-            targets = series.timestamps[origin : origin + config.horizon]
             alpha = 1 - config.confidence
             bounds = distribution.quantile([alpha / 2, 1 - alpha / 2])
-            cdf = np.clip(distribution.cdf(actual), 1e-6, 1 - 1e-6)
+            cdf = np.clip(pit_probability(distribution, actual), engine.config.pit_clip, 1 - engine.config.pit_clip)
             crps = _sample_crps(paths, actual, seed=seed + 2)
             path_cache[(candidate_id, origin)] = paths
-            candidate_records.append(
+            records.setdefault(candidate_id, []).append(
                 {
                     "origin": origin,
                     "cutoff": train.cutoff,
@@ -704,9 +742,10 @@ def _univariate_records(
                     "upper": bounds[1],
                     "crps": crps,
                     "pit_z": norm.ppf(cdf),
+                    "deterministic_first_step": distribution.variance[0] == 0,
+                    "effective_family": effective.family,
                 }
             )
-        records[candidate_id] = candidate_records
     return records, path_cache
 
 
@@ -725,6 +764,16 @@ def _aggregate_univariate(records: Sequence[Mapping[str, Any]]) -> Mapping[str, 
     }
 
 
+def _crps_scale(values):
+    if len(values) < 2:
+        return 1.0
+    typical_change = float(np.mean(np.abs(np.diff(values))))
+    if typical_change > 1e-12:
+        return typical_change
+    scale = float(np.std(values, ddof=1))
+    return scale if scale > 1e-12 else 1.0
+
+
 def _pit_frame(
     names: Sequence[str],
     selected: Mapping[str, ModelSpec],
@@ -734,11 +783,11 @@ def _pit_frame(
 ) -> pd.DataFrame:
     columns: dict[str, pd.Series] = {}
     for name in names:
-        candidate_records = records[name][_spec_id(selected[name])]
+        candidate_records = records[name].get(_spec_id(selected[name]), ())
         values: dict[pd.Timestamp, float] = {}
         for item in candidate_records:
             target = pd.Timestamp(item["targets"][0])
-            if before is None or target <= before:
+            if not item["deterministic_first_step"] and (before is None or target <= before):
                 values[target] = float(item["pit_z"][0])
         columns[name] = pd.Series(values, dtype=float)
     return pd.DataFrame(columns).sort_index()
@@ -800,53 +849,59 @@ def train_expression(
     if promote_as and not causal:
         raise ValidationError("resultado não causal não pode ser promovido")
 
-    common_index, aligned = _aligned_series(engine, forecast_leaves)
-    if backtest.initial_train_size + backtest.horizon > len(common_index):
-        raise ValidationError("backtest não cabe no histórico comum")
+    calendar, histories = _forecast_histories(engine, forecast_leaves)
+    origins = range(backtest.initial_train_size, len(calendar), backtest.step)
     names = tuple(item.name for item in forecast_leaves)
     if incumbent is not None and (set(incumbent) != set(names) or policy.max_combinations < 2):
         raise ValidationError("revisão exige a combinação atual e espaço para um challenger")
 
-    plans: dict[str, Any] = {}
+    from .diagnostics import characterize_series
+
+    rejections: list[dict[str, Any]] = []
     records: dict[str, dict[str, list[dict[str, Any]]]] = {}
     caches: dict[str, dict[tuple[str, int], FloatArray]] = {}
     preselected: dict[str, tuple[ModelSpec, ...]] = {}
     candidate_priority: dict[tuple[str, str], float] = {}
     for leaf_number, leaf in enumerate(forecast_leaves):
-        if incumbent is None:
-            profile = engine.characterize(str(leaf.source))
-            plans[leaf.name] = engine.propose_candidates(
-                str(leaf.source), policy=candidate_policy, profile=profile
-            )
-        else:
-            from .diagnostics import characterize_series
-            series = aligned[leaf.name]
-            end = backtest.initial_train_size
-            initial = TimeSeries(
-                series.series_id, series.timestamps[:end], series.values[:end],
-                series.frequency, series.metadata, series.revision,
-            )
-            plans[leaf.name] = candidate_policy.propose(
-                characterize_series(initial),
-                series_kind=str(series.metadata.get("series_kind", "level")),
-                available_families=engine.models.families,
-            )
-        specs = plans[leaf.name].candidates
+        series = histories[leaf.name]
+        leaf_origins = [i for i in origins if series.timestamps[0] <= calendar[i - 1]]
+        first_cutoff = calendar[leaf_origins[0] - 1] if leaf_origins else series.cutoff
+        end = series.timestamps.searchsorted(first_cutoff, side="right")
+        initial = TimeSeries(series.series_id, series.timestamps[:end], series.values[:end],
+                             series.frequency, series.metadata, series.revision)
+        plan = candidate_policy.propose(
+            characterize_series(initial), series_kind=str(series.metadata.get("series_kind", "level")),
+            available_families=engine.models.families,
+        )
+        specs = plan.candidates
+        if specs in ((ConstantSpec(),), (EmpiricalLevelSpec(),)):
+            # Fixed challengers become estimable as the series gains observations.
+            specs = tuple(dict.fromkeys((*specs, *(spec for spec in (EmpiricalLevelSpec(), AR1Spec(), LocalLevelSpec())
+                                                   if spec.family in engine.models.families))))
+        elif "empirical_level" in engine.models.families:
+            specs = tuple(dict.fromkeys((*specs, EmpiricalLevelSpec())))
         if incumbent is not None and incumbent[leaf.name] not in specs:
             specs = (*specs, incumbent[leaf.name])
+        if "constant" in engine.models.families and np.all(series.values == series.values[0]):
+            specs = tuple(dict.fromkeys((*specs, ConstantSpec())))
         leaf_records, leaf_cache = _univariate_records(
             engine,
-            aligned[leaf.name],
+            series,
             specs,
             backtest,
+            calendar=calendar,
+            origins=leaf_origins,
             n_paths=policy.n_backtest_paths,
             seed_offset=(leaf_number + 1) * 1_000_000,
+            rejections=rejections,
+            name=leaf.name,
         )
         records[leaf.name] = leaf_records
         caches[leaf.name] = leaf_cache
         scored = [
             (spec, _aggregate_univariate(leaf_records[_spec_id(spec)]))
-            for spec in specs
+            for spec in specs if _spec_id(spec) in leaf_records
+            and operational_spec(engine, series, spec) == spec
         ]
         if policy.coverage_range is not None:
             low, high = policy.coverage_range
@@ -855,20 +910,18 @@ def train_expression(
                 scored = eligible
         scored.sort(key=lambda item: item[1]["crps"])
         selected = tuple(item[0] for item in scored[: policy.preselect_top_k])
+        if np.all(series.values == series.values[0]) and "constant" in engine.models.families:
+            selected = (ConstantSpec(),)
         if not selected:
-            raise ValidationError(f"nenhum candidato pré-selecionado para {leaf.name}")
+            if leaf_origins or "empirical_level" not in engine.models.families:
+                raise ValidationError(f"nenhum candidato pré-selecionado para {leaf.name}")
+            selected = (operational_spec(engine, series, EmpiricalLevelSpec()),)
         preselected[leaf.name] = selected
-        marginal_scale = float(np.mean(np.abs(np.diff(aligned[leaf.name].values))))
-        if not np.isfinite(marginal_scale) or marginal_scale <= 1e-12:
-            marginal_scale = float(np.std(aligned[leaf.name].values, ddof=1))
-        if not np.isfinite(marginal_scale) or marginal_scale <= 1e-12:
-            marginal_scale = 1.0
-        metrics_by_id = {
-            _spec_id(spec): metrics for spec, metrics in scored
-        }
+        marginal_scale = _crps_scale(initial.values)
         for spec in selected:
+            observed = leaf_records.get(_spec_id(spec))
             candidate_priority[(leaf.name, _spec_id(spec))] = (
-                metrics_by_id[_spec_id(spec)]["crps"] / marginal_scale
+                _aggregate_univariate(observed)["crps"] / marginal_scale if observed else 0.0
             )
 
     combinations = _best_combinations(
@@ -876,11 +929,21 @@ def train_expression(
     )
     if incumbent is not None:
         current = tuple(incumbent[name] for name in names)
-        combinations = [current, *(combo for combo in combinations if combo != current)]
+        if all(operational_spec(engine, histories[name], spec) == spec for name, spec in incumbent.items()):
+            combinations = [current, *(combo for combo in combinations if combo != current)]
         combinations = combinations[:policy.max_combinations]
-    origins = list(
-        range(backtest.initial_train_size, len(common_index) - backtest.horizon + 1, backtest.step)
-    )
+    comparable = {}
+    for name, specs in zip(names, zip(*combinations), strict=True):
+        candidate_ids = {_spec_id(spec) for spec in specs}
+        comparable[name] = {
+            origin for origin in origins if all((candidate, origin) in caches[name] for candidate in candidate_ids)
+        }
+    output_leaves = {name: collect_leaves({name: expression}) for name, expression in outputs.items()}
+    first_actual = {}
+    for output, variables in output_leaves.items():
+        deterministic = (_deterministic_source(leaf, None) for leaf in variables.values() if leaf.mode != "forecast")
+        first_actual[output] = max((min(source.index) for source in deterministic if isinstance(source, pd.Series)),
+                                   default=calendar[0])
     combination_scores: list[dict[str, Any]] = []
     specifications_by_id = {}
 
@@ -893,15 +956,23 @@ def train_expression(
         seed_offset = 0 if incumbent is not None else combination_number
         rows: list[dict[str, Any]] = []
         for origin in origins:
-            cutoff = common_index[origin - 1]
-            targets = common_index[origin : origin + backtest.horizon]
+            cutoff = calendar[origin - 1]
+            targets = calendar[origin : origin + backtest.horizon]
             raw_paths = {
                 name: caches[name][(_spec_id(selected[name]), origin)] for name in names
+                if origin in comparable[name]
             }
+            eligible_outputs = {
+                name: outputs[name] for name, variables in output_leaves.items()
+                if targets[0] >= first_actual[name]
+                and all(leaf.mode != "forecast" or origin in comparable[leaf.name] for leaf in variables.values())
+            }
+            if not eligible_outputs:
+                continue
             prior_errors = _pit_frame(names, selected, records, before=cutoff)
             dependency = estimate_dependency(
                 prior_errors,
-                names,
+                tuple(raw_paths),
                 mode=policy.dependency,
                 min_paired_errors=policy.min_paired_errors,
                 shrinkage=policy.shrinkage,
@@ -911,8 +982,9 @@ def train_expression(
                 dependency,
                 seed=backtest.seed + seed_offset * 100_000 + origin,
             )
+            used_leaves = collect_leaves(eligible_outputs)
             leaf_paths = materialize_leaves(
-                leaves,
+                used_leaves,
                 joint_paths,
                 targets,
                 n_paths=policy.n_backtest_paths,
@@ -920,20 +992,20 @@ def train_expression(
                 as_of=cutoff,
                 use_vintages=True,
             )
-            predicted = evaluate_outputs(outputs, leaf_paths)
-            actual_leaf = _actual_leaf_values(leaves, aligned, targets)
-            actual_outputs = evaluate_outputs(outputs, actual_leaf)
+            predicted = evaluate_outputs(eligible_outputs, leaf_paths)
+            actual_leaf = _actual_leaf_values(used_leaves, histories, targets)
+            actual_outputs = evaluate_outputs(eligible_outputs, actual_leaf)
             alpha = 1 - policy.confidence
             for output_name, paths in predicted.items():
                 actual = actual_outputs[output_name][0]
-                mean = np.mean(paths, axis=0)
+                mean = np.where(np.all(paths == paths[0], axis=0), paths[0], paths.mean(axis=0))
                 bounds = np.quantile(paths, [alpha / 2, 1 - alpha / 2], axis=0)
                 crps = _sample_crps(
                     paths,
                     actual,
                     seed=backtest.seed + seed_offset * 1_000 + origin,
                 )
-                for step in range(backtest.horizon):
+                for step in range(len(targets)):
                     rows.append(
                         {
                             "output": output_name,
@@ -950,17 +1022,15 @@ def train_expression(
         normalized: dict[str, float] = {}
         for output_name in outputs:
             selected_rows = [item for item in rows if item["output"] == output_name]
+            if not selected_rows:
+                continue
             actual = np.array([item["actual"] for item in selected_rows])
             mean = np.array([item["mean"] for item in selected_rows])
             lower = np.array([item["lower"] for item in selected_rows])
             upper = np.array([item["upper"] for item in selected_rows])
             crps = np.array([item["crps"] for item in selected_rows])
             horizons = np.array([item["horizon"] for item in selected_rows])
-            scale = float(np.mean(np.abs(np.diff(actual)))) if len(actual) > 1 else 0.0
-            if not np.isfinite(scale) or scale <= 1e-12:
-                scale = float(np.std(actual, ddof=1)) if len(actual) > 1 else 1.0
-            if not np.isfinite(scale) or scale <= 1e-12:
-                scale = 1.0
+            scale = _crps_scale(actual)
             by_output[output_name] = {
                 "mae": float(np.mean(np.abs(actual - mean))),
                 "rmse": float(np.sqrt(np.mean((actual - mean) ** 2))),
@@ -972,10 +1042,11 @@ def train_expression(
                 "by_horizon": {
                     step: {
                         "n": int(np.count_nonzero(mask)),
-                        "crps": float(np.mean(crps[mask])),
-                        "normalized_crps": float(np.mean(crps[mask]) / scale),
-                        "coverage": float(np.mean((actual[mask] >= lower[mask]) &
-                                                  (actual[mask] <= upper[mask]))),
+                        **({"crps": float(np.mean(crps[mask])),
+                            "normalized_crps": float(np.mean(crps[mask]) / scale),
+                            "coverage": float(np.mean((actual[mask] >= lower[mask]) &
+                                                      (actual[mask] <= upper[mask])))}
+                           if mask.any() else {}),
                     }
                     for step in range(1, backtest.horizon + 1)
                     for mask in [horizons == step]
@@ -983,12 +1054,14 @@ def train_expression(
             }
             normalized[output_name] = float(np.mean(crps) / scale)
         weights = {
-            name: float(policy.output_weights.get(name, 1.0)) for name in outputs
+            name: float(policy.output_weights.get(name, 1.0)) for name in by_output
         }
+        if not weights:
+            continue
         total_weight = sum(weights.values())
-        aggregate_crps = sum(weights[name] * normalized[name] for name in outputs) / total_weight
+        aggregate_crps = sum(weights[name] * normalized[name] for name in weights) / total_weight
         aggregate_coverage = sum(
-            weights[name] * by_output[name]["coverage"] for name in outputs
+            weights[name] * by_output[name]["coverage"] for name in weights
         ) / total_weight
         score = {
             "combination_id": combination_id,
@@ -996,6 +1069,11 @@ def train_expression(
             "aggregate_normalized_crps": float(aggregate_crps),
             "aggregate_coverage": float(aggregate_coverage),
             "by_output": by_output,
+            "n": len(rows),
+            "effective_families": {
+                name: dict(Counter(item["effective_family"] for item in records[name].get(_spec_id(spec), ())))
+                for name, spec in selected.items()
+            },
         }
         combination_scores.append(score)
 
@@ -1005,14 +1083,19 @@ def train_expression(
         eligible_scores = [
             item for item in combination_scores if low <= item["aggregate_coverage"] <= high
         ]
-    if not eligible_scores:
+    if not eligible_scores and combination_scores:
         raise ValidationError("nenhuma combinação passou o guardrail de cobertura")
+    if not eligible_scores and (promote_as or incumbent is not None):
+        raise ValidationError("seleção exige ao menos uma saída com backtest observado")
     alternatives = eligible_scores
     if incumbent is not None:
         current_id = content_id("combination", incumbent)
+        if all(score["combination_id"] != current_id for score in eligible_scores):
+            raise ValidationError("combinação vigente sem backtest comparável ou inelegível no corte")
         alternatives = [score for score in eligible_scores if score["combination_id"] != current_id]
-    winner = min(alternatives or eligible_scores, key=lambda item: item["aggregate_normalized_crps"])
-    winner_specs = specifications_by_id[winner["combination_id"]]
+    winner = min(alternatives or eligible_scores, key=lambda item: item["aggregate_normalized_crps"], default=None)
+    winner_specs = (specifications_by_id[winner["combination_id"]] if winner is not None
+                    else {name: candidates[0] for name, candidates in preselected.items()})
     fitted = {
         name: engine.fit(str(leaves[name].source), winner_specs[name]) for name in names
     }
@@ -1036,6 +1119,7 @@ def train_expression(
         "dependency": dependency,
         "causal": causal,
         "scores": combination_scores,
+        "rejections": rejections,
     }
     run = CompositionRun(
         content_id("composition", payload),
@@ -1043,13 +1127,14 @@ def train_expression(
         {name: item.model_run_id for name, item in fitted.items()},
         winner_specs,
         input_revisions,
-        {
+        ({
             "normalized_crps": winner["aggregate_normalized_crps"],
             "coverage": winner["aggregate_coverage"],
-        },
+        } if winner is not None else {}),
         tuple(combination_scores),
         dependency,
         causal,
+        rejections=tuple(rejections),
     )
     if hasattr(engine.repository, "save_composition_run"):
         engine.repository.save_composition_run(run)
@@ -1114,7 +1199,7 @@ def compose_outputs(
     if expression_ids != dict(run.expression_ids):
         raise ValidationError("a expressão reconstruída não corresponde ao CompositionRun")
     forecast_leaves = tuple(item for item in leaves.values() if item.mode == "forecast")
-    _aligned_series(engine, forecast_leaves)
+    _forecast_histories(engine, forecast_leaves)
     raw_paths: dict[str, FloatArray] = {}
     targets: pd.DatetimeIndex | None = None
     input_revisions: dict[str, int] = {}

@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from .adapters import built_in_adapters
+from .adapters import built_in_adapters, operational_spec, validate_fit
 from .attribution import ProjectionAttribution, ProjectionErrorAttribution, explain_projection, explain_projection_error
 from .candidate_policy import CandidatePlan, CandidatePolicy
 from .composition import (
@@ -37,12 +37,14 @@ from .contracts import (
     ChangePointReport,
     CycleResult,
     DetectorRegistry,
+    EmpiricalDistribution,
     EngineCapabilities,
     EngineConfig,
     EngineEvent,
     EngineRepository,
     EngineStatus,
     Forecast,
+    IneligibleModelError,
     ModelRegistry,
     ModelRun,
     ModelScore,
@@ -68,6 +70,7 @@ from .contracts import (
     TrainingResult,
     ValidationError,
     content_id,
+    pit_probability,
     utc_now,
 )
 
@@ -329,6 +332,7 @@ class ForecastEngine:
     # ------------------------------------------------------------- modelagem
     def _make_run(self, series: TimeSeries, spec: ModelSpec) -> ModelRun:
         adapter = self.models.get(spec.family)
+        validate_fit(series, spec)
         state, diagnostics = adapter.fit(series, spec)
         payload = {
             "series_id": series.series_id,
@@ -387,10 +391,11 @@ class ForecastEngine:
             raise ValidationError("ao menos um candidato é necessário")
         origins = range(
             config.initial_train_size,
-            len(series.values) - config.horizon + 1,
+            len(series.values),
             config.step,
         )
         rows: list[dict[str, Any]] = []
+        rejections: list[dict[str, Any]] = []
         for origin in origins:
             train = TimeSeries(
                 series_id,
@@ -403,15 +408,20 @@ class ForecastEngine:
             actual = series.values[origin : origin + config.horizon]
             for candidate_number, spec in enumerate(candidates):
                 adapter = self.models.get(spec.family)
-                run = self._make_run(train, spec)
+                candidate_id = _candidate_id(spec)
+                try:
+                    run = self._make_run(train, spec)
+                except IneligibleModelError as exc:
+                    rejections.append({"candidate_id": candidate_id, "family": spec.family,
+                                       "origin": origin, "cutoff": train.cutoff, "reason": str(exc)})
+                    continue
                 seed = config.seed + 10_000 * origin + candidate_number
-                distribution = adapter.forecast(run, config.horizon, seed=seed)
+                distribution = adapter.forecast(run, len(actual), seed=seed)
                 standard_deviation = np.sqrt(distribution.variance)
                 alpha = 1 - config.confidence
                 bounds = distribution.quantile([alpha / 2, 1 - alpha / 2])
                 crps = _sample_crps(distribution, actual, seed=seed + 100)
-                candidate_id = _candidate_id(spec)
-                for step in range(config.horizon):
+                for step in range(len(actual)):
                     rows.append(
                         {
                             "candidate_id": candidate_id,
@@ -427,18 +437,22 @@ class ForecastEngine:
                         }
                     )
         if not rows:
-            raise ValidationError("configuração não produz origens de backtest")
+            details = "; ".join(dict.fromkeys(row["reason"] for row in rejections))
+            raise ValidationError(f"backtest sem candidato elegível ou origem avaliável{': ' + details if details else ''}")
 
         scores: list[ModelScore] = []
         for spec in candidates:
             candidate_id = _candidate_id(spec)
             candidate_rows = [row for row in rows if row["candidate_id"] == candidate_id]
+            if not candidate_rows:
+                continue
             by_horizon: dict[int, Mapping[str, float]] = {}
             for horizon in range(1, config.horizon + 1):
                 selected = [row for row in candidate_rows if row["horizon"] == horizon]
-                by_horizon[horizon] = self._metrics(selected)
+                by_horizon[horizon] = {**(self._metrics(selected) if selected else {}), "n": len(selected)}
             scores.append(
-                ModelScore(candidate_id, self._metrics(candidate_rows), by_horizon)
+                ModelScore(candidate_id, {**self._metrics(candidate_rows), "n": len(candidate_rows),
+                                          "n_origins": len({row["origin"] for row in candidate_rows})}, by_horizon)
             )
         report_payload = {
             "series_id": series_id,
@@ -448,12 +462,13 @@ class ForecastEngine:
             "scores": scores,
         }
         return BacktestReport(
-            content_id("backtest", report_payload),
+            content_id("backtest", {**report_payload, "rejections": rejections}),
             series_id,
             config,
             tuple(candidates),
             tuple(scores),
             tuple(rows),
+            tuple(rejections),
         )
 
     @staticmethod
@@ -476,23 +491,32 @@ class ForecastEngine:
     ) -> SelectionDecision:
         policy = policy or SelectionPolicy()
         eligible = list(report.scores)
+        comparable = {score.model_run_family: score.metrics for score in eligible}
+        if report.rejections and eligible:
+            rows = {key: [row for row in report.rows if row["candidate_id"] == key] for key in comparable}
+            common = set.intersection(*({row["origin"] for row in items} for items in rows.values()))
+            if not common:
+                raise ValidationError("candidatos não possuem origens elegíveis em comum para seleção")
+            comparable = {key: self._metrics([row for row in items if row["origin"] in common])
+                          for key, items in rows.items()}
         if policy.coverage_range is not None:
             low, high = policy.coverage_range
             eligible = [
                 score
                 for score in eligible
-                if low <= score.metrics["coverage"] <= high
+                if low <= comparable[score.model_run_family]["coverage"] <= high
             ]
         if not eligible:
             raise ValidationError("nenhum candidato passou os guardrails")
         try:
-            winner = min(eligible, key=lambda score: score.metrics[policy.primary_metric])
+            winner = min(eligible, key=lambda score: comparable[score.model_run_family][policy.primary_metric])
         except KeyError as error:
             raise ValidationError(
                 f"métrica de seleção desconhecida: {policy.primary_metric}"
             ) from error
         spec_by_id = {_candidate_id(spec): spec for spec in report.candidates}
-        spec = spec_by_id[winner.model_run_family]
+        series = self.get_series(report.series_id)
+        spec = operational_spec(self, series, spec_by_id[winner.model_run_family])
         model_run = self.fit(report.series_id, spec)
         payload = {
             "report_id": report.report_id,
@@ -507,7 +531,7 @@ class ForecastEngine:
             spec,
             model_run.model_run_id,
             policy.primary_metric,
-            winner.metrics,
+            comparable[winner.model_run_family],
             f"menor {policy.primary_metric} entre candidatos elegíveis",
         )
 
@@ -788,7 +812,8 @@ class ForecastEngine:
             if threshold.direction == "above":
                 marginal = 1.0 - distribution.cdf(values)
             elif threshold.direction == "below":
-                marginal = distribution.cdf(values)
+                marginal = (np.mean(distribution.paths < values, axis=0)
+                            if isinstance(distribution, EmpiricalDistribution) else distribution.cdf(values))
             else:
                 raise ValidationError("direction deve ser above ou below")
         else:
@@ -876,11 +901,7 @@ class ForecastEngine:
         active_detectors = []
         if forecast is not None:
             position = int(forecast.targets.get_loc(pd.Timestamp(observation.timestamp)))
-            cdf = float(
-                forecast.distribution.cdf(
-                    np.repeat(observation.value, forecast.distribution.horizon)
-                )[position]
-            )
+            cdf = float(pit_probability(forecast.distribution, observation.value)[position])
             probability = np.clip(cdf, self.config.pit_clip, 1 - self.config.pit_clip)
             surprise = float(norm.ppf(probability))
             statistics: dict[str, Mapping[str, float]] = {}
@@ -946,7 +967,7 @@ class ForecastEngine:
         model_run_id = session.model_run_id
         if session.policy.refit_each_observation:
             old_run = self.repository.get_model_run(session.model_run_id)
-            new_run = self.fit(session.series_id, old_run.spec)
+            new_run = self.fit(session.series_id, operational_spec(self, updated_series, old_run.spec))
             self.repository.set_alias(session.series_id, session.model_alias, new_run.model_run_id)
             model_run_id = new_run.model_run_id
         updated_session = replace(
@@ -1062,6 +1083,7 @@ class ForecastEngine:
             "composition_run_id": forecast.composition_run_id,
             "selection_run_id": selection.composition_run_id,
             "combination_id": combination_id,
+            "effective_families": deepcopy(score.get("effective_families")) if score is not None else None,
             "metrics": deepcopy(metrics),
             "reason": reason,
         }

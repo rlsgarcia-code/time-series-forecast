@@ -46,8 +46,8 @@ quando o arquivo não fornece divulgações.
 - **Competências.** Use datas nativas do Excel ou texto `AAAA-MM-DD` no último dia do mês.
   O adaptador interpreta `cutoff`, `month` e `target` à meia-noite no fuso de `config`.
   As séries podem começar em meses diferentes. Cada uma deve ser contínua e terminar no corte
-  declarado, e os realizados de entradas conhecidas devem cobrir todo o histórico comum das
-  previstas. Valores devem ser números finitos. Exporte valores calculados como valores simples.
+  declarado. Uma série pode ter apenas um mês, inclusive com zero observado. Uma célula
+  vazia indica dado ausente. Use números finitos e exporte valores calculados como valores simples.
 - **Disponibilidade.** Use texto ISO 8601 com fuso explícito, por exemplo
   `2024-11-02T09:00:00-03:00`. `as_of` identifica quando um plano foi divulgado.
   `available_at` identifica quando a extração ficou disponível. A data de competência
@@ -56,11 +56,12 @@ quando o arquivo não fornece divulgações.
   Preserve zeros à esquerda. Deixe células opcionais vazias. Folhas referenciam uma
   fórmula. Grupos e total somam os filhos, e a versão da fórmula fica vazia nesses nós.
 
-Na inicialização, deixe `batch_id` e `available_at` vazios. O backtest padrão precisa de
-pelo menos **54 meses comuns** para formar uma janela com 30 meses de treino e 24 de
-avaliação. Para cada entrada conhecida, o calendário deve trazer os 24 alvos operacionais
-com `as_of <= cutoff` e cada alvo de backtest com divulgação disponível na respectiva
-origem. Use os instantes de divulgação registrados pela origem.
+Na inicialização, deixe `batch_id` e `available_at` vazios. O backtest padrão começa após
+30 meses no calendário da série mais longa e avalia os alvos disponíveis de cada folha
+até o horizonte de 24 meses. Se o histórico ainda não permite pontuação, o motor pode
+publicar o baseline e a consulta de métricas indica a ausência de scores. Para as entradas
+conhecidas, informe os 24 alvos operacionais com `as_of <= cutoff` e as divulgações
+disponíveis em cada origem avaliável. [Método de composição](metodo_composicao_probabilistica.md#históricos-de-comprimentos-diferentes-e-séries-intermitentes)
 
 Na recarga, preencha os dois campos e preserve o `workflow_id`, os IDs das entradas e a
 árvore ativa. Envie todo o histórico até o corte vigente ou o próximo mês. A aba

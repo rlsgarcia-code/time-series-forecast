@@ -29,6 +29,9 @@ class EngineError(RuntimeError):
 class ValidationError(EngineError, ValueError):
     """Entrada incompatível com um contrato do motor."""
 
+class IneligibleModelError(ValidationError):
+    """O histórico disponível não permite estimar esta especificação."""
+
 
 class NotFittedError(EngineError):
     """Não existe modelo ajustado/promovido para a operação."""
@@ -144,7 +147,9 @@ class TimeSeries:
         index = pd.DatetimeIndex(series.index)
         if index.tz is None:
             index = index.tz_localize(timezone_name)
-        inferred = frequency or pd.infer_freq(index)
+        inferred = frequency or index.freqstr
+        if inferred is None and len(index) >= 3:
+            inferred = pd.infer_freq(index)
         if inferred is None:
             raise ValidationError("não foi possível inferir a frequência")
         return cls(series_id, index, series.to_numpy(dtype=float), inferred, metadata or {})
@@ -381,11 +386,13 @@ class EmpiricalDistribution:
 
     @property
     def mean(self) -> FloatArray:
-        return np.mean(self.paths, axis=0)
+        return np.where(np.all(self.paths == self.paths[0], axis=0),
+                        self.paths[0], np.mean(self.paths, axis=0))
 
     @property
     def variance(self) -> FloatArray:
-        return np.var(self.paths, axis=0, ddof=1)
+        return np.where(np.all(self.paths == self.paths[0], axis=0), 0.0,
+                        np.var(self.paths, axis=0, ddof=1))
 
     def quantile(self, probabilities: ArrayLike) -> FloatArray:
         probabilities = np.asarray(probabilities, dtype=float)
@@ -410,6 +417,14 @@ class EmpiricalDistribution:
         return {"family": self.family, "paths": self.paths}
 
 
+def pit_probability(distribution: PredictiveDistribution, values: ArrayLike) -> FloatArray:
+    """Midpoint PIT at probability atoms, ordinary CDF for continuous forecasts."""
+    if isinstance(distribution, EmpiricalDistribution):
+        return (np.mean(distribution.paths < values, axis=0) +
+                np.mean(distribution.paths <= values, axis=0)) / 2
+    return distribution.cdf(values)
+
+
 class ModelSpec(Protocol):
     family: str
 
@@ -418,6 +433,15 @@ class ModelSpec(Protocol):
 class AR1Spec:
     include_intercept: bool = True
     family: str = field(default="ar1", init=False)
+
+@dataclass(frozen=True)
+class ConstantSpec:
+    family: str = field(default="constant", init=False)
+
+
+@dataclass(frozen=True)
+class EmpiricalLevelSpec:
+    family: str = field(default="empirical_level", init=False)
 
 
 @dataclass(frozen=True)
@@ -530,6 +554,7 @@ class BacktestReport:
     candidates: tuple[ModelSpec, ...]
     scores: tuple[ModelScore, ...]
     rows: tuple[Mapping[str, Any], ...]
+    rejections: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -831,7 +856,7 @@ class ResidualDiagnostics:
             variance = _readonly_vector(
                 self.conditional_variance, name="conditional_variance"
             )
-            if variance.size != size or np.any(variance <= 0):
+            if variance.size != size or np.any(variance < 0):
                 raise ValidationError("variância condicional incompatível")
         object.__setattr__(self, "timestamps", timestamps)
         object.__setattr__(self, "observed", observed)
