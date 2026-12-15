@@ -19,6 +19,7 @@ from .composition import (
     CompositionPolicy,
     CompositionRun,
     ForecastVariable,
+    _origin_seed,
     compose_outputs,
     train_expression,
 )
@@ -371,12 +372,14 @@ class ForecastEngine:
                 series.metadata,
                 series.revision,
             )
-        run = self._make_run(series, spec)
+        return self._save_fit(self._make_run(series, spec))
+
+    def _save_fit(self, run: ModelRun) -> ModelRun:
         self.repository.save_model_run(run)
         self._event(
             "model_fitted",
-            series_id,
-            {"model_run_id": run.model_run_id, "family": spec.family},
+            run.series_id,
+            {"model_run_id": run.model_run_id, "family": run.spec.family},
         )
         return run
 
@@ -406,17 +409,18 @@ class ForecastEngine:
                 revision=origin - config.initial_train_size,
             )
             actual = series.values[origin : origin + config.horizon]
-            for candidate_number, spec in enumerate(candidates):
+            for spec in candidates:
                 adapter = self.models.get(spec.family)
                 candidate_id = _candidate_id(spec)
                 try:
                     run = self._make_run(train, spec)
+                    seed = _origin_seed(config.seed, train.cutoff, "univariate", series_id)
+                    distribution = adapter.forecast(run, len(actual), seed=seed)
                 except IneligibleModelError as exc:
-                    rejections.append({"candidate_id": candidate_id, "family": spec.family,
+                    rejections.append({"candidate_id": candidate_id, "family": spec.family, "series_id": series_id,
+                                       "fallback": None,
                                        "origin": origin, "cutoff": train.cutoff, "reason": str(exc)})
                     continue
-                seed = config.seed + 10_000 * origin + candidate_number
-                distribution = adapter.forecast(run, len(actual), seed=seed)
                 standard_deviation = np.sqrt(distribution.variance)
                 alpha = 1 - config.confidence
                 bounds = distribution.quantile([alpha / 2, 1 - alpha / 2])
@@ -611,6 +615,8 @@ class ForecastEngine:
         policy: CompositionPolicy | None = None,
         promote_as: str | None = None,
         incumbent: Mapping[str, ModelSpec] | None = None,
+        fixed_specs: Mapping[str, ModelSpec] | None = None,
+        evaluation_start: pd.Timestamp | None = None,
     ) -> CompositionRun:
         """Seleciona modelos pelas saídas derivadas e congela uma composição auditável."""
 
@@ -622,6 +628,8 @@ class ForecastEngine:
             policy=policy,
             promote_as=promote_as,
             incumbent=incumbent,
+            fixed_specs=fixed_specs,
+            evaluation_start=evaluation_start,
         )
 
     def compose(
@@ -1084,9 +1092,27 @@ class ForecastEngine:
             "selection_run_id": selection.composition_run_id,
             "combination_id": combination_id,
             "effective_families": deepcopy(score.get("effective_families")) if score is not None else None,
+            "search_diagnostics": deepcopy(selection.search_diagnostics),
             "metrics": deepcopy(metrics),
             "reason": reason,
         }
+
+    def get_backtest_rows(
+        self, composition_ref: str, *, output: str, cumulative: bool = False,
+        combination_id: str | None = None,
+    ) -> pd.DataFrame:
+        """Return archived rolling-origin cells for a composition or alias."""
+        run = self.get_composition_run(composition_ref)
+        if output not in run.expression_ids:
+            raise ValidationError(f"saída ausente na composição: {output}")
+        selection = combination_id or content_id("combination", run.selected_specs)
+        kind = "cumulative" if cumulative else "point"
+        return pd.DataFrame.from_records(
+            [dict(row) for row in run.backtest_rows
+             if row["combination_id"] == selection and row["output"] == output and row["kind"] == kind],
+            columns=("combination_id", "kind", "output", "origin", "cutoff", "target", "horizon",
+                     "actual", "mean", "lower", "upper", "error", "crps", "paired_errors", "dependency_fallback"),
+        )
 
     def list_events(self, series_id: str) -> tuple[EngineEvent, ...]:
         return tuple(self.repository.list_events(series_id))

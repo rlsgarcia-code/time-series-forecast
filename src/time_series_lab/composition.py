@@ -210,6 +210,8 @@ class CompositionPolicy:
     shrinkage: float | Literal["auto"] = "auto"
     output_weights: Mapping[str, float] = field(default_factory=dict)
     allow_noncausal_known: bool = False
+    store_backtest_rows: bool = False
+    max_dependency_errors: int | None = None
 
     def __post_init__(self) -> None:
         if self.preselect_top_k < 1 or self.max_combinations < 1:
@@ -218,6 +220,8 @@ class CompositionPolicy:
             raise ValidationError("dependency deve ser residual_copula ou independent")
         if self.min_paired_errors < 3 or self.n_backtest_paths < 100:
             raise ValidationError("dependência exige >=3 pares e backtest >=100 caminhos")
+        if self.max_dependency_errors is not None and self.max_dependency_errors < 1:
+            raise ValidationError("max_dependency_errors deve ser positivo")
         if not 0 < self.confidence < 1:
             raise ValidationError("confidence deve estar em (0,1)")
         if self.coverage_range is not None:
@@ -277,6 +281,8 @@ class CompositionRun:
     causal: bool
     created_at: datetime = field(default_factory=utc_now)
     rejections: tuple[Mapping[str, Any], ...] = ()
+    search_diagnostics: Mapping[str, Any] = field(default_factory=dict)
+    backtest_rows: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -300,6 +306,7 @@ class CompositionRun:
             # selected_specs é necessário para auditoria, mas nenhuma árvore/função é persistida.
             "selected_specs": self.selected_specs,
             "rejections": self.rejections,
+            "search_diagnostics": self.search_diagnostics,
         }
 
 
@@ -522,9 +529,12 @@ def impose_rank_dependence(
     if any(np.asarray(paths[name]).shape[0] != n_paths for name in names):
         raise ValidationError("todas as variáveis devem possuir o mesmo número de caminhos")
     rng = np.random.default_rng(seed)
-    latent = rng.multivariate_normal(
-        np.zeros(len(names)), diagnostics.correlation, size=n_paths
-    )
+    # Use the symmetric root so the identity case retains the same common draws.
+    eigenvalues, eigenvectors = np.linalg.eigh(diagnostics.correlation)
+    if eigenvalues[0] < -1e-8:
+        raise ValidationError("correlação da cópula deve ser semidefinida positiva")
+    root = (eigenvectors * np.sqrt(np.maximum(eigenvalues, 0.0))) @ eigenvectors.T
+    latent = rng.standard_normal((n_paths, len(names))) @ root
     reordered: dict[str, FloatArray] = dict(paths)
     realized_scores = np.empty((n_paths, len(names)))
     for column, name in enumerate(names):
@@ -563,6 +573,10 @@ def impose_rank_dependence(
 
 def _spec_id(spec: ModelSpec) -> str:
     return content_id("candidate", spec)
+
+
+def _origin_seed(seed, cutoff, stream, name=""):
+    return int(content_id("seed", (seed, cutoff, stream, name)).split("_")[-1][:16], 16)
 
 
 def _sample_crps(paths: FloatArray, actual: FloatArray, *, seed: int) -> FloatArray:
@@ -682,7 +696,6 @@ def _univariate_records(
     calendar: pd.DatetimeIndex,
     origins: Sequence[int],
     n_paths: int,
-    seed_offset: int,
     rejections: list[dict[str, Any]],
     name: str,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[tuple[str, int], FloatArray]]:
@@ -699,32 +712,30 @@ def _univariate_records(
             series.series_id, series.timestamps[:end], series.values[:end],
             series.frequency, series.metadata, revision=origin,
         )
-        fits = {}
-        rejected = {}
-        for candidate_number, spec in enumerate(specs):
+        forecasts = {}
+        seed = _origin_seed(config.seed, cutoff, "marginal", name)
+
+        def predict(spec):
+            if spec not in forecasts:
+                run = engine._make_run(train, spec)
+                forecasts[spec] = engine.models.get(spec.family).forecast(run, len(targets), seed=seed)
+            return forecasts[spec]
+
+        for spec in specs:
             candidate_id = _spec_id(spec)
             effective = spec
-            if spec not in fits and spec not in rejected:
-                try:
-                    fits[spec] = engine._make_run(train, spec)
-                except IneligibleModelError as exc:
-                    rejected[spec] = str(exc)
-            if spec in rejected:
+            try:
+                distribution = predict(spec)
+            except IneligibleModelError as exc:
                 effective = operational_spec(engine, train, EmpiricalLevelSpec())
-                available = effective.family in engine.models.families
+                available = effective != spec and effective.family in engine.models.families
                 rejections.append({"input": name, "candidate_id": candidate_id, "family": spec.family,
-                                   "cutoff": cutoff, "reason": rejected[spec],
+                                   "series_id": series.series_id, "origin": origin,
+                                   "cutoff": cutoff, "reason": str(exc),
                                    "fallback": effective.family if available else None})
                 if not available:
                     continue
-            if effective not in fits:
-                fits[effective] = engine._make_run(train, effective)
-            run = fits[effective]
-            adapter = engine.models.get(effective.family)
-            seed = config.seed + seed_offset + candidate_number * 100_000 + origin
-            distribution: PredictiveDistribution = adapter.forecast(
-                run, len(targets), seed=seed
-            )
+                distribution = predict(effective)
             paths = distribution.sample(n_paths, seed=seed + 1)
             alpha = 1 - config.confidence
             bounds = distribution.quantile([alpha / 2, 1 - alpha / 2])
@@ -825,10 +836,13 @@ def train_expression(
     policy: CompositionPolicy | None,
     promote_as: str | None,
     incumbent: Mapping[str, ModelSpec] | None = None,
+    fixed_specs: Mapping[str, ModelSpec] | None = None,
+    evaluation_start: pd.Timestamp | None = None,
 ) -> CompositionRun:
     outputs = normalize_outputs(outputs_input)
     leaves = collect_leaves(outputs)
-    forecast_leaves = tuple(item for item in leaves.values() if item.mode == "forecast")
+    forecast_leaves = tuple(sorted((item for item in leaves.values() if item.mode == "forecast"),
+                                   key=lambda item: item.name))
     if not forecast_leaves:
         raise ValidationError("backtest composto exige ao menos uma variável forecast")
     policy = policy or CompositionPolicy()
@@ -852,6 +866,12 @@ def train_expression(
     calendar, histories = _forecast_histories(engine, forecast_leaves)
     origins = range(backtest.initial_train_size, len(calendar), backtest.step)
     names = tuple(item.name for item in forecast_leaves)
+    if fixed_specs is not None and (set(fixed_specs) != set(names) or incumbent is not None or promote_as):
+        raise ValidationError("avaliação fixa exige uma especificação por entrada e não promove modelos")
+    if evaluation_start is not None:
+        evaluation_start = pd.Timestamp(evaluation_start)
+        if fixed_specs is None or evaluation_start not in calendar:
+            raise ValidationError("evaluation_start exige fixed_specs e um primeiro alvo no calendário")
     if incumbent is not None and (set(incumbent) != set(names) or policy.max_combinations < 2):
         raise ValidationError("revisão exige a combinação atual e espaço para um challenger")
 
@@ -862,27 +882,30 @@ def train_expression(
     caches: dict[str, dict[tuple[str, int], FloatArray]] = {}
     preselected: dict[str, tuple[ModelSpec, ...]] = {}
     candidate_priority: dict[tuple[str, str], float] = {}
-    for leaf_number, leaf in enumerate(forecast_leaves):
+    for leaf in forecast_leaves:
         series = histories[leaf.name]
         leaf_origins = [i for i in origins if series.timestamps[0] <= calendar[i - 1]]
         first_cutoff = calendar[leaf_origins[0] - 1] if leaf_origins else series.cutoff
         end = series.timestamps.searchsorted(first_cutoff, side="right")
         initial = TimeSeries(series.series_id, series.timestamps[:end], series.values[:end],
                              series.frequency, series.metadata, series.revision)
-        plan = candidate_policy.propose(
-            characterize_series(initial), series_kind=str(series.metadata.get("series_kind", "level")),
-            available_families=engine.models.families,
-        )
-        specs = plan.candidates
-        if specs in ((ConstantSpec(),), (EmpiricalLevelSpec(),)):
+        if fixed_specs is not None:
+            specs = (fixed_specs[leaf.name],)
+        else:
+            plan = candidate_policy.propose(
+                characterize_series(initial), series_kind=str(series.metadata.get("series_kind", "level")),
+                available_families=engine.models.families,
+            )
+            specs = plan.candidates
+        if fixed_specs is None and specs in ((ConstantSpec(),), (EmpiricalLevelSpec(),)):
             # Fixed challengers become estimable as the series gains observations.
             specs = tuple(dict.fromkeys((*specs, *(spec for spec in (EmpiricalLevelSpec(), AR1Spec(), LocalLevelSpec())
                                                    if spec.family in engine.models.families))))
-        elif "empirical_level" in engine.models.families:
+        elif fixed_specs is None and "empirical_level" in engine.models.families:
             specs = tuple(dict.fromkeys((*specs, EmpiricalLevelSpec())))
         if incumbent is not None and incumbent[leaf.name] not in specs:
             specs = (*specs, incumbent[leaf.name])
-        if "constant" in engine.models.families and np.all(series.values == series.values[0]):
+        if fixed_specs is None and "constant" in engine.models.families and np.all(series.values == series.values[0]):
             specs = tuple(dict.fromkeys((*specs, ConstantSpec())))
         leaf_records, leaf_cache = _univariate_records(
             engine,
@@ -892,12 +915,15 @@ def train_expression(
             calendar=calendar,
             origins=leaf_origins,
             n_paths=policy.n_backtest_paths,
-            seed_offset=(leaf_number + 1) * 1_000_000,
             rejections=rejections,
             name=leaf.name,
         )
         records[leaf.name] = leaf_records
         caches[leaf.name] = leaf_cache
+        if fixed_specs is not None:
+            preselected[leaf.name] = specs
+            candidate_priority[(leaf.name, _spec_id(specs[0]))] = 0.0
+            continue
         scored = [
             (spec, _aggregate_univariate(leaf_records[_spec_id(spec)]))
             for spec in specs if _spec_id(spec) in leaf_records
@@ -945,19 +971,21 @@ def train_expression(
         first_actual[output] = max((min(source.index) for source in deterministic if isinstance(source, pd.Series)),
                                    default=calendar[0])
     combination_scores: list[dict[str, Any]] = []
+    backtest_rows = []
     specifications_by_id = {}
 
-    for combination_number, combo in enumerate(combinations):
+    for combo in combinations:
         selected = dict(zip(names, combo))
         combination_id = content_id(
             "combination", {name: spec for name, spec in selected.items()}
         )
         specifications_by_id[combination_id] = selected
-        seed_offset = 0 if incumbent is not None else combination_number
         rows: list[dict[str, Any]] = []
         for origin in origins:
             cutoff = calendar[origin - 1]
             targets = calendar[origin : origin + backtest.horizon]
+            if evaluation_start is not None and targets[0] < evaluation_start:
+                continue
             raw_paths = {
                 name: caches[name][(_spec_id(selected[name]), origin)] for name in names
                 if origin in comparable[name]
@@ -970,6 +998,8 @@ def train_expression(
             if not eligible_outputs:
                 continue
             prior_errors = _pit_frame(names, selected, records, before=cutoff)
+            if policy.max_dependency_errors is not None:
+                prior_errors = prior_errors.tail(policy.max_dependency_errors)
             dependency = estimate_dependency(
                 prior_errors,
                 tuple(raw_paths),
@@ -980,7 +1010,7 @@ def train_expression(
             joint_paths, _ = impose_rank_dependence(
                 raw_paths,
                 dependency,
-                seed=backtest.seed + seed_offset * 100_000 + origin,
+                seed=_origin_seed(backtest.seed, cutoff, "dependence"),
             )
             used_leaves = collect_leaves(eligible_outputs)
             leaf_paths = materialize_leaves(
@@ -1000,24 +1030,22 @@ def train_expression(
                 actual = actual_outputs[output_name][0]
                 mean = np.where(np.all(paths == paths[0], axis=0), paths[0], paths.mean(axis=0))
                 bounds = np.quantile(paths, [alpha / 2, 1 - alpha / 2], axis=0)
-                crps = _sample_crps(
-                    paths,
-                    actual,
-                    seed=backtest.seed + seed_offset * 1_000 + origin,
-                )
-                for step in range(len(targets)):
-                    rows.append(
-                        {
-                            "output": output_name,
-                            "origin": origin,
-                            "horizon": step + 1,
-                            "actual": float(actual[step]),
-                            "mean": float(mean[step]),
-                            "lower": float(bounds[0, step]),
-                            "upper": float(bounds[1, step]),
-                            "crps": float(crps[step]),
-                        }
+                seed = _origin_seed(backtest.seed, cutoff, "crps", output_name)
+                crps = _sample_crps(paths, actual, seed=seed)
+                summary = _backtest_cells(output_name, origin, cutoff, targets, actual, mean, bounds, crps)
+                rows.extend(summary)
+                if policy.store_backtest_rows:
+                    provenance = {"combination_id": combination_id, "paired_errors": dependency.paired_errors,
+                                  "dependency_fallback": dependency.fallback}
+                    backtest_rows.extend({**row, **provenance, "kind": "point"} for row in summary)
+                    cumulative = np.cumsum(paths, axis=1)
+                    cumulative_actual = np.cumsum(actual)
+                    summary = _backtest_cells(
+                        output_name, origin, cutoff, targets, cumulative_actual, cumulative.mean(axis=0),
+                        np.quantile(cumulative, [alpha / 2, 1 - alpha / 2], axis=0),
+                        _sample_crps(cumulative, cumulative_actual, seed=seed),
                     )
+                    backtest_rows.extend({**row, **provenance, "kind": "cumulative"} for row in summary)
         by_output: dict[str, Mapping[str, float]] = {}
         normalized: dict[str, float] = {}
         for output_name in outputs:
@@ -1033,6 +1061,7 @@ def train_expression(
             scale = _crps_scale(actual)
             by_output[output_name] = {
                 "mae": float(np.mean(np.abs(actual - mean))),
+                "bias": float(np.mean(actual - mean)),
                 "rmse": float(np.sqrt(np.mean((actual - mean) ** 2))),
                 "coverage": float(np.mean((actual >= lower) & (actual <= upper))),
                 "mean_width": float(np.mean(upper - lower)),
@@ -1043,6 +1072,8 @@ def train_expression(
                     step: {
                         "n": int(np.count_nonzero(mask)),
                         **({"crps": float(np.mean(crps[mask])),
+                            "bias": float(np.mean(actual[mask] - mean[mask])),
+                            "mean_width": float(np.mean(upper[mask] - lower[mask])),
                             "normalized_crps": float(np.mean(crps[mask]) / scale),
                             "coverage": float(np.mean((actual[mask] >= lower[mask]) &
                                                       (actual[mask] <= upper[mask])))}
@@ -1058,10 +1089,10 @@ def train_expression(
         }
         if not weights:
             continue
-        total_weight = sum(weights.values())
-        aggregate_crps = sum(weights[name] * normalized[name] for name in weights) / total_weight
+        total_weight = sum(weights[name] for name in sorted(weights))
+        aggregate_crps = sum(weights[name] * normalized[name] for name in sorted(weights)) / total_weight
         aggregate_coverage = sum(
-            weights[name] * by_output[name]["coverage"] for name in weights
+            weights[name] * by_output[name]["coverage"] for name in sorted(weights)
         ) / total_weight
         score = {
             "combination_id": combination_id,
@@ -1077,15 +1108,20 @@ def train_expression(
         }
         combination_scores.append(score)
 
+    combination_scores.sort(key=lambda row: row["combination_id"])
+    backtest_rows.sort(key=lambda row: (row["combination_id"], row["output"], row["origin"], row["horizon"], row["kind"]))
+    search_diagnostics = _search_diagnostics(names, preselected, combinations)
+    if evaluation_start is not None:
+        search_diagnostics["evaluation_start"] = evaluation_start
     eligible_scores = combination_scores
-    if policy.coverage_range is not None:
+    if policy.coverage_range is not None and fixed_specs is None:
         low, high = policy.coverage_range
         eligible_scores = [
             item for item in combination_scores if low <= item["aggregate_coverage"] <= high
         ]
     if not eligible_scores and combination_scores:
         raise ValidationError("nenhuma combinação passou o guardrail de cobertura")
-    if not eligible_scores and (promote_as or incumbent is not None):
+    if not eligible_scores and (promote_as or incumbent is not None or fixed_specs is not None):
         raise ValidationError("seleção exige ao menos uma saída com backtest observado")
     alternatives = eligible_scores
     if incumbent is not None:
@@ -1096,10 +1132,25 @@ def train_expression(
     winner = min(alternatives or eligible_scores, key=lambda item: item["aggregate_normalized_crps"], default=None)
     winner_specs = (specifications_by_id[winner["combination_id"]] if winner is not None
                     else {name: candidates[0] for name, candidates in preselected.items()})
-    fitted = {
-        name: engine.fit(str(leaves[name].source), winner_specs[name]) for name in names
-    }
+    fitted = {}
+    for name, spec in winner_specs.items():
+        series = histories[name]
+        try:
+            fit = engine._make_run(series, spec)
+            if spec.family == "ar1":
+                engine.models.get(spec.family).forecast(fit, backtest.horizon, seed=backtest.seed)
+            fitted[name] = engine._save_fit(fit)
+        except IneligibleModelError as exc:
+            fallback = operational_spec(engine, series, EmpiricalLevelSpec())
+            if fallback == spec or fallback.family not in engine.models.families:
+                raise
+            fitted[name] = engine.fit(series.series_id, fallback)
+            rejections.append({"input": name, "series_id": series.series_id, "origin": len(calendar),
+                               "cutoff": series.cutoff, "candidate_id": _spec_id(spec), "family": spec.family,
+                               "reason": str(exc), "fallback": fallback.family})
     final_errors = _pit_frame(names, winner_specs, records)
+    if policy.max_dependency_errors is not None:
+        final_errors = final_errors.tail(policy.max_dependency_errors)
     dependency = estimate_dependency(
         final_errors,
         names,
@@ -1120,6 +1171,8 @@ def train_expression(
         "causal": causal,
         "scores": combination_scores,
         "rejections": rejections,
+        "search_diagnostics": search_diagnostics,
+        "backtest_rows": content_id("backtest_rows", backtest_rows) if backtest_rows else None,
     }
     run = CompositionRun(
         content_id("composition", payload),
@@ -1135,6 +1188,8 @@ def train_expression(
         dependency,
         causal,
         rejections=tuple(rejections),
+        search_diagnostics=search_diagnostics,
+        backtest_rows=tuple(backtest_rows),
     )
     if hasattr(engine.repository, "save_composition_run"):
         engine.repository.save_composition_run(run)
@@ -1143,6 +1198,24 @@ def train_expression(
             raise ValidationError("repositório não suporta aliases de composição")
         engine.repository.set_composition_alias(promote_as, run.composition_run_id)
     return run
+
+
+def _backtest_cells(output, origin, cutoff, targets, actual, mean, bounds, crps):
+    return [
+        {"output": output, "origin": origin, "cutoff": cutoff, "target": target, "horizon": h + 1,
+         "actual": float(actual[h]), "mean": float(mean[h]), "lower": float(bounds[0, h]),
+         "upper": float(bounds[1, h]), "error": float(actual[h] - mean[h]), "crps": float(crps[h])}
+        for h, target in enumerate(targets)
+    ]
+
+
+def _search_diagnostics(names, preselected, combinations):
+    tested = {name: len(set(specs)) for name, specs in zip(names, zip(*combinations), strict=True)}
+    return {"combinations": len(combinations), "inputs": len(names),
+            "inputs_varied": sum(count > 1 for count in tested.values()),
+            "inputs_with_alternatives": sum(len(specs) > 1 for specs in preselected.values()),
+            "distinct_specs_by_input": tested,
+            "preselected_specs_by_input": {name: len(preselected[name]) for name in names}}
 
 
 def _best_combinations(names, preselected, priorities, limit):

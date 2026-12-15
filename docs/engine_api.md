@@ -81,7 +81,7 @@ risk = engine.assess_risk(simulation, ThresholdRisk(limit=5.0))
 | Modelagem | `fit`, `backtest`, `select`, `promote`, `run_training_cycle` | modelo, relatório, decisão e promoção auditáveis |
 | Forecast | `forecast`, `get_forecast` | distribuição preditiva preservada |
 | Composição | `variable`, `transform`, `backtest_expression`, `compose`, `get_composition_run`, `get_composed_forecast` | grafo, seleção derivada e árvore probabilística coerente |
-| Backtest por saída | `get_backtest_metrics` | métricas arquivadas da combinação selecionada para uma folha, grupo ou total |
+| Backtest por saída | `get_backtest_metrics`, `get_backtest_rows` | métricas e células arquivadas da combinação selecionada para uma folha, grupo ou total |
 | Atribuição | `explain_projection`, `explain_projection_error` | impacto de cada entrada na média projetada e no erro assinado de uma saída em um período |
 | Simulação e risco | `simulate`, `assess_risk` | trajetórias conjuntas e probabilidades de evento |
 | Monitoramento | `start_monitoring`, `process_observation` | surpresa, CUSUM, EWMA, alerta e próximo forecast |
@@ -124,6 +124,22 @@ Para uma folha como `y = a * b * c + d`, os números avaliam a distribuição de
 `y`. Para inspecionar os ajustes das entradas previstas, consulte
 `previsao.selected_model_runs` e use `engine.get_model_run()`.
 [Consulta pelo workflow mensal](sqlite_e_fechamento_mensal.md#consultar-o-backtest-da-seleção-por-folha)
+
+Habilite `CompositionPolicy(store_backtest_rows=True)` no backtest para arquivar
+realizado, média, limites, erro assinado e CRPS por origem, saída e horizonte.
+`get_backtest_rows(composition_ref, output="y")` devolve um DataFrame. Use
+`cumulative=True` para os acumulados, calculados ao somar cada trajetória desde
+o primeiro alvo até o horizonte, antes de calcular os quantis. Rodadas antigas
+e execuções sem esse armazenamento devolvem um DataFrame vazio. O arquivamento
+é opcional porque o número de células cresce com saídas, origens e combinações.
+
+Para avaliar um período separado, primeiro selecione as especificações em uma
+amostra encerrada antes do teste. Em seguida, use
+`backtest_expression(..., fixed_specs=selecao.selected_specs, evaluation_start=primeiro_alvo)`.
+O motor reajusta essas especificações com a história disponível em cada corte,
+estima a dependência com erros já observados e pontua a partir de `primeiro_alvo`.
+A avaliação fixa independe do guardrail de seleção e não promove modelos.
+[Reprodução sintética e resultados](validacao_motor_forecasting.md)
 
 ### Impacto das entradas em uma projeção
 

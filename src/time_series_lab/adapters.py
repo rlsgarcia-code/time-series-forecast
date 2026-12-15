@@ -81,6 +81,14 @@ def _ar1_covariance(phi: float, sigma: float, horizon: int) -> np.ndarray:
     return covariance
 
 
+def _validate_ar1_state(phi: float, intercept: float, sigma: float, last: float) -> None:
+    if not np.isfinite([phi, intercept, sigma, last]).all() or sigma < 0:
+        raise IneligibleModelError("parâmetros estimados do AR(1) inválidos para previsão")
+    # A few representable steps above unity can come from floating-point OLS.
+    if abs(phi) > 1 + 8 * np.finfo(float).eps:
+        raise IneligibleModelError(f"AR(1) explosivo para previsão: phi={phi:.8g}, |phi| > 1")
+
+
 def _is_constant(values: np.ndarray) -> bool:
     return bool(np.all(values == values[0]))
 
@@ -176,7 +184,7 @@ class ConstantAdapter:
 
 class AR1Adapter:
     family = "ar1"
-    version = "1.0"
+    version = "1.1"
     capabilities = ModelCapabilities(
         scenarios=("baseline", "additive_shock", "parameter_shift")
     )
@@ -205,6 +213,7 @@ class AR1Adapter:
             "sigma": float(sigma),
             "last_value": float(series.values[-1]),
         }
+        _validate_ar1_state(phi, intercept, sigma, state["last_value"])
         diagnostics = {
             "nobs": len(series.values) - 1,
             "residual_mean": float(np.mean(residuals)),
@@ -222,14 +231,29 @@ class AR1Adapter:
         phi = float(run.state["phi"])
         sigma = float(run.state["sigma"])
         last = float(run.state["last_value"])
-        h = np.arange(1, horizon + 1)
-        if abs(phi - 1.0) < 1e-10:
-            mean = last + c * h
-        else:
-            mean = phi**h * last + c * (1 - phi**h) / (1 - phi)
+        _validate_ar1_state(phi, c, sigma, last)
+        mean = np.empty(horizon)
+        level = last
+        for step in range(horizon):
+            level = c + phi * level
+            mean[step] = level
+        if not np.isfinite(mean).all():
+            raise IneligibleModelError("média do AR(1) excede a precisão numérica neste horizonte")
         if sigma == 0:
             return EmpiricalDistribution(np.broadcast_to(mean, (2, horizon)))
-        return GaussianDistribution(mean, _ar1_covariance(phi, sigma, horizon))
+        try:
+            covariance = _ar1_covariance(phi, sigma, horizon)
+        except OverflowError as exc:
+            raise IneligibleModelError("covariância do AR(1) excede a precisão numérica") from exc
+        if not np.isfinite(covariance).all() or np.any(np.diag(covariance) == 0):
+            raise IneligibleModelError("variância do AR(1) fora da faixa numérica representável")
+        try:
+            minimum = np.linalg.eigvalsh(covariance)[0]
+        except np.linalg.LinAlgError as exc:
+            raise IneligibleModelError("não foi possível decompor a covariância numérica do AR(1)") from exc
+        if minimum < -1e-8:
+            raise IneligibleModelError("covariância do AR(1) perdeu semidefinição positiva em precisão finita")
+        return GaussianDistribution(mean, covariance)
 
     def simulate(
         self,
@@ -244,6 +268,12 @@ class AR1Adapter:
         rng = np.random.default_rng(seed)
         state = dict(run.state)
         c, phi, sigma = state["intercept"], state["phi"], state["sigma"]
+        _validate_ar1_state(phi, c, sigma, float(state["last_value"]))
+        if isinstance(scenario, ParameterShiftScenario):
+            overrides = scenario.overrides
+            values = [overrides.get("phi", phi), overrides.get("intercept", c), overrides.get("sigma", sigma)]
+            if not np.isfinite(values).all() or abs(values[0]) > 1 + 8 * np.finfo(float).eps or values[2] < 0:
+                raise ValidationError("cenário AR(1) exige parâmetros finitos, |phi| <= 1 e sigma >= 0")
         current = np.repeat(float(state["last_value"]), n_paths)
         paths = np.empty((n_paths, horizon))
         for step in range(horizon):
@@ -260,6 +290,9 @@ class AR1Adapter:
             paths[:, step] = current
         if isinstance(scenario, ForcedRegimeScenario):
             raise UnsupportedCapabilityError("AR1 não possui regimes discretos")
+        if not np.isfinite(paths).all():
+            error = IneligibleModelError if isinstance(scenario, BaselineScenario) else ValidationError
+            raise error("simulação AR(1) excede a precisão numérica")
         return paths
 
 
@@ -299,6 +332,7 @@ class ARIMAAdapter:
         }
         diagnostics = {
             "aic": float(result.aic),
+            "nobs": int(result.nobs),
             "bic": float(result.bic),
             "loglikelihood": float(result.llf),
             "converged": bool(result.mle_retvals.get("converged", True)),

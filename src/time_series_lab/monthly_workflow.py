@@ -154,6 +154,14 @@ class MonthlyWorkflow:
         forecast = self._published_forecast(self._state(workflow_id), base_date, forecast_id)
         return self.engine.get_backtest_metrics(forecast, output=output)
 
+    def get_backtest_rows(
+        self, workflow_id: str, *, output: str, cumulative: bool = False,
+        base_date: str | pd.Timestamp | None = None, forecast_id: str | None = None,
+    ) -> pd.DataFrame:
+        """Return archived point or cumulative backtest cells for a published output."""
+        result = self.get_backtest_metrics(workflow_id, output=output, base_date=base_date, forecast_id=forecast_id)
+        return self.engine.get_backtest_rows(result["selection_run_id"], output=output, cumulative=cumulative)
+
     def explain_projection(
         self, workflow_id: str, *, output: str, period: int | str | pd.Timestamp,
         baseline: Mapping[str, float] | None = None, forecast_id: str | None = None,
@@ -547,6 +555,7 @@ class MonthlyWorkflow:
         if not allow_new_tree and ids != dict(champion.expression_ids):
             raise ValidationError("as fórmulas carregadas diferem da seleção aprovada")
         fits = {}
+        rejections = []
         for name, sid in state["series"].items():
             series = self.engine.get_series(sid)
             spec = operational_spec(self.engine, series, champion.selected_specs[name])
@@ -560,19 +569,27 @@ class MonthlyWorkflow:
                 ):
                     fits[name] = run
                     break
+            try:
+                candidate = fits.get(name) or self.engine._make_run(series, spec)
+                if spec.family == "ar1":
+                    self.engine.models.get(spec.family).forecast(candidate, 24, seed=state["seed"])
+            except IneligibleModelError as exc:
+                fallback = operational_spec(self.engine, series, EmpiricalLevelSpec())
+                if fallback == spec or fallback.family not in self.engine.models.families:
+                    raise
+                rejections.append({"input": name, "series_id": sid, "origin": len(series.values),
+                                   "cutoff": series.cutoff, "family": spec.family,
+                                   "reason": str(exc), "fallback": fallback.family})
+                fits[name] = self.engine.fit(sid, fallback)
             else:
-                try:
-                    fits[name] = self.engine.fit(sid, spec)
-                except IneligibleModelError:
-                    fallback = operational_spec(self.engine, series, EmpiricalLevelSpec())
-                    if fallback == spec or fallback.family not in self.engine.models.families:
-                        raise
-                    fits[name] = self.engine.fit(sid, fallback)
+                if name not in fits:
+                    fits[name] = self.engine._save_fit(candidate)
         models = {name: run.model_run_id for name, run in fits.items()}
         refit = CompositionRun(
-            content_id("refit", (champion.composition_run_id, ids, models)), ids, models,
+            content_id("refit", (champion.composition_run_id, ids, models, rejections)), ids, models,
             {name: fit.spec for name, fit in fits.items()}, {name: fit.series_revision for name, fit in fits.items()},
             {}, (), champion.dependency, champion.causal,
+            rejections=tuple(rejections),
         )
         self.repository.save_composition_run(refit)
         return refit
@@ -941,6 +958,7 @@ class MonthlyWorkflow:
                 "incumbent": baseline, "challenger": candidate, "scores": challenger.scores,
                 "root_output": tree.root.output_name, "backtest": asdict(config),
                 "candidate_policy": asdict(candidates), "composition_policy": asdict(policy),
+                "search_diagnostics": challenger.search_diagnostics,
                 "data_revision": data_revision, "exploratory": exploratory,
                 "evaluation_basis": "revised_snapshot" if exploratory else "operational_history",
             }

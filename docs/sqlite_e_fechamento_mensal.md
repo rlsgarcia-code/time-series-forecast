@@ -402,6 +402,11 @@ Quando uma troca de fórmula ou de árvore gera uma edição sem backtest
 arquivado, o método retorna `metrics=None` e informa o motivo em `reason`.
 [Campos do retorno e API do motor](engine_api.md#métricas-de-backtest-da-combinação-selecionada)
 
+Com `CompositionPolicy(store_backtest_rows=True)`, consulte as células da edição
+com `workflow.get_backtest_rows(WORKFLOW_ID, output="y", base_date=CUTOFF)`.
+Passe `cumulative=True` para os erros e intervalos acumulados a partir de cada
+origem. O histórico fica vinculado à seleção publicada.
+
 ## Revisar e aprovar a seleção
 
 `review_models()` compara a combinação vigente e alternativas nas mesmas origens e versões do
