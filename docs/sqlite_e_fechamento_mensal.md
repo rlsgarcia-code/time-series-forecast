@@ -413,6 +413,8 @@ origem. O histórico fica vinculado à seleção publicada.
 calendário. A revisão reaproveita as políticas iniciais por padrão. O fechamento recomenda
 revisão no fim do trimestre ou se um sinal de CUSUM ou EWMA acompanhar três surpresas
 consecutivas na direção do sinal. A aplicação decide quando rodar o backtest.
+A [revisão configurável por entrada](selecao_mensal_configuravel.md) também pode ser
+executada após cada fechamento e acrescenta critérios de H1 e do acumulado.
 
 ```python
 with open_engine(database) as engine:

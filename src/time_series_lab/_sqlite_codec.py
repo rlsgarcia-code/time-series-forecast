@@ -16,8 +16,10 @@ from .contracts import (
     AR1Spec, ARIMASpec, ConstantSpec, CycleResult, EmpiricalDistribution, EmpiricalLevelSpec, EngineEvent, Forecast,
     GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LocalLevelSpec,
     ModelRun, MonitoringEvent, MonitoringPolicy, MonitoringSession, Observation,
-    TimeSeries, TwoRegimeGaussianSpec, ValidationError,
+    TimeSeries, TwoRegimeGaussianSpec, DampedTrendSpec, MedianSpec, ValidationError,
 )
+
+from .selection_config import ConfiguredSpec, InputCandidatePolicy
 
 
 _TYPES = {
@@ -26,7 +28,7 @@ _TYPES = {
         GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LocalLevelSpec,
         ModelRun, MonitoringEvent, MonitoringPolicy, MonitoringSession, Observation,
         TimeSeries, TwoRegimeGaussianSpec, ComposedForecast, CompositionRun,
-        DependencyDiagnostics,
+        DependencyDiagnostics, DampedTrendSpec, MedianSpec, ConfiguredSpec, InputCandidatePolicy,
     )
 }
 

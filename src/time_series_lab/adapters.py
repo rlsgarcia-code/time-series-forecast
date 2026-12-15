@@ -9,15 +9,20 @@ from typing import Any, Mapping
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit, logit
+from scipy.stats import theilslopes
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.seasonal import STL
 
+from .configured_models import ConfiguredAdapter, effective_fallback, prepare_history
+from .selection_config import ConfiguredSpec
 from .contracts import (
     AR1Spec,
     ARIMASpec,
     AdditiveShockScenario,
     BaselineScenario,
     ConstantSpec,
+    DampedTrendSpec,
     EmpiricalDistribution,
     EmpiricalLevelSpec,
     ForcedRegimeScenario,
@@ -26,6 +31,7 @@ from .contracts import (
     GaussianMixtureDistribution,
     IneligibleModelError,
     LocalLevelSpec,
+    MedianSpec,
     ModelAdapter,
     ModelCapabilities,
     ModelRun,
@@ -126,8 +132,25 @@ def validate_fit(series: TimeSeries, spec: ModelSpec) -> None:
             raise IneligibleModelError("dois regimes exigem variação além de uma ocorrência isolada")
 
 
+def adapter_for(models, spec):
+    adapter = models.get(spec.family)
+    if isinstance(spec, ConfiguredSpec):
+        return ConfiguredAdapter(adapter, validate_fit, _post_process_scenario)
+    return adapter
+
+
 def operational_spec(engine, series, preferred):
     """Resolve the deployed family using only the history available at this cutoff."""
+    if isinstance(preferred, ConfiguredSpec):
+        try:
+            prepared, _ = prepare_history(series, preferred)
+            validate_fit(prepared, preferred.model)
+        except IneligibleModelError:
+            fallback = effective_fallback(engine, series, preferred)
+            if fallback.family not in engine.models.families:
+                raise
+            return fallback
+        return preferred
     if _is_constant(series.values) and "constant" in engine.models.families:
         return ConstantSpec()
     try:
@@ -180,6 +203,73 @@ class ConstantAdapter:
     def simulate(self, run, horizon, n_paths, *, scenario, seed):
         _validate_horizon_paths(horizon, n_paths)
         return _post_process_scenario(np.full((n_paths, horizon), run.state["level"]), scenario)
+
+
+class ResidualBootstrapAdapter:
+    version = "1.0"
+    capabilities = ModelCapabilities()
+
+    def forecast(self, run, horizon, *, seed):
+        return EmpiricalDistribution(self.simulate(
+            run, horizon, run.state["simulation_paths"], scenario=BaselineScenario(), seed=seed,
+        ))
+
+    def simulate(self, run, horizon, n_paths, *, scenario, seed):
+        _validate_horizon_paths(horizon, n_paths)
+        state = run.state
+        steps = np.cumsum(state["damping"] ** np.arange(1, horizon + 1))
+        location = state["level"] + state["slope"] * steps
+        draws = np.random.default_rng(seed).choice(state["residuals"], size=(n_paths, horizon))
+        paths = location + draws
+        if not np.isfinite(paths).all():
+            raise IneligibleModelError("tendência e resíduos produziram trajetórias não finitas")
+        return _post_process_scenario(paths, scenario)
+
+    @staticmethod
+    def _state(spec, level, slope, damping, residuals):
+        residuals = residuals - residuals.mean()
+        return {
+            "level": float(level), "slope": float(slope), "damping": damping,
+            "residuals": residuals, "simulation_paths": spec.simulation_paths,
+        }
+
+
+class MedianAdapter(ResidualBootstrapAdapter):
+    family = "median"
+
+    def fit(self, series, spec):
+        if not isinstance(spec, MedianSpec):
+            raise ValidationError("MedianAdapter exige MedianSpec")
+        if len(series.values) < spec.lookback:
+            raise IneligibleModelError(f"mediana exige {spec.lookback} observações")
+        values = series.values[-spec.lookback:]
+        median = np.median(values)
+        return self._state(spec, median, 0.0, 0.0, values - median), {"nobs": len(values)}
+
+
+class DampedTrendAdapter(ResidualBootstrapAdapter):
+    family = "damped_trend"
+
+    def fit(self, series, spec):
+        if not isinstance(spec, DampedTrendSpec):
+            raise ValidationError("DampedTrendAdapter exige DampedTrendSpec")
+        values = series.values
+        period = spec.seasonal_period
+        minimum = 2 * period if period is not None else 4
+        if len(values) < minimum:
+            raise IneligibleModelError(f"tendência exige {minimum} observações de treino")
+        time = np.arange(1 - len(values), 1)
+        if period is None:
+            slope, level, _, _ = theilslopes(values, time)
+            residuals = values - (level + slope * time)
+        else:
+            decomposition = STL(values, period=period, robust=True).fit()
+            slope, _, _, _ = theilslopes(decomposition.trend, time)
+            level = decomposition.trend[-1]
+            residuals = decomposition.resid
+        return self._state(spec, level, slope, spec.damping, residuals), {
+            "nobs": len(values), "robust_slope": float(slope), "seasonal_period": period,
+        }
 
 
 class AR1Adapter:
@@ -346,6 +436,8 @@ class ARIMAAdapter:
         paths = self._simulate_result(
             result, horizon, int(run.state["simulation_paths"]), seed=seed
         )
+        if not np.isfinite(paths).all():
+            raise IneligibleModelError("ARIMA produziu trajetórias não finitas")
         return EmpiricalDistribution(paths)
 
     @staticmethod
@@ -670,6 +762,8 @@ class TwoRegimeGaussianAdapter:
 def built_in_adapters() -> tuple[ModelAdapter, ...]:
     return (
         ConstantAdapter(),
+        MedianAdapter(),
+        DampedTrendAdapter(),
         EmpiricalLevelAdapter(),
         AR1Adapter(),
         ARIMAAdapter(),

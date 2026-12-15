@@ -11,7 +11,9 @@ import pandas as pd
 from scipy.stats import norm
 
 from ._sqlite_codec import pack
-from .adapters import operational_spec
+from .adapters import adapter_for, operational_spec
+from .configured_models import effective_fallback
+from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .attribution import ProjectionAttribution, _target_position, identity
 from .candidate_policy import CandidatePolicy
 from .composition import (
@@ -457,6 +459,7 @@ class MonthlyWorkflow:
         *, known_actuals: Mapping[str, pd.Series] | None = None, vintages: tuple[KnownVintage, ...] = (),
         backtest: BacktestConfig | None = None, candidate_policy: CandidatePolicy | None = None,
         composition_policy: CompositionPolicy | None = None, selected_run: CompositionRun | None = None,
+        input_policies: Mapping[str, InputCandidatePolicy] | None = None,
         seed: int = 42, n_paths: int = 5000,
     ) -> ComposedForecast:
         """Select and publish the initial baseline, or attach a compatible approved run."""
@@ -467,6 +470,8 @@ class MonthlyWorkflow:
                 raise RepositoryConflictError("workflow já existe")
             known_actuals = known_actuals or {}
             vintages = tuple(vintages)
+            if input_policies and (set(input_policies) - set(histories) or selected_run is not None):
+                raise ValidationError("políticas por entrada exigem nomes forecast e ausência de selected_run")
             if set(histories) & set(known_actuals):
                 raise ValidationError("nomes conhecidos e previstos devem ser distintos")
             sources = {}
@@ -506,12 +511,14 @@ class MonthlyWorkflow:
                 "backtest": asdict(config), "candidate_policy": asdict(candidates),
                 "composition_policy": asdict(policy),
             }
+            if input_policies:
+                state["input_policies"] = dict(input_policies)
             planned = self._merge_vintages({name: {} for name in past}, vintages)
             outputs = self._outputs(state, hierarchy, cutoff, past, planned)
             if selected_run is not None and not isinstance(selected_run, CompositionRun):
                 raise ValidationError("selected_run deve ser um CompositionRun")
             run = selected_run or self.engine.backtest_expression(
-                outputs, backtest=config, candidate_policy=candidates, policy=policy,
+                outputs, backtest=config, candidate_policy=candidates, policy=policy, input_policies=input_policies,
             )
             if not run.causal:
                 raise ValidationError("a seleção inicial precisa ser causal")
@@ -558,7 +565,8 @@ class MonthlyWorkflow:
         rejections = []
         for name, sid in state["series"].items():
             series = self.engine.get_series(sid)
-            spec = operational_spec(self.engine, series, champion.selected_specs[name])
+            preferred = champion.selected_specs[name]
+            spec = preferred if isinstance(preferred, ConfiguredSpec) else operational_spec(self.engine, series, preferred)
             reusable = () if previous is None else (
                 previous.selected_model_runs[name], champion.selected_model_runs[name],
             )
@@ -571,16 +579,22 @@ class MonthlyWorkflow:
                     break
             try:
                 candidate = fits.get(name) or self.engine._make_run(series, spec)
-                if spec.family == "ar1":
-                    self.engine.models.get(spec.family).forecast(candidate, 24, seed=state["seed"])
+                if spec.family == "ar1" or isinstance(spec, ConfiguredSpec):
+                    adapter_for(self.engine.models, spec).forecast(candidate, 24, seed=state["seed"])
             except IneligibleModelError as exc:
-                fallback = operational_spec(self.engine, series, EmpiricalLevelSpec())
+                fallback = (effective_fallback(self.engine, series, spec) if isinstance(spec, ConfiguredSpec)
+                            else operational_spec(self.engine, series, EmpiricalLevelSpec()))
                 if fallback == spec or fallback.family not in self.engine.models.families:
                     raise
                 rejections.append({"input": name, "series_id": sid, "origin": len(series.values),
                                    "cutoff": series.cutoff, "family": spec.family,
                                    "reason": str(exc), "fallback": fallback.family})
-                fits[name] = self.engine.fit(sid, fallback)
+                if isinstance(fallback, ConfiguredSpec):
+                    replacement = self.engine._make_run(series, fallback)
+                    adapter_for(self.engine.models, fallback).forecast(replacement, 24, seed=state["seed"])
+                    fits[name] = self.engine._save_fit(replacement)
+                else:
+                    fits[name] = self.engine.fit(sid, fallback)
             else:
                 if name not in fits:
                     fits[name] = self.engine._save_fit(candidate)
@@ -896,7 +910,12 @@ class MonthlyWorkflow:
                 "pit": pit, "z": z, "cusum": cstats, "ewma": estats,
                 "signals": reasons, "persistent": sustained}
 
-    def review_models(self, workflow_id, *, backtest=None, candidate_policy=None, composition_policy=None):
+    def review_models(
+        self, workflow_id, *, backtest=None, candidate_policy=None, composition_policy=None,
+        input_policies: Mapping[str, InputCandidatePolicy] | None = None,
+        objective: MonthlySelectionObjective | None = None,
+    ):
+        """Compare the deployed combination with challengers at the current cutoff."""
         with self.repository.transaction():
             state = self._state(workflow_id)
             tree = self.get_hierarchy(workflow_id)
@@ -914,8 +933,13 @@ class MonthlyWorkflow:
             policy = composition_policy or CompositionPolicy(**state["composition_policy"])
             _validate_selection_config(config, policy)
             policy = replace(policy, coverage_range=None)
-        incumbent = {name: operational_spec(self.engine, series, champion.selected_specs[name])
-                     for name, series in histories.items()}
+            declarations = state.get("input_policies", {}) if input_policies is None else dict(input_policies)
+        incumbent = {
+            name: (self.repository.get_model_run(previous.selected_model_runs[name]).spec
+                   if isinstance(champion.selected_specs[name], ConfiguredSpec)
+                   else operational_spec(self.engine, series, champion.selected_specs[name]))
+            for name, series in histories.items()
+        }
         with SQLiteRepository(":memory:") as scratch:
             reviewer = ForecastEngine(
                 repository=scratch, config=self.engine.config, models=self.engine.models,
@@ -925,7 +949,7 @@ class MonthlyWorkflow:
                 scratch.add_series(series)
             challenger = reviewer.backtest_expression(
                 outputs, backtest=config, candidate_policy=candidates, policy=policy,
-                incumbent=incumbent,
+                incumbent=incumbent, input_policies=declarations, objective=objective,
             )
             fits = [scratch.get_model_run(ref) for ref in challenger.selected_model_runs.values()]
         if exploratory:
@@ -944,7 +968,7 @@ class MonthlyWorkflow:
 
             def score(specs):
                 key = content_id("combination", specs)
-                return next(row for row in challenger.scores if row["combination_id"] == key)
+                return next((row for row in challenger.scores if row["combination_id"] == key), None)
 
             baseline, candidate = score(incumbent), score(challenger.selected_specs)
             data_revision = state.get("data_revision", 0)
@@ -962,6 +986,14 @@ class MonthlyWorkflow:
                 "data_revision": data_revision, "exploratory": exploratory,
                 "evaluation_basis": "revised_snapshot" if exploratory else "operational_history",
             }
+            if objective is not None:
+                result["decision"] = challenger.search_diagnostics["decision"]
+                if result["decision"] == "no_qualified_challenger":
+                    result["challenger"] = None
+                result["reference"] = next(
+                    (row for row in challenger.scores
+                     if row["combination_id"] == challenger.search_diagnostics["reference_id"]), None,
+                )
             self.repository._sql("INSERT INTO model_reviews VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
                                  review_id, workflow_id, challenger.composition_run_id, pack(result))
             return result
@@ -992,6 +1024,8 @@ class MonthlyWorkflow:
             if any(self.engine.get_series(sid).revision != previous.input_revisions[name]
                    for name, sid in state["series"].items()):
                 raise RepositoryConflictError("a série mudou fora do fechamento")
+            if review.get("decision") == "no_qualified_challenger":
+                raise ValidationError("a revisão não encontrou um challenger elegível")
             baseline = review["incumbent"]["aggregate_normalized_crps"]
             challenger = review["challenger"]
             output = challenger["by_output"].get(review["root_output"])

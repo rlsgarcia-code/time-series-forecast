@@ -445,6 +445,33 @@ class EmpiricalLevelSpec:
 
 
 @dataclass(frozen=True)
+class MedianSpec:
+    lookback: int = 12
+    simulation_paths: int = 600
+    family: str = field(default="median", init=False)
+
+    def __post_init__(self):
+        if (type(self.lookback) is not int or self.lookback < 2
+                or type(self.simulation_paths) is not int or self.simulation_paths < 100):
+            raise ValidationError("mediana exige janela >= 2 e >= 100 simulações")
+
+
+@dataclass(frozen=True)
+class DampedTrendSpec:
+    damping: float = 0.9
+    seasonal_period: int | None = None
+    simulation_paths: int = 600
+    family: str = field(default="damped_trend", init=False)
+
+    def __post_init__(self):
+        if (not 0 < self.damping < 1
+                or type(self.simulation_paths) is not int or self.simulation_paths < 100):
+            raise ValidationError("tendência exige amortecimento em (0,1) e >= 100 simulações")
+        if self.seasonal_period is not None and (type(self.seasonal_period) is not int or self.seasonal_period < 2):
+            raise ValidationError("STL exige período sazonal >= 2")
+
+
+@dataclass(frozen=True)
 class ARIMASpec:
     order: tuple[int, int, int] = (1, 0, 0)
     trend: str | None = None

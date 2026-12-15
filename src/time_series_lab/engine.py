@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from .adapters import built_in_adapters, operational_spec, validate_fit
+from .adapters import adapter_for, built_in_adapters, operational_spec, validate_fit
+from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .attribution import ProjectionAttribution, ProjectionErrorAttribution, explain_projection, explain_projection_error
 from .candidate_policy import CandidatePlan, CandidatePolicy
 from .composition import (
@@ -81,8 +82,8 @@ def _candidate_id(spec: ModelSpec) -> str:
 
 
 def _sample_crps(distribution, actual: np.ndarray, *, seed: int) -> np.ndarray:
-    first = distribution.sample(384, seed=seed)
-    second = distribution.sample(384, seed=seed + 1)
+    first = distribution.sample(384, seed=seed)[:, :len(actual)]
+    second = distribution.sample(384, seed=seed + 1)[:, :len(actual)]
     return np.mean(np.abs(first - actual[None, :]), axis=0) - 0.5 * np.mean(
         np.abs(first - second), axis=0
     )
@@ -332,8 +333,9 @@ class ForecastEngine:
 
     # ------------------------------------------------------------- modelagem
     def _make_run(self, series: TimeSeries, spec: ModelSpec) -> ModelRun:
-        adapter = self.models.get(spec.family)
-        validate_fit(series, spec)
+        adapter = adapter_for(self.models, spec)
+        if not isinstance(spec, ConfiguredSpec):
+            validate_fit(series, spec)
         state, diagnostics = adapter.fit(series, spec)
         payload = {
             "series_id": series.series_id,
@@ -410,12 +412,13 @@ class ForecastEngine:
             )
             actual = series.values[origin : origin + config.horizon]
             for spec in candidates:
-                adapter = self.models.get(spec.family)
+                adapter = adapter_for(self.models, spec)
                 candidate_id = _candidate_id(spec)
                 try:
                     run = self._make_run(train, spec)
                     seed = _origin_seed(config.seed, train.cutoff, "univariate", series_id)
-                    distribution = adapter.forecast(run, len(actual), seed=seed)
+                    horizon = config.horizon if isinstance(spec, ConfiguredSpec) else len(actual)
+                    distribution = adapter.forecast(run, horizon, seed=seed)
                 except IneligibleModelError as exc:
                     rejections.append({"candidate_id": candidate_id, "family": spec.family, "series_id": series_id,
                                        "fallback": None,
@@ -617,6 +620,8 @@ class ForecastEngine:
         incumbent: Mapping[str, ModelSpec] | None = None,
         fixed_specs: Mapping[str, ModelSpec] | None = None,
         evaluation_start: pd.Timestamp | None = None,
+        input_policies: Mapping[str, InputCandidatePolicy] | None = None,
+        objective: MonthlySelectionObjective | None = None,
     ) -> CompositionRun:
         """Seleciona modelos pelas saídas derivadas e congela uma composição auditável."""
 
@@ -630,6 +635,7 @@ class ForecastEngine:
             incumbent=incumbent,
             fixed_specs=fixed_specs,
             evaluation_start=evaluation_start,
+            input_policies=input_policies, objective=objective,
         )
 
     def compose(
@@ -726,7 +732,7 @@ class ForecastEngine:
             raise NotFittedError(
                 "modelo obsoleto: ajuste novamente após alterar a série"
             )
-        adapter = self.models.get(run.spec.family)
+        adapter = adapter_for(self.models, run.spec)
         distribution = adapter.forecast(
             run, horizon, seed=self.config.default_seed if seed is None else seed
         )
@@ -774,7 +780,7 @@ class ForecastEngine:
                 "modelo obsoleto: ajuste novamente após alterar a série"
             )
         scenario = scenario or BaselineScenario()
-        adapter = self.models.get(run.spec.family)
+        adapter = adapter_for(self.models, run.spec)
         paths = adapter.simulate(
             run,
             horizon,

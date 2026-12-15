@@ -20,6 +20,9 @@ fechamentos e decisões de seleção entre reinícios.
 | Métricas por folha | `get_backtest_metrics()` | Consulta o desempenho da combinação selecionada por saída e horizonte na edição atual ou histórica. [Exemplo de consulta](docs/sqlite_e_fechamento_mensal.md#consultar-o-backtest-da-seleção-por-folha) |
 | Troca aprovada | `approve_selection()` | Registra a decisão do analista e usa a combinação aprovada na próxima emissão. A previsão anterior continua disponível pelo seu ID. |
 
+Para declarar candidatos e restrições por entrada e revisar mensalmente a previsão do total
+e do acumulado, consulte o [guia de seleção mensal configurável](docs/selecao_mensal_configuravel.md).
+
 Por exemplo, para a folha $Y=A\cdot B\cdot C+D$, os realizados de $A$, $C$ e $D$ atualizam
 as séries previstas. O $B$ realizado entra no cálculo de $Y$ naquele mês. As versões divulgadas
 do calendário de $B$ entram na projeção seguinte.

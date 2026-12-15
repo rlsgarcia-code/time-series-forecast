@@ -12,6 +12,7 @@ from .composition import (
     ForecastVariable,
 )
 from .candidate_policy import CandidateDecision, CandidatePlan, CandidatePolicy
+from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .contracts import (
     AR1Spec,
     ARIMASpec,
@@ -20,6 +21,8 @@ from .contracts import (
     BacktestReport,
     BaselineScenario,
     ConstantSpec,
+    DampedTrendSpec,
+    MedianSpec,
     ChangePointReport,
     CycleResult,
     Detector,
@@ -174,6 +177,11 @@ __all__ = [
     "CandidateDecision",
     "CandidatePlan",
     "CandidatePolicy",
+    "ConfiguredSpec",
+    "InputCandidatePolicy",
+    "MonthlySelectionObjective",
+    "DampedTrendSpec",
+    "MedianSpec",
     "ComposedForecast",
     "ProjectionAttribution",
     "ProjectionErrorAttribution",

@@ -378,6 +378,10 @@ As equações e os sorteios de cada adaptador estão no
 
 ## 7. Backtest, seleção e promoção
 
+O [guia de seleção mensal configurável](selecao_mensal_configuravel.md) mostra
+como usar `InputCandidatePolicy` e `MonthlySelectionObjective` no grafo composto
+e no workflow SQLite.
+
 `backtest()` usa rolling-origin. Cada candidato recebe exatamente o histórico anterior à origem;
 as métricas são calculadas por horizonte e de forma agregada:
 
