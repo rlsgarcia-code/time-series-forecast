@@ -400,6 +400,11 @@ def _show(args):
         raise WorkbookError(f"{args.db}: banco SQLite inexistente")
     with open_engine(args.db) as engine:
         workflow = MonthlyWorkflow(engine, formulas={})
+        publication = workflow.get_publication(args.workflow_id)
+        if publication["status"] == "not_published":
+            print(f"cutoff={publication['cutoff']} status=not_published "
+                  f"last_valid_forecast_id={publication['last_valid_forecast_id']}")
+            return
         forecast = workflow.get_latest_forecast(args.workflow_id)
         cutoff = pd.Timestamp(forecast.metadata["cutoff"]).tz_convert(forecast.targets.tz)
         closing = workflow.get_closing(args.workflow_id, cutoff)

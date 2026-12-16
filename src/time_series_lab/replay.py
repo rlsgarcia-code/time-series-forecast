@@ -1,0 +1,311 @@
+"""Isolated, journal-driven monthly policy evaluation."""
+
+from dataclasses import dataclass, replace
+from typing import Mapping
+
+import numpy as np
+import pandas as pd
+
+from .calibration import calibrate_intervals
+from .candidate_policy import CandidatePolicy
+from .composition import CompositionPolicy
+from .contracts import BacktestConfig, IneligibleModelError, TimeSeries, ValidationError
+from .engine import ForecastEngine
+from .monthly_workflow import KnownVintage, MonthlyWorkflow, _is_month_end
+from .publication import PublicationPolicy
+from .selection_config import InputCandidatePolicy, MonthlySelectionObjective
+from .sqlite_repository import SQLiteRepository
+
+
+@dataclass(frozen=True)
+class ReplayPolicy:
+    """An explicit counterfactual. No publication guard or review unless requested."""
+
+    publication_policy: PublicationPolicy | None = None
+    backtest: BacktestConfig | None = None
+    composition_policy: CompositionPolicy | None = None
+    candidate_policy: CandidatePolicy | None = None
+    input_policies: Mapping[str, InputCandidatePolicy] | None = None
+    objective: MonthlySelectionObjective | None = None
+    review_every: int = 0
+    review_on_signal: bool = False
+    approve_if_qualified: bool = False
+
+    def __post_init__(self):
+        if (type(self.review_every) is not int or self.review_every < 0
+                or type(self.approve_if_qualified) is not bool or type(self.review_on_signal) is not bool):
+            raise ValidationError("frequência e regras de revisão inválidas")
+
+
+@dataclass(frozen=True)
+class ReplayReport:
+    publications: pd.DataFrame
+    events: pd.DataFrame
+    reviews: pd.DataFrame
+    cells: pd.DataFrame
+    summary: pd.DataFrame
+    by_horizon: pd.DataFrame
+
+
+def _date(value, default):
+    date = pd.Timestamp(value) if value is not None else default
+    date = date.tz_localize(default.tz) if date.tz is None else date.tz_convert(default.tz)
+    if not _is_month_end(date):
+        raise ValidationError("replay exige datas de fim de mês")
+    return date
+
+
+def _journal(source, wid):
+    repo = source.repository
+    with repo.transaction():
+        state = source._state(wid)
+        batches = list(repo._records(
+            "SELECT payload FROM source_batches WHERE workflow_id=? ORDER BY sequence", wid,
+        ))
+        if not batches or batches[0]["kind"] != "initial":
+            raise ValidationError("não há histórico inicial de disponibilidade para replay causal")
+        initial = batches[0]
+        zone = initial["cutoff"].tz
+        trees = {}
+        for batch in batches:
+            if not batch.get("hierarchy_id"):
+                batch["hierarchy_id"] = repo.get_composed_forecast(batch["forecast_id"]).metadata["hierarchy_id"]
+            version = batch["hierarchy_id"]
+            if version not in trees:
+                trees[version] = source.get_hierarchy(wid, version)
+            if batch["kind"] == "close_month":
+                batch["new_vintages"] = source.get_closing(wid, batch["cutoff"])["vintages"]
+            batch["rows"] = []
+        if "initial_vintages" not in initial:
+            additions = {(v["input_name"], v["target"], v["as_of"])
+                         for b in batches[1:] for v in b.get("new_vintages", ())}
+            initial["initial_vintages"] = [
+                dict(input_name=name, target=t, as_of=a, value=v)
+                for name, rows in source._known_rows(state)[1].items() for (t, a), v in rows.items()
+                if (name, t, a) not in additions and a <= initial["cutoff"]
+            ]
+        lookup = {b["batch_id"]: b for b in batches}
+        for batch, name, target, value in repo._sql(
+            "SELECT batch_id,input_name,target,value FROM actual_versions WHERE workflow_id=? ORDER BY target", wid,
+        ):
+            lookup[batch]["rows"].append((name, pd.Timestamp(target).tz_convert(zone), value))
+        # ID and immutable metadata of the original series, never the latest revised observations.
+        metadata = {}
+        for sid, rev in repo._sql(
+            "SELECT series_id,new_revision FROM batch_series_revisions WHERE workflow_id=? AND batch_id=?",
+            wid, initial["batch_id"],
+        ):
+            metadata[sid] = repo.get_series_revision(sid, rev).metadata
+    return state, batches, trees, metadata
+
+
+def _review(app, wid, policy):
+    try:
+        result = app.review_models(wid, objective=policy.objective)
+    except IneligibleModelError as exc:
+        return {"decision": "ineligible", "reason": str(exc)}
+    record = {"review_id": result["review_id"], "incumbent": result["incumbent"],
+              "challenger": result["challenger"], "decision": "review_only"}
+    if result["exploratory"]:
+        record["decision"] = "exploratory"
+    elif result.get("decision") == "no_qualified_challenger":
+        record["decision"] = "no_qualified_challenger"
+    elif policy.approve_if_qualified:
+        if app._qualified_for_promotion(result):
+            app.approve_selection(wid, result["review_id"], analyst="replay",
+                                  rationale="regra simulada no repositório isolado", long_horizon_adequate=True)
+            record["decision"] = "approved"
+        else:
+            record["decision"] = "not_qualified"
+    return record
+
+
+def _start(app, wid, tree, snapshot, state, initial, metadata, policy):
+    config = initial.get("initial_config", state)
+    histories = {}
+    for name, sid in state["series"].items():
+        series = pd.Series(snapshot[name]).sort_index()
+        histories[name] = TimeSeries(sid, series.index, series.to_numpy(), "ME", metadata[sid])
+    app.start_workflow(
+        wid, tree, histories, known_actuals={n: pd.Series(snapshot[n]) for n in state["known"]},
+        vintages=tuple(KnownVintage(**v) for v in initial["initial_vintages"]),
+        seed=config["seed"], n_paths=config["n_paths"],
+        backtest=policy.backtest or BacktestConfig(**config["backtest"]),
+        candidate_policy=policy.candidate_policy or CandidatePolicy(**config["candidate_policy"]),
+        composition_policy=policy.composition_policy or CompositionPolicy(**config["composition_policy"]),
+        input_policies=(config.get("input_policies") if policy.input_policies is None else policy.input_policies),
+        publication_policy=policy.publication_policy,
+    )
+
+
+def _simulate(app, wid, name, policy, journal, end):
+    state, batches, trees, metadata = journal
+    snapshot = {n: {} for n in (*state["series"], *state["known"])}
+    events, reviews, observations = [], [], {}
+    advances = 0
+    for sequence, batch in enumerate(batches):
+        cutoff, kind = batch["cutoff"], batch["kind"]
+        if cutoff > end:
+            break
+        tree = trees[batch["hierarchy_id"]]
+        for key, target, value in batch["rows"]:
+            snapshot[key][target] = value
+        vintages = tuple(KnownVintage(**v) for v in batch.get("new_vintages", ()))
+        if kind == "initial":
+            _start(app, wid, tree, snapshot, state, batch, metadata, policy)
+        else:
+            if app.get_hierarchy(wid) != tree:
+                app.activate_hierarchy(wid, tree)
+            if kind == "reload":
+                app.reload_history(
+                    wid, batch_id=batch["batch_id"], available_at=batch["available_at"], vintages=vintages,
+                    histories={k: pd.Series(snapshot[k]).sort_index() for k in state["series"]},
+                    known_actuals={k: pd.Series(snapshot[k]).sort_index() for k in state["known"]},
+                )
+            elif kind == "close_month":
+                app.close_month(wid, cutoff, actuals={k: snapshot[k][cutoff] for k in state["series"]},
+                                known_actuals={k: snapshot[k][cutoff] for k in state["known"]}, vintages=vintages)
+            elif kind != "hierarchy":
+                raise ValidationError(f"evento de replay desconhecido: {kind}")
+        publication = app.get_publication(wid)
+        event = {**publication, "publication_policy": publication["policy"],
+                 "policy": name, "sequence": sequence, "kind": kind, "batch_id": batch["batch_id"],
+                 "available_at": batch["available_at"], "hierarchy_id": batch["hierarchy_id"],
+                 "retroactive": batch.get("retroactive", False)}
+        events.append(event)
+        if sequence and cutoff > batches[sequence - 1]["cutoff"]:
+            advances += 1
+            observations[cutoff] = (sequence, {n: values[cutoff] for n, values in snapshot.items()})
+            closing = app.get_closing(wid, cutoff)
+            event["monitoring"] = tuple({k: row[k] for k in ("output_name", "pit", "z", "signals", "persistent")}
+                                        for row in closing["scores"])
+            alert = any(row["persistent"] for row in closing["scores"]) or event["review_recommended"]
+            if ((policy.review_every and advances % policy.review_every == 0)
+                    or (policy.review_on_signal and alert)):
+                reviews.append({"policy": name, "cutoff": cutoff, **_review(app, wid, policy)})
+    return events, reviews, observations
+
+
+def _evaluate(draws, actual):
+    metrics = dict(mean=np.nan, lower=np.nan, upper=np.nan, pit=np.nan, crps=np.nan, error=np.nan)
+    if draws is None:
+        return metrics
+    ordered = np.sort(draws)
+    lo, hi = np.quantile(ordered, [.025, .975])
+    mean = draws[0] if draws.min() == draws.max() else draws.mean()
+    metrics.update(mean=mean, lower=lo, upper=hi)
+    if np.isfinite(actual):
+        n = len(draws)
+        correction = ordered @ (2 * np.arange(n) + 1 - n) / n**2
+        metrics.update(crps=np.abs(draws - actual).mean() - correction, error=actual - mean,
+                       pit=((draws < actual).mean() + (draws <= actual).mean()) / 2)
+    return metrics
+
+
+def _cells(app, wid, events, observations, trees, output, window):
+    state = app._state(wid)
+    for event in events:
+        cutoff = event["cutoff"]
+        tree = trees[event["hierarchy_id"]]
+        names = [output] if output is not None else [node.output_name for node in tree.nodes]
+        if set(names) - {node.output_name for node in tree.nodes}:
+            raise ValidationError("saída de replay ausente na hierarquia")
+        forecast = None
+        targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=24, freq="ME")
+        if event["forecast_id"]:
+            forecast = app.repository.get_composed_forecast(event["forecast_id"])
+            graph = app._archived_outputs(state, forecast)
+        else:
+            variables = {n: app.engine.variable(n, sid) for n, sid in state["series"].items()}
+            variables.update({n: app.engine.variable(n, 0., mode="known") for n in state["known"]})
+            graph = app._build_graph(tree, variables)
+        actuals = {t: app._realized_outputs(graph, forecast, observations[t][1])
+                   for t in targets if t in observations}
+        for name in names:
+            spans = [("point", h, h) for h in range(1, 25)] + [("cumulative", *window)]
+            for kind, first, last in spans:
+                span = targets[first - 1:last]
+                complete = all(t in actuals for t in span)
+                actual = sum(actuals[t][name] for t in span) if complete else np.nan
+                draws = None if forecast is None else forecast.distributions[name].paths[:, first - 1:last].sum(axis=1)
+                yield {"policy": event["policy"], "sequence": event["sequence"], "cutoff": cutoff,
+                       "observed_sequence": observations[span[-1]][0] if complete else np.nan,
+                       "hierarchy_id": event["hierarchy_id"], "available_at": event["available_at"],
+                       "output": name, "kind": kind, "first_horizon": first, "horizon": last,
+                       "target": span[-1], "actual": actual, **_evaluate(draws, actual)}
+
+
+def _metrics(group):
+    paired = group[group.common]
+    return {
+        "n": len(paired), "available": int(group.actual.notna().sum()),
+        "scored": int(group.error.notna().sum()), "mae": paired.error.abs().mean(),
+        "bias": paired.error.mean(), "crps": paired.crps.mean(), "pit_mean": paired.pit.mean(),
+        "pit_lower_tail": (paired.pit < .025).mean(), "pit_upper_tail": (paired.pit > .975).mean(),
+        "coverage": paired.actual.between(paired.lower, paired.upper).mean(),
+        "width": (paired.upper - paired.lower).mean(),
+        "calibrated_coverage": paired.actual.between(paired.calibrated_lower, paired.calibrated_upper).mean(),
+        "calibrated_width": (paired.calibrated_upper - paired.calibrated_lower).mean(),
+        "n_calibrated": int((paired.calibration_status == "calibrated").sum()),
+    }
+
+
+def _summaries(publications, cells):
+    dimensions = ["policy", "output", "kind", "horizon"]
+    rows = [dict(zip(dimensions, key), **_metrics(group))
+            for key, group in cells.groupby(dimensions)]
+    summaries = []
+    for (policy, output), group in cells.groupby(["policy", "output"]):
+        issued = publications[publications.policy == policy]
+        gaps = issued.forecast_id.isna()
+        longest = int(gaps.groupby((~gaps).cumsum()).sum().max())
+        point = group[group.kind == "point"]
+        h1 = _metrics(point[point.horizon == 1])
+        total = _metrics(group[group.kind == "cumulative"])
+        long = _metrics(point[point.horizon >= 13])
+        summaries.append({
+            "policy": policy, "output": output, "months": len(issued), "publication_rate": 1 - gaps.mean(),
+            "gaps": int(gaps.sum()), "longest_gap": longest,
+            "substitutions": int((issued.status == "published_with_alternative").sum()),
+            "n_h1": h1["n"], "mae_h1": h1["mae"], "bias_h1": h1["bias"],
+            "n_cumulative": total["n"], "mae_cumulative": total["mae"], "bias_cumulative": total["bias"],
+            "n_long": long["n"], "coverage_13_24": long["coverage"],
+            "calibrated_coverage_13_24": long["calibrated_coverage"],
+        })
+    return pd.DataFrame(summaries), pd.DataFrame(rows)
+
+
+def replay(source, wid, *, policies, start, end, output, cumulative_window, min_calibration):
+    if (not policies or any(not isinstance(name, str) or not name.strip() or not isinstance(p, ReplayPolicy)
+                            for name, p in policies.items()) or len(cumulative_window) != 2
+            or not all(type(h) is int for h in cumulative_window)
+            or not 1 <= cumulative_window[0] <= cumulative_window[1] <= 24):
+        raise ValidationError("informe políticas nomeadas e uma janela inclusiva entre H1 e H24")
+    journal = _journal(source, wid)
+    _, batches, trees, _ = journal
+    first, last = batches[0]["cutoff"], batches[-1]["cutoff"]
+    start, end = _date(start, first), _date(end, last)
+    if not first <= start <= end <= last:
+        raise ValidationError("intervalo fora do histórico de competências do workflow")
+    events, reviews, cells = [], [], []
+    for name, policy in policies.items():
+        with SQLiteRepository(":memory:") as scratch:
+            config = replace(source.engine.config, pit_clip=journal[0]["pit_clip"])
+            engine = ForecastEngine(repository=scratch, config=config, models=source.engine.models,
+                                    detectors=source.engine.detectors)
+            app = MonthlyWorkflow(engine, formulas=source.formulas)
+            log, decisions, observations = _simulate(app, wid, name, policy, journal, end)
+            events.extend(log)
+            reviews.extend(decisions)
+            editions = {event["cutoff"]: event for event in log}
+            cells.extend(_cells(app, wid, editions.values(), observations, trees, output, cumulative_window))
+    events = pd.DataFrame([event for event in events if event["cutoff"] >= start])
+    publications = events.drop_duplicates(["policy", "cutoff"], keep="last").reset_index(drop=True)
+    reviews = pd.DataFrame([review for review in reviews if review["cutoff"] >= start],
+                           columns=["policy", "cutoff", "review_id", "incumbent", "challenger", "decision", "reason"])
+    cells = calibrate_intervals(pd.DataFrame(cells), min_samples=min_calibration)
+    cells = cells[cells.cutoff >= start].reset_index(drop=True)
+    pair = ["cutoff", "target", "kind", "output", "horizon"]
+    cells["common"] = cells.groupby(pair)["error"].transform("count") == len(policies)
+    summary, horizons = _summaries(publications, cells)
+    return ReplayReport(publications, events, reviews, cells, summary, horizons)

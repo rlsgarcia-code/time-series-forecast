@@ -3,6 +3,21 @@
 Laboratório e motor Python, em português, para caracterização de séries temporais, comparação de
 modelos, forecasting probabilístico, simulação, avaliação de risco e monitoramento sequencial.
 
+## Publicação e replay mensal na versão 0.4.0
+
+A [API de publicação e replay](docs/publicacao_e_replay.md) permite exigir uma média
+finita e não negativa nos 24 meses, mesmo que a série admita valores negativos.
+Se a projeção falhar, o motor pode tentar uma combinação qualificada e registrar
+o fechamento sem emissão quando as tentativas se esgotarem. Consulte
+`resultado["publication"]` antes de exibir uma previsão como atual.
+
+Execute `uv run python examples/replay_monthly.py` para comparar duas políticas
+sobre os mesmos dados sintéticos. O relatório separa continuidade, MAE, viés, CRPS,
+PIT e calibração de intervalos mensais e acumulados. O guia também mostra como
+incluir tendência linear local e mistura probabilística na seleção.
+
+[Etapas implementadas, migração e resultados da versão 0.4.0](CHANGELOG.md)
+
 ## 1. API de alto nível para aplicações
 
 Use `MonthlyWorkflow` para operar uma previsão hierárquica que avança um mês por vez.
@@ -14,6 +29,8 @@ fechamentos e decisões de seleção entre reinícios.
 |---|---|---|
 | Implantação | `start_workflow()` | Valida históricos e calendário, faz o backtest das combinações e publica os próximos **24 meses** para folhas, grupos e total. |
 | A cada mês fechado | `close_month()` | Compara os realizados com a **previsão de um mês à frente já publicada**, atualiza PIT, CUSUM e EWMA e emite mais 24 meses. Reajusta as especificações elegíveis e atualiza o baseline de entradas que mudaram de estado. |
+| Contrato opcional | `set_publication_policy()`, `get_publication()` | Declara limites de média e recupera o resultado do corte, as violações e a última emissão válida. |
+| Comparar políticas | `replay()` | Reprocessa o diário em bases isoladas, com revisões de dados e decisões de seleção simuladas. |
 | Consulta e auditoria | `get_latest_forecast()`, `get_closing()`, `get_hierarchy()` | Recupera distribuições, sinais e a versão da árvore usada no fechamento. O mesmo lote reenviado retorna o resultado gravado. |
 | Impacto por variável | `explain_projection()`, `analyze_month()` | Usa Shapley para explicar a projeção e o erro assinado quando há realizado. O fechamento guarda as duas atribuições, e a consulta aceita uma data-base histórica. [Exemplo mensal](docs/sqlite_e_fechamento_mensal.md#explicar-o-erro-no-fechamento-e-a-partir-de-uma-data-base) |
 | Fim do trimestre ou desvio persistente | `review_models()` | Compara a combinação vigente e as alternativas nas mesmas origens e vintages. Retorna CRPS, cobertura e número de avaliações por horizonte. A aplicação decide quando disparar a revisão. |

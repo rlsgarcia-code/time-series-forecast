@@ -57,6 +57,8 @@ class ConfiguredAdapter:
         self.version = f"{adapter.version}+configured.1"
 
     def fit(self, series, spec):
+        if (spec.family == "ensemble" and spec.model.validation_months and spec.outlier_mad is not None):
+            raise ValidationError("pesos aprendidos exigem treino sem winsorização global")
         prepared, clipped = prepare_history(series, spec)
         self.validate_fit(prepared, spec.model)
         state, diagnostics = self.adapter.fit(prepared, spec.model)

@@ -13,7 +13,7 @@ from .contracts import CycleResult, RepositoryConflictError, ValidationError, ut
 from .engine import ForecastEngine
 
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _SCHEMA = """
 CREATE TABLE series (id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
     FOREIGN KEY(id, revision) REFERENCES series_revisions(series_id, revision)
@@ -76,7 +76,7 @@ CREATE TABLE hierarchy_nodes (
 CREATE TABLE workflows (
     id TEXT PRIMARY KEY, hierarchy_id TEXT NOT NULL REFERENCES hierarchy_versions(id),
     champion_id TEXT NOT NULL REFERENCES composition_runs(id),
-    forecast_id TEXT NOT NULL REFERENCES composed_forecasts(id), payload BLOB NOT NULL);
+    forecast_id TEXT REFERENCES composed_forecasts(id), payload BLOB NOT NULL);
 CREATE TABLE workflow_series (
     workflow_id TEXT REFERENCES workflows(id), input_name TEXT,
     series_id TEXT NOT NULL UNIQUE REFERENCES series(id), PRIMARY KEY(workflow_id, input_name));
@@ -89,8 +89,8 @@ CREATE TABLE known_vintages (
 CREATE TABLE monthly_closings (
     workflow_id TEXT REFERENCES workflows(id), month TEXT,
     hierarchy_id TEXT NOT NULL REFERENCES hierarchy_versions(id),
-    previous_forecast_id TEXT NOT NULL REFERENCES composed_forecasts(id),
-    forecast_id TEXT NOT NULL REFERENCES composed_forecasts(id), request_hash TEXT NOT NULL,
+    previous_forecast_id TEXT REFERENCES composed_forecasts(id),
+    forecast_id TEXT REFERENCES composed_forecasts(id), request_hash TEXT NOT NULL,
     payload BLOB NOT NULL, PRIMARY KEY(workflow_id, month));
 CREATE TABLE monthly_scores (
     workflow_id TEXT, month TEXT, node_id TEXT, payload BLOB NOT NULL,
@@ -111,7 +111,7 @@ _RELOAD_SCHEMA = """
 CREATE TABLE source_batches (
     sequence INTEGER PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES workflows(id),
     batch_id TEXT NOT NULL, available_at TEXT NOT NULL, cutoff TEXT NOT NULL,
-    request_hash TEXT NOT NULL, forecast_id TEXT NOT NULL REFERENCES composed_forecasts(id),
+    request_hash TEXT NOT NULL, forecast_id TEXT REFERENCES composed_forecasts(id),
     payload BLOB NOT NULL, UNIQUE(workflow_id, batch_id));
 CREATE INDEX batches_by_availability ON source_batches(workflow_id, available_at, sequence);
 CREATE TABLE actual_versions (
@@ -156,6 +156,9 @@ class SQLiteRepository:
             self._connection.execute("PRAGMA synchronous=FULL")
             version = self._schema_version()
             if version < _SCHEMA_VERSION:
+                # Rebuild the three parent tables atomically. SQLite only accepts
+                # a foreign_keys change outside BEGIN. Check references before commit.
+                self._connection.execute("PRAGMA foreign_keys=OFF")
                 with self.transaction():
                     version = self._schema_version()
                     if version == 0:
@@ -168,14 +171,31 @@ class SQLiteRepository:
                         self._create_tables(_PUBLICATION_SCHEMA)
                         if version:
                             self._index_archived_publications()
+                    if 0 < version < 4:
+                        self._allow_publication_gaps()
+                    if self._connection.execute("PRAGMA foreign_key_check").fetchone():
+                        raise ValidationError("referências SQLite inconsistentes durante a migração")
                     self._connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+                self._connection.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             self.close()
             raise
 
+    def _allow_publication_gaps(self):
+        for table, schema in (("workflows", _SCHEMA), ("monthly_closings", _SCHEMA),
+                              ("source_batches", _RELOAD_SCHEMA)):
+            ddl = next(stmt.strip() for stmt in schema.split(";")
+                       if stmt.strip().startswith(f"CREATE TABLE {table} ("))
+            self._connection.execute(ddl.replace(f"TABLE {table} ", f"TABLE next_{table} ", 1))
+            self._connection.execute(f"INSERT INTO next_{table} SELECT * FROM {table}")
+            self._connection.execute(f"DROP TABLE {table}")
+            self._connection.execute(f"ALTER TABLE next_{table} RENAME TO {table}")
+        self._connection.execute("CREATE INDEX batches_by_availability "
+                                 "ON source_batches(workflow_id, available_at, sequence)")
+
     def _schema_version(self):
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, _SCHEMA_VERSION):
+        if version not in (0, 1, 2, 3, _SCHEMA_VERSION):
             raise ValidationError(f"versão de banco SQLite incompatível: {version}")
         return version
 

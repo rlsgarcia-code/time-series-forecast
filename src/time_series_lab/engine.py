@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
+from .publication import PublicationError, PublicationPolicy
 from .adapters import adapter_for, built_in_adapters, operational_spec, validate_fit
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .attribution import ProjectionAttribution, ProjectionErrorAttribution, explain_projection, explain_projection_error
@@ -309,6 +310,8 @@ class ForecastEngine:
 
         series = self.repository.get_series(series_id)
         run = self._resolve_run(series_id, model_ref)
+        if series.revision != run.series_revision and hasattr(self.repository, "get_series_revision"):
+            series = self.repository.get_series_revision(series_id, run.series_revision)
         return diagnose_residuals(series, run, max_lag=max_lag)
 
     def plot_characterization(
@@ -648,19 +651,30 @@ class ForecastEngine:
         seed: int | None = None,
         scenario: str | None = None,
         metadata: Mapping[str, Any] | None = None,
+        publication_policy: PublicationPolicy | None = None,
     ) -> ComposedForecast:
         """Avalia todas as saídas sobre o mesmo conjunto de trajetórias conjuntas."""
 
-        return compose_outputs(
+        marginal = {} if publication_policy else None
+        if publication_policy:
+            metadata = {**(metadata or {}), "publication_policy": asdict(publication_policy)}
+        result = compose_outputs(
             self,
             outputs,
             model_ref=model_ref,
             horizon=horizon,
             n_paths=n_paths,
             seed=self.config.default_seed if seed is None else seed,
-            scenario=scenario,
-            metadata=metadata,
+            scenario=scenario, metadata=metadata, persist=publication_policy is None,
+            balanced=bool(publication_policy and publication_policy.balanced), marginal_means=marginal,
         )
+        if publication_policy:
+            violations = publication_policy.check(result, marginal)
+            if violations:
+                raise PublicationError(violations)
+            if hasattr(self.repository, "save_composed_forecast"):
+                self.repository.save_composed_forecast(result)
+        return result
 
     def explain_projection(
         self,
@@ -1079,7 +1093,8 @@ class ForecastEngine:
             raise ValidationError(f"saída ausente no forecast: {output}")
         selection_id = forecast.metadata.get("selection_run_id", forecast.composition_run_id)
         selection = self.get_composition_run(selection_id)
-        combination_id = content_id("combination", selection.selected_specs)
+        approved_id = content_id("combination", selection.selected_specs)
+        combination_id = forecast.metadata.get("effective_combination_id", approved_id)
         score = next((row for row in selection.scores if row["combination_id"] == combination_id), None)
 
         metrics, reason = None, None
@@ -1097,6 +1112,7 @@ class ForecastEngine:
             "composition_run_id": forecast.composition_run_id,
             "selection_run_id": selection.composition_run_id,
             "combination_id": combination_id,
+            "approved_combination_id": approved_id,
             "effective_families": deepcopy(score.get("effective_families")) if score is not None else None,
             "search_diagnostics": deepcopy(selection.search_diagnostics),
             "metrics": deepcopy(metrics),

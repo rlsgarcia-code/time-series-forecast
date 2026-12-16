@@ -1,5 +1,9 @@
 # API mensal com SQLite
 
+Com uma política de publicação ativa, um fechamento pode concluir sem nova emissão.
+Consulte `get_publication()` antes de usar a última previsão como atual.
+[Contratos, alternativas qualificadas, replay, calibração e novos modelos](publicacao_e_replay.md)
+
 A aplicação pode importar `time_series_lab` e usar `open_engine()` para abrir
 `time_series_lab.sqlite3` no diretório corrente. Passe um caminho explícito para manter a
 base no diretório de dados da aplicação. O construtor `ForecastEngine(repository=...)`

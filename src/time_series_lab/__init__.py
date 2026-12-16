@@ -1,6 +1,9 @@
 """Ferramentas didáticas para o Time Series Lab."""
 
 from .engine import ForecastEngine
+from .publication import PublicationPolicy, PublicationError
+from .calibration import calibrate_intervals, interval_adjustment
+from .replay import ReplayPolicy, ReplayReport
 from .attribution import ProjectionAttribution, ProjectionErrorAttribution
 from .monthly_workflow import HierarchyNode, HierarchyVersion, KnownVintage, MonthlyWorkflow
 from .sqlite_repository import SQLiteRepository, open_engine
@@ -41,6 +44,7 @@ from .contracts import (
     GaussianDistribution,
     GaussianMixtureDistribution,
     IneligibleModelError,
+    LocalLinearTrendSpec, EnsembleSpec,
     LocalLevelSpec,
     ModelAdapter,
     ModelCapabilities,
@@ -160,6 +164,9 @@ __all__ = [
     "HierarchyVersion",
     "KnownVintage",
     "MonthlyWorkflow",
+    "PublicationPolicy", "PublicationError",
+    "ReplayPolicy", "ReplayReport",
+    "calibrate_intervals", "interval_adjustment",
     "SQLiteRepository",
     "open_engine",
     "AR1Spec",
@@ -219,6 +226,8 @@ __all__ = [
     "KalmanFilterResult",
     "KalmanForecast",
     "LocalLevelSimulation",
+    "LocalLinearTrendSpec",
+    "EnsembleSpec",
     "LocalLevelSpec",
     "LocalArtifactStore",
     "ModelAdapter",

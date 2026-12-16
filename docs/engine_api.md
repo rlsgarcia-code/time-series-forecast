@@ -1,5 +1,9 @@
 # API do motor de forecasting
 
+Com uma política de publicação ativa, um fechamento pode concluir sem nova emissão.
+Consulte `get_publication()` antes de usar a última previsão como atual.
+[Contratos, alternativas qualificadas, replay, calibração e novos modelos](publicacao_e_replay.md)
+
 ## 1. Objetivo
 
 `ForecastEngine` é a fachada de aplicação do Time Series Lab. Ela coordena os modelos,

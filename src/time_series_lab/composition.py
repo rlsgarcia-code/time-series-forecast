@@ -27,6 +27,7 @@ from .contracts import (
     AR1Spec,
     ConstantSpec,
     EmpiricalDistribution,
+    GaussianDistribution,
     EmpiricalLevelSpec,
     IneligibleModelError,
     LocalLevelSpec,
@@ -580,6 +581,22 @@ def _spec_id(spec: ModelSpec) -> str:
 
 def _origin_seed(seed, cutoff, stream, name=""):
     return int(content_id("seed", (seed, cutoff, stream, name)).split("_")[-1][:16], 16)
+
+
+def _balanced_sample(distribution, n_paths, seed):
+    """Reduce integration noise without truncating paths or changing their order in time."""
+    rng = np.random.default_rng(seed)
+    if isinstance(distribution, EmpiricalDistribution):
+        paths = distribution.paths
+        copies, remainder = divmod(n_paths, len(paths))
+        indices = np.concatenate((np.tile(np.arange(len(paths)), copies),
+                                  rng.choice(len(paths), remainder, replace=False)))
+        return paths[rng.permutation(indices)]
+    if isinstance(distribution, GaussianDistribution):
+        half = n_paths // 2
+        draws = distribution.sample(n_paths - half, seed=seed)
+        return np.vstack((draws, 2 * distribution.mean - draws[:half]))
+    return distribution.sample(n_paths, seed=seed)
 
 
 def _sample_crps(paths: FloatArray, actual: FloatArray, *, seed: int) -> FloatArray:
@@ -1256,6 +1273,14 @@ def train_expression(
         min_paired_errors=policy.min_paired_errors,
         shrinkage=policy.shrinkage,
     )
+    # Retain typed specifications and paired validation evidence for operational alternatives.
+    search_diagnostics["alternatives"] = tuple({
+        "combination_id": score["combination_id"],
+        "specs": specifications_by_id[score["combination_id"]],
+        "crps": score["aggregate_normalized_crps"],
+        "coverage_by_output": {name: metrics["coverage"] for name, metrics in score["by_output"].items()},
+        "origins": {name: metrics["by_horizon"][1]["n"] for name, metrics in score["by_output"].items()},
+    } for score in eligible_scores if not score.get("central_rejections"))
     expression_ids = {name: node.expression_id for name, node in outputs.items()}
     input_revisions = {
         name: engine.get_series(str(leaves[name].source)).revision for name in names
@@ -1463,6 +1488,9 @@ def compose_outputs(
     seed: int,
     scenario: str | None,
     metadata: Mapping[str, Any] | None,
+    persist: bool = True,
+    balanced: bool = False,
+    marginal_means: dict | None = None,
 ) -> ComposedForecast:
     if horizon < 1 or n_paths < 2:
         raise ValidationError("horizon deve ser positivo e n_paths >=2")
@@ -1488,7 +1516,7 @@ def compose_outputs(
     raw_paths: dict[str, FloatArray] = {}
     targets: pd.DatetimeIndex | None = None
     input_revisions: dict[str, int] = {}
-    for leaf_number, leaf in enumerate(forecast_leaves):
+    for leaf in sorted(forecast_leaves, key=lambda item: item.name):
         series = engine.get_series(str(leaf.source))
         expected_revision = run.input_revisions.get(leaf.name)
         if expected_revision != series.revision:
@@ -1497,9 +1525,12 @@ def compose_outputs(
         if model_run.series_revision != series.revision or model_run.cutoff != series.cutoff:
             raise ValidationError(f"modelo obsoleto para {leaf.name}")
         adapter = adapter_for(engine.models, model_run.spec)
-        raw_paths[leaf.name] = adapter.forecast(
-            model_run, horizon, seed=seed + leaf_number * 10_000
-        ).sample(n_paths, seed=seed + leaf_number * 10_000 + 1)
+        stream = _origin_seed(seed, series.cutoff, "publication", leaf.name)
+        distribution = adapter.forecast(model_run, horizon, seed=stream)
+        if marginal_means is not None:
+            marginal_means[leaf.name] = distribution.mean
+        raw_paths[leaf.name] = (_balanced_sample(distribution, n_paths, stream + 1) if balanced
+                                else distribution.sample(n_paths, seed=stream + 1))
         offset = pd.tseries.frequencies.to_offset(series.frequency)
         leaf_targets = pd.date_range(series.cutoff + offset, periods=horizon, freq=series.frequency)
         if targets is None:
@@ -1520,6 +1551,8 @@ def compose_outputs(
     distributions = {name: EmpiricalDistribution(paths) for name, paths in evaluated.items()}
     input_paths = {leaf.name: leaf_paths[leaf.expression_id] for leaf in leaves.values()
                    if leaf.mode != "constant"}
+    if marginal_means is not None:
+        metadata = {**(metadata or {}), "marginal_means": dict(marginal_means)}
     payload = {
         "composition_run_id": run.composition_run_id,
         "targets": targets,
@@ -1543,7 +1576,7 @@ def compose_outputs(
         metadata or {},
         input_paths=input_paths,
     )
-    if hasattr(engine.repository, "save_composed_forecast"):
+    if persist and hasattr(engine.repository, "save_composed_forecast"):
         engine.repository.save_composed_forecast(result)
     return result
 

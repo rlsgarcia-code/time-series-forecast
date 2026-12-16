@@ -15,6 +15,7 @@ from .composition import ComposedForecast, CompositionRun, DependencyDiagnostics
 from .contracts import (
     AR1Spec, ARIMASpec, ConstantSpec, CycleResult, EmpiricalDistribution, EmpiricalLevelSpec, EngineEvent, Forecast,
     GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LocalLevelSpec,
+    LocalLinearTrendSpec, EnsembleSpec,
     ModelRun, MonitoringEvent, MonitoringPolicy, MonitoringSession, Observation,
     TimeSeries, TwoRegimeGaussianSpec, DampedTrendSpec, MedianSpec, ValidationError,
 )
@@ -28,6 +29,7 @@ _TYPES = {
         GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LocalLevelSpec,
         ModelRun, MonitoringEvent, MonitoringPolicy, MonitoringSession, Observation,
         TimeSeries, TwoRegimeGaussianSpec, ComposedForecast, CompositionRun,
+        LocalLinearTrendSpec, EnsembleSpec,
         DependencyDiagnostics, DampedTrendSpec, MedianSpec, ConfiguredSpec, InputCandidatePolicy,
     )
 }

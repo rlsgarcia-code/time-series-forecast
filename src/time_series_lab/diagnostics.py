@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import inspect
 import warnings
 from typing import Any, Callable
@@ -13,8 +14,11 @@ from scipy import stats
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.tools.sm_exceptions import InterpolationWarning
 from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.seasonal import STL
 from statsmodels.tsa.stattools import acf, adfuller, kpss, pacf
 
+from .configured_models import prepare_history
+from .selection_config import ConfiguredSpec
 from .change_points import best_single_mean_change
 from .contracts import (
     ModelChoiceEvidence,
@@ -221,6 +225,9 @@ def _residual_components(
     series: TimeSeries, run: ModelRun
 ) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     series = _series_until_run(series, run)
+    if isinstance(run.spec, ConfiguredSpec):
+        series, _ = prepare_history(series, run.spec)
+        run = replace(run, spec=run.spec.model)
     values = np.asarray(series.values, dtype=float)
     family = run.spec.family
     variance: np.ndarray | None = None
@@ -231,6 +238,32 @@ def _residual_components(
         observed, timestamps = values, series.timestamps
         residuals = observed - fitted
         variance = np.full_like(values, np.var(residuals))
+    elif family == "median":
+        observed = values[-run.spec.lookback:]
+        timestamps = series.timestamps[-len(observed):]
+        fitted = np.full_like(observed, run.state["level"])
+        residuals = observed - fitted
+    elif family == "damped_trend":
+        observed, timestamps = values, series.timestamps
+        if run.spec.seasonal_period is None:
+            fitted = run.state["level"] + run.state["slope"] * np.arange(1 - len(values), 1)
+        else:
+            decomposition = STL(values, period=run.spec.seasonal_period, robust=True).fit()
+            fitted = decomposition.trend + decomposition.seasonal
+        residuals = observed - fitted
+    elif family == "local_linear_trend":
+        observed, timestamps = values[1:], series.timestamps[1:]
+        fitted = run.state["predicted"][1:]
+        variance = run.state["innovation_variance"][1:]
+        residuals = observed - fitted
+    elif family == "ensemble":
+        weights = run.state["weights"]
+        parts = [_residual_components(series, replace(run, spec=spec, state=state))
+                 for spec, state in zip(run.spec.models, run.state["states"], strict=True)]
+        size = min(len(part[0]) for part in parts)
+        observed, timestamps = values[-size:], series.timestamps[-size:]
+        fitted = np.average([part[2][-size:] for part in parts], axis=0, weights=weights)
+        residuals = observed - fitted
     elif family == "ar1":
         fitted = float(run.state["intercept"]) + float(run.state["phi"]) * values[:-1]
         observed = values[1:]
@@ -305,11 +338,15 @@ def diagnose_residuals(
     timestamps = timestamps[mask]
     observed, fitted, residuals = observed[mask], fitted[mask], residuals[mask]
     variance = None if variance is None else np.asarray(variance)[mask]
+    fit_scale = getattr(run.spec, "scale", "identity")
     if residuals.size and (residuals.size < 12 or np.all(residuals == residuals[0])) and run.spec.family in {
-        "constant", "empirical_level",
+        "constant", "empirical_level", "median", "damped_trend", "local_linear_trend", "ensemble",
     }:
         scale = residuals.std()
-        standardized = np.zeros_like(residuals) if scale == 0 else residuals / scale
+        if variance is not None:
+            standardized = residuals / np.maximum(np.sqrt(variance), 1e-12)
+        else:
+            standardized = np.zeros_like(residuals) if scale == 0 else residuals / scale
         theoretical, sample = stats.probplot(standardized, dist="norm", fit=False)
         return ResidualDiagnostics(
             series.series_id, run.model_run_id, run.spec.family, timestamps, observed, fitted, residuals,
@@ -317,7 +354,7 @@ def diagnose_residuals(
             {"residual_mean": float(residuals.mean()), "residual_std": float(residuals.std()),
              "ljung_box_pvalue": np.nan, "squared_ljung_box_pvalue": np.nan,
              "jarque_bera_pvalue": np.nan, "arch_lm_pvalue": np.nan},
-            ("testes residuais indisponíveis por tamanho ou ausência de variação",),
+            ("testes residuais indisponíveis por tamanho ou ausência de variação",), scale=fit_scale,
         )
     if residuals.size < 12:
         raise ValidationError("diagnóstico residual exige ao menos 12 resíduos válidos")
@@ -369,7 +406,7 @@ def diagnose_residuals(
         qq_theoretical,
         qq_sample,
         tests,
-        tuple(interpretation),
+        tuple(interpretation), scale=fit_scale,
     )
 
 

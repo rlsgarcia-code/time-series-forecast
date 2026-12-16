@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import warnings
 from typing import Any, Mapping
 
@@ -30,6 +30,7 @@ from .contracts import (
     GaussianDistribution,
     GaussianMixtureDistribution,
     IneligibleModelError,
+    LocalLinearTrendSpec, EnsembleSpec,
     LocalLevelSpec,
     MedianSpec,
     ModelAdapter,
@@ -134,6 +135,8 @@ def validate_fit(series: TimeSeries, spec: ModelSpec) -> None:
 
 def adapter_for(models, spec):
     adapter = models.get(spec.family)
+    if isinstance(adapter, EnsembleAdapter):
+        adapter = EnsembleAdapter(models)
     if isinstance(spec, ConfiguredSpec):
         return ConfiguredAdapter(adapter, validate_fit, _post_process_scenario)
     return adapter
@@ -556,6 +559,133 @@ class LocalLevelAdapter:
         ) else paths
 
 
+class LocalLinearTrendAdapter:
+    family = "local_linear_trend"
+    version = "1.0"
+    capabilities = ModelCapabilities()
+    transition = np.array([[1., 1.], [0., 1.]])
+
+    def fit(self, series, spec):
+        if not isinstance(spec, LocalLinearTrendSpec):
+            raise ValidationError("tendência linear local exige LocalLinearTrendSpec")
+        if len(series.values) < 4:
+            raise IneligibleModelError("tendência linear local exige quatro observações")
+        process = np.diag([spec.level_variance, spec.slope_variance])
+        location = np.array([series.values[0], 0.])
+        covariance = np.eye(2) * spec.initial_variance
+        predicted, variances = [], []
+        for step, actual in enumerate(series.values):
+            if step:
+                location = self.transition @ location
+                covariance = self.transition @ covariance @ self.transition.T + process
+            variance = covariance[0, 0] + spec.observation_variance
+            gain = covariance[:, 0] / variance
+            predicted.append(location[0])
+            variances.append(variance)
+            location += gain * (actual - location[0])
+            correction = np.eye(2)
+            correction[:, 0] -= gain
+            covariance = (correction @ covariance @ correction.T
+                          + np.outer(gain, gain) * spec.observation_variance)
+        if not np.isfinite(location).all() or not np.isfinite(covariance).all():
+            raise IneligibleModelError("estado de Kalman não finito")
+        return {"location": location, "covariance": covariance, "predicted": np.array(predicted),
+                "innovation_variance": np.array(variances)}, {"nobs": len(predicted), "slope": float(location[1])}
+
+    def forecast(self, run, horizon, *, seed):
+        _validate_horizon_paths(horizon, 1)
+        spec = run.spec
+        steps = np.arange(1, horizon + 1, dtype=float)
+        design = np.column_stack((np.ones(horizon), steps))
+        # An innovation to the slope at j affects the level at h by (h - j)+.
+        slope = np.maximum(steps[:, None] - steps, 0.)
+        covariance = design @ run.state["covariance"] @ design.T
+        covariance += spec.level_variance * np.minimum.outer(steps, steps)
+        covariance += spec.slope_variance * (slope @ slope.T)
+        covariance += spec.observation_variance * np.eye(horizon)
+        return GaussianDistribution(design @ run.state["location"], covariance)
+
+    def simulate(self, run, horizon, n_paths, *, scenario, seed):
+        paths = self.forecast(run, horizon, seed=seed).sample(n_paths, seed=seed)
+        return _post_process_scenario(paths, scenario)
+
+
+class EnsembleAdapter:
+    family = "ensemble"
+    version = "1.0"
+    capabilities = ModelCapabilities()
+
+    def __init__(self, registry=None):
+        self.registry = registry
+
+    def _component(self, model):
+        if isinstance(model, ConfiguredSpec):
+            raise ValidationError("configure a janela e a escala na mistura, fora dos componentes")
+        if self.registry is None:
+            from .contracts import ModelRegistry
+            self.registry = ModelRegistry(built_in_adapters())
+        return self.registry.get(model.family)
+
+    def _learn_weights(self, series, spec):
+        size = len(spec.models)
+        uniform = np.full(size, 1 / size)
+        if spec.weights is not None:
+            return np.array(spec.weights)
+        if not spec.validation_months:
+            return uniform
+        start = len(series.values) - spec.validation_months
+        if start < 4:
+            raise IneligibleModelError("treino insuficiente antes da validação da mistura")
+        losses = np.zeros(size)
+        for origin in range(start, len(series.values)):
+            train = replace(series, timestamps=series.timestamps[:origin], values=series.values[:origin])
+            for index, model in enumerate(spec.models):
+                adapter = self._component(model)
+                validate_fit(train, model)
+                state, diagnostics = adapter.fit(train, model)
+                run = ModelRun("validation", train.series_id, train.revision, train.cutoff,
+                               model, adapter.version, state, diagnostics)
+                draws = adapter.forecast(run, 1, seed=origin).sample(400, seed=origin + 1)[:, 0]
+                ordered = np.sort(draws)
+                coefficients = 2 * np.arange(len(draws)) + 1 - len(draws)
+                losses[index] += (np.abs(draws - series.values[origin]).mean()
+                                  - ordered @ coefficients / len(draws)**2)
+        inverse = 1 / np.maximum(losses, 1e-12)
+        return (1 - spec.regularization) * inverse / inverse.sum() + spec.regularization * uniform
+
+    def fit(self, series, spec):
+        if not isinstance(spec, EnsembleSpec):
+            raise ValidationError("mistura exige EnsembleSpec")
+        weights = self._learn_weights(series, spec)
+        states = []
+        for model in spec.models:
+            validate_fit(series, model)
+            states.append(self._component(model).fit(series, model)[0])
+        return {"states": tuple(states), "weights": weights}, {
+            "nobs": len(series.values), "weights": weights, "validation_months": spec.validation_months,
+        }
+
+    def forecast(self, run, horizon, *, seed):
+        paths = self.simulate(run, horizon, run.spec.simulation_paths, scenario=BaselineScenario(), seed=seed)
+        return EmpiricalDistribution(paths)
+
+    def simulate(self, run, horizon, n_paths, *, scenario, seed):
+        _validate_horizon_paths(horizon, n_paths)
+        rng = np.random.default_rng(seed)
+        weights = run.state["weights"]
+        assignments = rng.choice(len(weights), size=n_paths, p=weights)
+        paths = np.empty((n_paths, horizon))
+        for index, (model, state) in enumerate(zip(run.spec.models, run.state["states"], strict=True)):
+            adapter = self._component(model)
+            component = replace(run, spec=model, state=state, adapter_version=adapter.version)
+            dist = adapter.forecast(component, horizon, seed=int(rng.integers(2**32)))
+            mask = assignments == index
+            if mask.any():
+                paths[mask] = dist.sample(int(mask.sum()), seed=int(rng.integers(2**32)))
+        return _post_process_scenario(paths, scenario)
+
+
+
 class GARCH11Adapter:
     family = "garch11"
     version = "1.0"
@@ -768,6 +898,8 @@ def built_in_adapters() -> tuple[ModelAdapter, ...]:
         AR1Adapter(),
         ARIMAAdapter(),
         LocalLevelAdapter(),
+        LocalLinearTrendAdapter(),
+        EnsembleAdapter(),
         GARCH11Adapter(),
         TwoRegimeGaussianAdapter(),
     )
@@ -778,6 +910,8 @@ __all__ = [
     "ARIMAAdapter",
     "GARCH11Adapter",
     "LocalLevelAdapter",
+    "LocalLinearTrendAdapter",
+    "EnsembleAdapter",
     "TwoRegimeGaussianAdapter",
     "built_in_adapters",
 ]

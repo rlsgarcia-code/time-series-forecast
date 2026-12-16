@@ -1,5 +1,9 @@
 # Protocolo de fechamento mensal para previsões compostas
 
+Com uma política de publicação ativa, um fechamento pode concluir sem nova emissão.
+Consulte `get_publication()` antes de usar a última previsão como atual.
+[Contratos, alternativas qualificadas, replay, calibração e novos modelos](publicacao_e_replay.md)
+
 Em aplicações, use a [API mensal com SQLite](sqlite_e_fechamento_mensal.md). Os blocos
 deste documento expõem as etapas separadamente para explicar a mecânica do fechamento.
 

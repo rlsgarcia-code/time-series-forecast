@@ -1,7 +1,9 @@
 # Time Series Lab — Visão do Sistema
 
-**Status:** Motor marginal univariado e composição probabilística 01–16 concluídos
-**Escopo atual:** Modelos marginais univariados e grafos derivados hierárquicos
+A versão 0.4.0 reúne modelos marginais, composição hierárquica e operação mensal em SQLite.
+O [guia de publicação e replay](publicacao_e_replay.md) descreve os limites de emissão,
+as decisões de contingência, a calibração por horizonte e os modelos opcionais de
+tendência linear local e mistura probabilística.
 
 ## 1. Objetivo
 

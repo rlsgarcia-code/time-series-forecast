@@ -14,6 +14,7 @@ from ._sqlite_codec import pack
 from .adapters import adapter_for, operational_spec
 from .configured_models import effective_fallback
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
+from .publication import PublicationError, PublicationPolicy
 from .attribution import ProjectionAttribution, _target_position, identity
 from .candidate_policy import CandidatePolicy
 from .composition import (
@@ -145,8 +146,9 @@ class MonthlyWorkflow:
         )
         return HierarchyVersion(tuple(HierarchyNode(**row) for row in rows))
 
-    def get_latest_forecast(self, workflow_id: str) -> ComposedForecast:
-        return self.repository.get_composed_forecast(self._state(workflow_id)["forecast_id"])
+    def get_latest_forecast(self, workflow_id: str) -> ComposedForecast | None:
+        ref = self._state(workflow_id)["forecast_id"]
+        return self.repository.get_composed_forecast(ref) if ref else None
 
     def get_backtest_metrics(
         self, workflow_id: str, *, output: str, base_date: str | pd.Timestamp | None = None,
@@ -162,7 +164,8 @@ class MonthlyWorkflow:
     ) -> pd.DataFrame:
         """Return archived point or cumulative backtest cells for a published output."""
         result = self.get_backtest_metrics(workflow_id, output=output, base_date=base_date, forecast_id=forecast_id)
-        return self.engine.get_backtest_rows(result["selection_run_id"], output=output, cumulative=cumulative)
+        return self.engine.get_backtest_rows(result["selection_run_id"], output=output, cumulative=cumulative,
+                                             combination_id=result["combination_id"])
 
     def explain_projection(
         self, workflow_id: str, *, output: str, period: int | str | pd.Timestamp,
@@ -245,6 +248,8 @@ class MonthlyWorkflow:
             if row is None:
                 raise ValidationError("nenhuma previsão publicada para a data-base informada")
             forecast_id = row[0]
+        if not (forecast_id or state["forecast_id"]):
+            raise ValidationError("nenhuma previsão válida publicada para este workflow")
         forecast = self.engine.get_composed_forecast(forecast_id or state["forecast_id"])
         if forecast.metadata.get("workflow_id") != workflow_id:
             raise ValidationError("a previsão não pertence ao workflow informado")
@@ -435,7 +440,108 @@ class MonthlyWorkflow:
             raise ValidationError("as fórmulas devem usar as entradas declaradas e constantes")
         return outputs
 
-    def _emit(self, state, outputs, run, cutoff, *, batch_id=None):
+    def replay(self, workflow_id, *, policies, start=None, end=None, output=None,
+               cumulative_window=(1, 6), min_calibration=20):
+        """Compare policy decisions in isolated databases using the ingestion journal."""
+        from .replay import replay
+        return replay(self, workflow_id, policies=policies, start=start, end=end, output=output,
+                      cumulative_window=cumulative_window, min_calibration=min_calibration)
+
+    def get_publication(self, workflow_id):
+        """Return the latest decision, including a possible gap at the current cutoff."""
+        state = self._state(workflow_id)
+        return state.get("publication", {"status": "published", "cutoff": state["cutoff"],
+                                         "forecast_id": state["forecast_id"],
+                                         "last_valid_forecast_id": state["forecast_id"]})
+
+    def set_publication_policy(self, workflow_id, policy: PublicationPolicy | None):
+        """Apply the declared contract from the next issue onward."""
+        with self.repository.transaction():
+            state = self._state(workflow_id)
+            if policy is None:
+                state.pop("publication_policy", None)
+            else:
+                tree = self.get_hierarchy(workflow_id)
+                policy.validate_names(set(state["series"]) | set(state["known"]),
+                                      {node.output_name for node in tree.nodes})
+                state["publication_policy"] = asdict(policy)
+            self._update(state)
+
+    def _issue(self, state, outputs, cutoff, *, initial=None, previous=None, batch_id=None):
+        """Try the approved fit and qualified substitutes inside the ingestion transaction."""
+        policy = (PublicationPolicy(**state["publication_policy"])
+                  if state.get("publication_policy") is not None else None)
+        champion = initial or self.repository.get_composition_run(state["champion_id"])
+        if policy:
+            policy.validate_names(set(state["series"]) | set(state["known"]), outputs)
+        attempts = []
+        root = self.get_hierarchy(state["workflow_id"], state["hierarchy_id"]).root.output_name
+        alternatives = policy.alternatives(champion, root) if policy else iter(())
+        candidate = None
+        forecast = None
+        changes = ()
+        status = "not_published"
+        for index in range(policy.max_candidate_attempts if policy else 1):
+            if index:
+                candidate = next(alternatives, None)
+                if candidate is None:
+                    break
+            specs = candidate["specs"] if candidate else champion.selected_specs
+            attempt = {"combination_id": content_id("combination", specs),
+                       "qualification": {k: v for k, v in candidate.items() if k != "specs"} if candidate else None}
+            attempts.append(attempt)
+            try:
+                with self.repository.transaction():
+                    if candidate:
+                        # Recompute PIT dependence for the exact alternative with current data.
+                        config = BacktestConfig(**state["backtest"])
+                        run = self.engine.backtest_expression(
+                            outputs, backtest=config, fixed_specs=specs,
+                            policy=replace(CompositionPolicy(**state["composition_policy"]),
+                                           coverage_range=None, store_backtest_rows=False),
+                        )
+                        if any(self.engine.get_model_run(ref).spec != specs[name]
+                               for name, ref in run.selected_model_runs.items()):
+                            raise IneligibleModelError("alternativa exigiu uma substituição adicional")
+                    else:
+                        run = initial or self._refit(state, outputs, previous=previous)
+                    attempt["composition_run_id"] = run.composition_run_id
+                    attempt["rejections"] = run.rejections
+                    forecast = self._emit(state, outputs, run, cutoff, batch_id=batch_id,
+                                          policy=policy, attempt=attempt)
+                    if forecast is None:
+                        continue
+            except IneligibleModelError as exc:
+                if policy is None:
+                    raise
+                attempt["reason"] = str(exc)
+                continue
+            changes = tuple({
+                "input": name, "approved_model": repr(champion.selected_specs[name]),
+                "effective_model": repr(spec), "temporary": True,
+            } for name, spec in run.selected_specs.items() if spec != champion.selected_specs[name])
+            status = "published_with_alternative" if changes else "published"
+            state["forecast_id"] = forecast.forecast_id
+            break
+        state["input_revisions"] = {
+            name: self.engine.get_series(sid).revision for name, sid in state["series"].items()
+        }
+        if state.get("publication", {}).get("cutoff") != cutoff:
+            state["prior_substitution_streak"] = state.get("substitution_streak", 0)
+        state["substitution_streak"] = state.get("prior_substitution_streak", 0) + 1 if changes else 0
+        state["publication"] = {
+            "review_recommended": state["substitution_streak"] >= 2 or forecast is None,
+            "status": status,
+            "cutoff": cutoff, "horizon": 24, "input_revisions": state["input_revisions"],
+            "hierarchy_id": state["hierarchy_id"], "forecast_id": forecast.forecast_id if forecast else None,
+            "last_valid_forecast_id": state.get("forecast_id"), "selection_run_id": state["champion_id"],
+            "attempts": tuple(attempts), "substitutions": changes,
+            "violations": tuple(v for attempt in attempts for v in attempt.get("violations", ())),
+            "policy": state.get("publication_policy"), "seed": state["seed"], "n_paths": state["n_paths"],
+        }
+        return forecast
+
+    def _emit(self, state, outputs, run, cutoff, *, batch_id=None, policy=None, attempt=None):
         baseline = {}
         for leaf in collect_leaves(outputs).values():
             if leaf.mode == "forecast":
@@ -447,10 +553,18 @@ class MonthlyWorkflow:
                     "attribution_baseline": baseline}
         if batch_id is not None:
             metadata["source_batch_id"] = batch_id
-        forecast = self.engine.compose(
-            outputs, model_ref=run, horizon=24, n_paths=state["n_paths"], seed=state["seed"],
-            metadata=metadata,
-        )
+        if policy:
+            metadata["effective_combination_id"] = attempt["combination_id"]
+        try:
+            forecast = self.engine.compose(
+                outputs, model_ref=run, horizon=24, n_paths=state["n_paths"], seed=state["seed"],
+                metadata=metadata, publication_policy=policy,
+            )
+        except PublicationError as exc:
+            if policy is None:
+                raise
+            attempt["violations"] = exc.violations
+            return None
         self.repository._save_publication(state["workflow_id"], cutoff, forecast.forecast_id)
         return forecast
 
@@ -461,7 +575,8 @@ class MonthlyWorkflow:
         composition_policy: CompositionPolicy | None = None, selected_run: CompositionRun | None = None,
         input_policies: Mapping[str, InputCandidatePolicy] | None = None,
         seed: int = 42, n_paths: int = 5000,
-    ) -> ComposedForecast:
+        publication_policy: PublicationPolicy | None = None,
+    ) -> ComposedForecast | None:
         """Select and publish the initial baseline, or attach a compatible approved run."""
         with self.repository.transaction():
             if not workflow_id.strip() or not histories or n_paths < 2:
@@ -492,6 +607,7 @@ class MonthlyWorkflow:
             registered = [self.engine.get_series(sid) for sid in sources.values()]
             cutoff = registered[0].cutoff
             zone = str(cutoff.tz)
+            vintages = tuple(vintages)
             _validate_vintages(vintages, cutoff)
             if any(s.cutoff != cutoff or str(s.timestamps.tz) != zone for s in registered):
                 raise ValidationError("históricos exigem mesmo corte e fuso")
@@ -533,11 +649,13 @@ class MonthlyWorkflow:
                     raise ValidationError(f"ajuste incompatível com a entrada {name}")
             self.repository.save_composition_run(run)
             state["champion_id"] = run.composition_run_id
-            forecast = self._emit(state, outputs, run, cutoff)
-            state["forecast_id"] = forecast.forecast_id
+            if publication_policy is not None:
+                state["publication_policy"] = asdict(publication_policy)
+            state["forecast_id"] = None
+            forecast = self._issue(state, outputs, cutoff, initial=run)
             self.repository._sql("INSERT INTO workflows VALUES (?, ?, ?, ?, ?)",
                                  workflow_id, state["hierarchy_id"], state["champion_id"],
-                                 forecast.forecast_id, pack(state))
+                                 state["forecast_id"], pack(state))
             for name, sid in sources.items():
                 self.repository._sql("INSERT INTO workflow_series VALUES (?, ?, ?)",
                                      workflow_id, name, sid)
@@ -545,7 +663,13 @@ class MonthlyWorkflow:
             self.repository._save_source_batch({
                 "workflow_id": workflow_id, "batch_id": "__initial__",
                 "available_at": cutoff.tz_convert("UTC"), "cutoff": cutoff, "kind": "initial",
-                "request_hash": "initial-snapshot", "forecast_id": forecast.forecast_id,
+                "request_hash": "initial-snapshot", "forecast_id": state["forecast_id"],
+                "publication": state["publication"], "hierarchy_id": state["hierarchy_id"],
+                "initial_vintages": tuple(asdict(v) for v in vintages),
+                "initial_config": {key: state.get(key) for key in (
+                    "backtest", "candidate_policy", "composition_policy", "input_policies",
+                    "publication_policy", "seed", "n_paths",
+                )},
             }, (
                 (name, target, value)
                 for name, values in (
@@ -566,7 +690,8 @@ class MonthlyWorkflow:
         for name, sid in state["series"].items():
             series = self.engine.get_series(sid)
             preferred = champion.selected_specs[name]
-            spec = preferred if isinstance(preferred, ConfiguredSpec) else operational_spec(self.engine, series, preferred)
+            spec = (preferred if state.get("publication_policy") or isinstance(preferred, ConfiguredSpec)
+                    else operational_spec(self.engine, series, preferred))
             reusable = () if previous is None else (
                 previous.selected_model_runs[name], champion.selected_model_runs[name],
             )
@@ -582,6 +707,8 @@ class MonthlyWorkflow:
                 if spec.family == "ar1" or isinstance(spec, ConfiguredSpec):
                     adapter_for(self.engine.models, spec).forecast(candidate, 24, seed=state["seed"])
             except IneligibleModelError as exc:
+                if state.get("publication_policy"):
+                    raise IneligibleModelError(f"{name} ({spec.family}): {exc}") from exc
                 fallback = (effective_fallback(self.engine, series, spec) if isinstance(spec, ConfiguredSpec)
                             else operational_spec(self.engine, series, EmpiricalLevelSpec()))
                 if fallback == spec or fallback.family not in self.engine.models.families:
@@ -610,14 +737,16 @@ class MonthlyWorkflow:
 
     def _current_histories(self, state, previous):
         histories = {name: self.engine.get_series(sid) for name, sid in state["series"].items()}
-        if any(series.cutoff != state["cutoff"] or series.revision != previous.input_revisions[name]
+        expected = state.get("input_revisions") or previous.input_revisions
+        if any(series.cutoff != state["cutoff"] or series.revision != expected[name]
                for name, series in histories.items()):
             raise RepositoryConflictError("a série mudou fora do fechamento")
         return histories
 
     @staticmethod
     def _realized_outputs(outputs, published, actuals):
-        if any(node.expression_id != published.expression_ids.get(name) for name, node in outputs.items()):
+        if published is not None and any(node.expression_id != published.expression_ids.get(name)
+                                         for name, node in outputs.items()):
             raise ValidationError("as fórmulas carregadas diferem da previsão publicada")
         values = {leaf.expression_id: np.array([[
             actuals[leaf.name] if leaf.mode in ("forecast", "known") else float(leaf.source)
@@ -625,7 +754,25 @@ class MonthlyWorkflow:
         return {name: float(result[0, 0]) for name, result in evaluate_outputs(outputs, values).items()}
 
     def _closing_scores(self, state, tree, outputs, previous, actuals):
-        realized = self._realized_outputs(outputs, previous, actuals)
+        missing = (previous is None or previous.targets[0] != state["cutoff"] + pd.offsets.MonthEnd()
+                   or state.get("publication", {}).get("status") == "not_published")
+        realized = self._realized_outputs(outputs, None if missing else previous, actuals)
+        if missing:
+            # No H1 edition: preserve detector statistics but break the consecutive-sign streak.
+            for node in tree.nodes:
+                checkpoint = self.repository._record(
+                    "SELECT payload FROM detector_checkpoints WHERE workflow_id=? AND node_id=?",
+                    state["workflow_id"], node.node_id,
+                )
+                if checkpoint:
+                    self.repository._sql(
+                        "UPDATE detector_checkpoints SET payload=? WHERE workflow_id=? AND node_id=?",
+                        pack({**checkpoint, "signs": ()}), state["workflow_id"], node.node_id,
+                    )
+            return tuple({"node_id": node.node_id, "output_name": node.output_name,
+                          "actual": realized[node.output_name], "pit": None, "z": None,
+                          "signals": (), "persistent": False, "status": "missing_h1",
+                          "attribution": {"status": "unavailable"}} for node in tree.nodes)
         scores = []
         for node in tree.nodes:
             output = node.output_name
@@ -660,16 +807,19 @@ class MonthlyWorkflow:
         request_hash = _closing_hash(workflow_id, month, actuals, known_actuals, vintages)
         result = {
             "workflow_id": workflow_id, "month": month, "request_hash": request_hash,
-            "hierarchy_id": previous.metadata["hierarchy_id"], "previous_forecast_id": previous.forecast_id,
-            "forecast_id": forecast.forecast_id, "scores": scores, "idempotent_replay": False,
+            "hierarchy_id": state["hierarchy_id"],
+            "previous_forecast_id": previous.forecast_id if previous and scores[0].get("status") != "missing_h1" else None,
+            "forecast_id": forecast.forecast_id if forecast else None, "publication": state["publication"],
+            "scores": scores, "idempotent_replay": False,
             "actuals": actuals, "known_actuals": known_actuals,
             "vintages": tuple(asdict(v) for v in vintages),
-            "review_recommended": month.month % 3 == 0 or any(s["persistent"] for s in scores),
+            "review_recommended": (month.month % 3 == 0 or any(s["persistent"] for s in scores)
+                                   or state["publication"]["review_recommended"]),
         }
         key = _timestamp_key(month)
         self.repository._sql("INSERT INTO monthly_closings VALUES (?, ?, ?, ?, ?, ?, ?)",
-                             workflow_id, key, result["hierarchy_id"], previous.forecast_id,
-                             forecast.forecast_id, request_hash, pack(result))
+                             workflow_id, key, result["hierarchy_id"], result["previous_forecast_id"],
+                             result["forecast_id"], request_hash, pack(result))
         for score in scores:
             self.repository._sql("INSERT INTO monthly_scores VALUES (?, ?, ?, ?)",
                                  workflow_id, key, score["node_id"], pack(score))
@@ -693,13 +843,13 @@ class MonthlyWorkflow:
                     raise RepositoryConflictError("fechamento já registrado com valores diferentes")
                 return {**stored, "idempotent_replay": True}
             state = self._state(workflow_id)
-            previous = self.repository.get_composed_forecast(state["forecast_id"])
-            if (month != previous.targets[0] or str(month.tz) != str(state["cutoff"].tz)
+            previous = self.get_latest_forecast(workflow_id)
+            if (month != state["cutoff"] + pd.offsets.MonthEnd() or str(month.tz) != str(state["cutoff"].tz)
                     or set(actuals) != set(state["series"])
                     or set(known_actuals) != set(state["known"])):
                 raise ValidationError("informe o próximo mês e todos os realizados das entradas declaradas")
             histories = self._current_histories(state, previous)
-            tree = self.get_hierarchy(workflow_id, previous.metadata["hierarchy_id"])
+            tree = self.get_hierarchy(workflow_id, state["hierarchy_id"])
             journal_at = max(month, self._last_batch(workflow_id)["available_at"])
             previous_calendar_at = state.get("calendar_available_at", state["cutoff"])
             calendar_at = max(month, previous_calendar_at)
@@ -721,16 +871,16 @@ class MonthlyWorkflow:
                     month, actuals[name], content_id("observation", (workflow_id, name, month)),
                 )])
                 revisions.append((sid, histories[name].revision, updated.revision))
-            refit = self._refit(state, outputs)
-            forecast = self._emit(state, outputs, refit, month)
+            forecast = self._issue(state, outputs, month)
             result = self._save_closing(state, month, previous, forecast, actuals, known_actuals, vintages, scores)
             self.repository._save_source_batch({
                 "workflow_id": workflow_id, "batch_id": f"__close__:{_timestamp_key(month)}",
                 "available_at": journal_at.tz_convert("UTC"), "cutoff": month, "kind": "close_month",
-                "request_hash": request_hash, "forecast_id": forecast.forecast_id,
-                "previous_forecast_id": previous.forecast_id,
+                "request_hash": request_hash, "forecast_id": result["forecast_id"],
+                "hierarchy_id": state["hierarchy_id"], "publication": state["publication"],
+                "previous_forecast_id": result["previous_forecast_id"],
             }, ((name, month, value) for name, value in (actuals | known_actuals).items()), revisions)
-            self._update({**state, "cutoff": month, "forecast_id": forecast.forecast_id,
+            self._update({**state, "cutoff": month,
                           "calendar_available_at": calendar_at})
             return result
 
@@ -764,7 +914,7 @@ class MonthlyWorkflow:
         previous = self.get_latest_forecast(workflow_id)
         histories = self._current_histories(state, previous)
         cutoff = max(snapshots[next(iter(histories))])
-        if cutoff not in (old_cutoff, previous.targets[0]) or any(max(rows) != cutoff for rows in snapshots.values()):
+        if cutoff not in (old_cutoff, old_cutoff + pd.offsets.MonthEnd()) or any(max(rows) != cutoff for rows in snapshots.values()):
             raise ValidationError("a recarga exige corte comum no mês vigente ou exatamente no próximo mês")
         last_batch_at = self._last_batch(workflow_id)["available_at"]
         if available_at < max(last_batch_at, cutoff):
@@ -783,7 +933,7 @@ class MonthlyWorkflow:
                                for name, values in calendar_after.items()
                                for target in calendar_before[name].keys() & values.keys())
         republish = advances or retroactive or calendar_changed
-        tree = self.get_hierarchy(workflow_id, previous.metadata["hierarchy_id"])
+        tree = self.get_hierarchy(workflow_id, state["hierarchy_id"])
         latest, closing, revisions = previous, None, {}
         if republish:
             outputs = self._outputs(state, tree, cutoff, {name: snapshots[name] for name in known}, planned,
@@ -812,8 +962,7 @@ class MonthlyWorkflow:
         self._persist_known(workflow_id, known_updates, new_plans, revise=True)
 
         if republish:
-            refit = self._refit(state, outputs, previous=previous)
-            latest = self._emit(state, outputs, refit, cutoff, batch_id=batch_id)
+            latest = self._issue(state, outputs, cutoff, previous=previous, batch_id=batch_id)
         if advances:
             closing = self._save_closing(state, cutoff, previous, latest, actuals, known_actuals, vintages, scores)
 
@@ -821,15 +970,20 @@ class MonthlyWorkflow:
             "workflow_id": workflow_id, "batch_id": batch_id, "kind": "reload",
             "available_at": available_at, "previous_cutoff": old_cutoff, "cutoff": cutoff,
             "request_hash": request_hash, "changes": changes, "series_revisions": revisions,
-            "previous_forecast_id": previous.forecast_id, "forecast_id": latest.forecast_id,
-            "republished": republish, "calendar_changed": calendar_changed,
+            "hierarchy_id": state["hierarchy_id"],
+            "previous_forecast_id": (closing["previous_forecast_id"] if closing is not None
+                                     else previous.forecast_id if previous else None),
+            "forecast_id": state["publication"]["forecast_id"] if "publication" in state else state["forecast_id"],
+            "publication": state.get("publication", self.get_publication(workflow_id)),
+            "republished": republish and latest is not None, "calendar_changed": calendar_changed,
             "vintages_added": sum(map(len, new_plans.values())),
             "new_vintages": tuple({"input_name": name, "target": target, "as_of": as_of, "value": value}
                                   for name, rows in new_plans.items()
                                   for (target, as_of), value in rows.items()),
             "retroactive": retroactive,
             "closed_month": cutoff if closing is not None else None,
-            "review_recommended": retroactive or (closing is not None and closing["review_recommended"]),
+            "review_recommended": (retroactive or (closing is not None and closing["review_recommended"])
+                                   or state.get("publication", {}).get("review_recommended", False)),
             "idempotent_replay": False,
         }
         self.repository._save_source_batch(result, (
@@ -839,7 +993,7 @@ class MonthlyWorkflow:
         ))
         if republish or new_plans:
             self._update({
-                **state, "cutoff": cutoff, "forecast_id": latest.forecast_id,
+                **state, "cutoff": cutoff,
                 "calendar_available_at": available_at if republish else state.get("calendar_available_at", old_cutoff),
                 "data_revision": state.get("data_revision", 0) + 1,
                 "has_retroactive_data": state.get("has_retroactive_data", False) or retroactive,
@@ -859,6 +1013,9 @@ class MonthlyWorkflow:
             available_at = None if available_at is None else _available_at(available_at)
             end = None if available_at is None else _timestamp_key(available_at)
             values = self._actuals_at(state, end, month=month)
+            if closing["previous_forecast_id"] is None:
+                return {"workflow_id": workflow_id, "month": month, "status": "missing_h1",
+                        "forecast_id": None, "scores": ()}
             previous = self.repository.get_composed_forecast(closing["previous_forecast_id"])
             tree = self.get_hierarchy(workflow_id, closing["hierarchy_id"])
             variables = {name: self.engine.variable(name, sid) for name, sid in state["series"].items()}
@@ -925,7 +1082,7 @@ class MonthlyWorkflow:
             champion = self.repository.get_composition_run(state["champion_id"])
             if {k: v.expression_id for k, v in outputs.items()} != dict(champion.expression_ids):
                 raise ValidationError("as fórmulas carregadas diferem da seleção aprovada")
-            previous = self.repository.get_composed_forecast(state["forecast_id"])
+            previous = self.get_latest_forecast(workflow_id)
             histories = self._current_histories(state, previous)
             exploratory = state.get("has_retroactive_data", False)
             config = backtest or BacktestConfig(**state["backtest"])
@@ -935,9 +1092,7 @@ class MonthlyWorkflow:
             policy = replace(policy, coverage_range=None)
             declarations = state.get("input_policies", {}) if input_policies is None else dict(input_policies)
         incumbent = {
-            name: (self.repository.get_model_run(previous.selected_model_runs[name]).spec
-                   if isinstance(champion.selected_specs[name], ConfiguredSpec)
-                   else operational_spec(self.engine, series, champion.selected_specs[name]))
+            name: operational_spec(self.engine, series, champion.selected_specs[name])
             for name, series in histories.items()
         }
         with SQLiteRepository(":memory:") as scratch:
@@ -998,6 +1153,17 @@ class MonthlyWorkflow:
                                  review_id, workflow_id, challenger.composition_run_id, pack(result))
             return result
 
+    @staticmethod
+    def _qualified_for_promotion(review):
+        if review["incumbent"] is None or review["challenger"] is None:
+            return False
+        baseline = review["incumbent"]["aggregate_normalized_crps"]
+        challenger = review["challenger"]
+        output = challenger["by_output"].get(review["root_output"])
+        return (baseline > 0 and challenger["aggregate_normalized_crps"] <= .95 * baseline
+                and output is not None and output["coverage"] >= .80
+                and all(output["by_horizon"].get(h, {}).get("n", 0) > 0 for h in range(13, 25)))
+
     def approve_selection(
         self, workflow_id: str, review_id: str, *, analyst: str, rationale: str, long_horizon_adequate: bool,
     ):
@@ -1021,18 +1187,10 @@ class MonthlyWorkflow:
             if review.get("exploratory", False) or state.get("has_retroactive_data", False):
                 raise ValidationError("a revisão exploratória exige backtest com dados disponíveis por origem para promoção")
             previous = self.get_latest_forecast(workflow_id)
-            if any(self.engine.get_series(sid).revision != previous.input_revisions[name]
-                   for name, sid in state["series"].items()):
-                raise RepositoryConflictError("a série mudou fora do fechamento")
+            self._current_histories(state, previous)
             if review.get("decision") == "no_qualified_challenger":
                 raise ValidationError("a revisão não encontrou um challenger elegível")
-            baseline = review["incumbent"]["aggregate_normalized_crps"]
-            challenger = review["challenger"]
-            output = challenger["by_output"].get(review["root_output"])
-            if (not long_horizon_adequate or baseline <= 0
-                    or challenger["aggregate_normalized_crps"] > .95 * baseline
-                    or output is None or output["coverage"] < .80
-                    or any(output["by_horizon"].get(h, {}).get("n", 0) <= 0 for h in range(13, 25))):
+            if not long_horizon_adequate or not self._qualified_for_promotion(review):
                 raise ValidationError("challenger não atende aos critérios de promoção")
             approval["approved_at"] = utc_now()
             repo._sql("INSERT INTO selection_approvals VALUES (?, ?)", review_id, pack(approval))
@@ -1044,21 +1202,27 @@ class MonthlyWorkflow:
         with self.repository.transaction():
             state = self._state(workflow_id)
             latest = self.get_latest_forecast(workflow_id)
-            if any(self.engine.get_series(sid).revision != latest.input_revisions[name]
-                   for name, sid in state["series"].items()):
-                raise RepositoryConflictError("a série mudou fora do fechamento")
+            self._current_histories(state, latest)
             new_id = self._store_tree(workflow_id, hierarchy)
             if new_id == state["hierarchy_id"]:
-                return latest
+                return latest if self.get_publication(workflow_id)["forecast_id"] else None
             state = {**state, "hierarchy_id": new_id}
             cutoff = state["cutoff"]
             outputs = self._outputs(state, hierarchy, cutoff, *self._known_rows(state),
                                     available_at=state.get("calendar_available_at", cutoff))
             run = self._refit(state, outputs, allow_new_tree=True)
             state["champion_id"] = run.composition_run_id
-            forecast = self._emit(state, outputs, run, cutoff)
+            forecast = self._issue(state, outputs, cutoff, initial=run)
+            last = self._last_batch(workflow_id)
+            self.repository._save_source_batch({
+                "workflow_id": workflow_id, "kind": "hierarchy", "cutoff": cutoff,
+                "available_at": last["available_at"], "hierarchy_id": new_id,
+                "batch_id": "__tree__:" + content_id("activation", (last["batch_id"], new_id)),
+                "request_hash": new_id, "forecast_id": state["publication"]["forecast_id"],
+                "publication": state["publication"],
+            }, (), ())
             self.repository._sql("DELETE FROM detector_checkpoints WHERE workflow_id=?", workflow_id)
-            self._update({**state, "forecast_id": forecast.forecast_id})
+            self._update(state)
             return forecast
 
 

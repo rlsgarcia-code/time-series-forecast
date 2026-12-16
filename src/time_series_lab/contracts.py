@@ -490,6 +490,51 @@ class LocalLevelSpec:
 
 
 @dataclass(frozen=True)
+class LocalLinearTrendSpec:
+    """Variances of level, slope and observation innovations, in fit units squared."""
+
+    level_variance: float = 0.05
+    slope_variance: float = 0.005
+    observation_variance: float = 1.0
+    initial_variance: float = 100.0
+    family: str = field(default="local_linear_trend", init=False)
+
+    def __post_init__(self):
+        variances = (self.level_variance, self.slope_variance, self.observation_variance, self.initial_variance)
+        if (not np.isfinite(variances).all() or min(variances) < 0
+                or min(self.observation_variance, self.initial_variance) <= 0):
+            raise ValidationError("variâncias de estado não negativas, de observação e inicial positivas")
+
+
+@dataclass(frozen=True)
+class EnsembleSpec:
+    """A single component generates each complete path. Use rolling H1 to learn weights."""
+
+    models: tuple[ModelSpec, ...]
+    weights: tuple[float, ...] | None = None
+    validation_months: int = 0
+    regularization: float = 0.1
+    simulation_paths: int = 1000
+    family: str = field(default="ensemble", init=False)
+
+    def __post_init__(self):
+        models = tuple(self.models)
+        if len(models) < 2 or any(not hasattr(m, "family") or m.family == "ensemble" for m in models):
+            raise ValidationError("a mistura exige ao menos dois modelos sem misturas aninhadas")
+        object.__setattr__(self, "models", models)
+        if (type(self.validation_months) is not int or self.validation_months < 0
+                or type(self.simulation_paths) is not int or self.simulation_paths < 100
+                or not np.isfinite(self.regularization) or not 0 <= self.regularization <= 1):
+            raise ValidationError("janela, regularização ou simulações da mistura inválidas")
+        if self.weights is not None:
+            weights = np.asarray(self.weights, dtype=float)
+            if (self.validation_months or weights.shape != (len(models),) or not np.isfinite(weights).all()
+                    or weights.min() < 0 or not np.isclose(weights.sum(), 1)):
+                raise ValidationError("use pesos não negativos de soma um ou uma janela de validação")
+            object.__setattr__(self, "weights", tuple(float(w) for w in weights / weights.sum()))
+
+
+@dataclass(frozen=True)
 class GARCH11Spec:
     mean: str = "zero"
     simulation_paths: int = 2_000
@@ -866,6 +911,7 @@ class ResidualDiagnostics:
     qq_sample: FloatArray
     tests: Mapping[str, float]
     interpretation: tuple[str, ...]
+    scale: str = "identity"
 
     def __post_init__(self) -> None:
         timestamps = pd.DatetimeIndex(self.timestamps)

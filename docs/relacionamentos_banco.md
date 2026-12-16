@@ -100,7 +100,16 @@ simples do exemplo.
 | Workflow e nó → estado do detector | 1 estado corrente por nó monitorado | `detector_checkpoints` tem chave `(workflow_id, node_id)`. Guarda os acumuladores usados no próximo fechamento. |
 | Workflow → revisões de modelo → aprovações | Várias revisões, 0 ou 1 aprovação por revisão | `model_reviews` referencia o workflow e a composição candidata. `selection_approvals.review_id` é chave primária e referência à revisão. |
 
-A publicação mais recente é apontada por `workflows.forecast_id`. Para investigar
+No esquema 4, `workflows.forecast_id` aponta para a última edição válida e pode ser
+nulo até a primeira publicação. O corte dos realizados avança mesmo com essa referência
+inalterada. `monthly_closings.forecast_id` e `source_batches.forecast_id` ficam nulos
+quando não há emissão válida no corte. `monthly_closings.previous_forecast_id` fica nulo
+sem H1 elegível. `workflow_publications` registra apenas edições válidas. As decisões e
+tentativas ficam nos registros do workflow, dos fechamentos e das cargas. A ativação de
+árvore também gera um evento em `source_batches`. A abertura migra o esquema em transação
+e verifica as chaves estrangeiras. Faça backup antes da atualização.
+
+Para investigar
 por que `y` sinalizou em outubro de 2024, recupere o fechamento desse mês, abra
 `previous_forecast_id` e localize a distribuição `y`. A pontuação está em
 `monthly_scores` para o nó `y`. O `forecast_id` do mesmo fechamento identifica a
