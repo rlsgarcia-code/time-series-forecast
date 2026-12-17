@@ -1,5 +1,20 @@
 # Histórico de versões
 
+## 0.5.0
+
+- O fechamento resolve a perda de elegibilidade por entrada com o contrato de publicação ativo.
+- A busca de alternativas usa os diagnósticos do corte, reaproveita ajustes e permite validar
+  combinações locais com um orçamento explícito. O recibo distingue as especificações aprovadas,
+  planejadas e efetivas.
+- O replay compara políticas por disponibilidade e precisão, exporta pares para a comparação com
+  o legado e calcula janelas pelo calendário fiscal. Realizados posteriores podem ser usados na
+  avaliação das emissões, mantendo o corte dos ajustes.
+- A calibração pode usar uma janela de erros recentes e permitir redução de intervalos.
+- O caso sintético de uma entrada inicialmente nula recuperou 22 de 22 competências com a
+  política ativa. A validação da árvore real cabe ao consumidor.
+
+[Guia de uso e validação pelo consumidor](docs/validacao_consumidor_05.md)
+
 ## 0.4.0 — 16 de dezembro de 2026
 
 O motor passou a separar o fechamento dos realizados da publicação da próxima previsão.

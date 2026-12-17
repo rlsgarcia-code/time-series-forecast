@@ -111,23 +111,27 @@ abortando a transação. A inicialização ainda exige uma seleção válida e c
 
 ## 3. Qualificação e auditoria
 
+A versão 0.5.0 acrescenta resolução por entrada, busca orientada por violações e validação de
+novas combinações. O [guia do consumidor](validacao_consumidor_05.md) descreve os recibos atuais.
+
 O orçamento inclui a primeira tentativa com a combinação aprovada. A seleção arquiva as
 especificações e a evidência em `CompositionRun.search_diagnostics["alternatives"]`.
 Entre as combinações elegíveis do mesmo backtest, a política padrão exige pelo menos
 4 origens H1 na raiz, cobertura da raiz de 80% ou mais e CRPS normalizado agregado até
 1,25 vez o da combinação aprovada. Os parâmetros são `min_origins`, `min_coverage` e
-`max_relative_crps`. A ordem é CRPS crescente, com desempate por ID.
+`max_relative_crps`. O motor prioriza mudanças nas entradas afetadas e usa CRPS e ID para desempatar.
 Combinações reprovadas pelo objetivo central ficam de fora. Seleções antigas sem essa
 evidência e árvores recém-ativadas precisam de nova seleção para dispor de alternativas.
 
-Cada alternativa exige novo ajuste, backtest de especificações fixas para a dependência
-PIT e simulação conjunta no corte atual. Uma substituição adicional implícita invalida
-a tentativa. A seleção aprovada continua vigente. O custo de contingência cresce com o
-orçamento. A política é opcional e a busca inicial continua limitada por `CompositionPolicy`.
+O motor reaproveita ajustes e erros PIT entre tentativas no mesmo corte. Reestima a
+dependência quando os modelos efetivos mudam. Se uma alternativa arquivada exigir uma
+substituição adicional, o conjunto efetivo precisa passar pela comparação no corte.
+A seleção aprovada continua vigente. O custo de contingência cresce com o orçamento.
+A política é opcional e a busca inicial continua limitada pela política de composição.
 
 Inspecione `attempts`, `violations`, `input_revisions`, `selection_run_id`, `seed` e
 `n_paths` no recibo. `get_backtest_metrics` distingue `approved_combination_id` e
-`combination_id` efetivo. As métricas da alternativa são as da seleção de origem.
+`combination_id` efetivo. O campo `metrics_run_id` identifica a comparação que forneceu as métricas.
 Ative `store_backtest_rows=True` na seleção para recuperar também as células históricas.
 
 ## 4. Replay de políticas

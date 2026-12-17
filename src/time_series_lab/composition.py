@@ -719,6 +719,8 @@ def _univariate_records(
     rejections: list[dict[str, Any]],
     name: str,
     validate_full_horizon: bool = False,
+    pit_only: bool = False,
+    allow_fallback: bool = True,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[tuple[str, int], FloatArray]]:
     records: dict[str, list[dict[str, Any]]] = {}
     path_cache: dict[tuple[str, int], FloatArray] = {}
@@ -749,6 +751,8 @@ def _univariate_records(
             try:
                 distribution = predict(spec)
             except IneligibleModelError as exc:
+                if not allow_fallback or pit_only:
+                    continue
                 effective = (effective_fallback(engine, train, spec) if validate_full_horizon
                              else operational_spec(engine, train, EmpiricalLevelSpec()))
                 rejection = {"input": name, "candidate_id": candidate_id, "family": spec.family,
@@ -766,6 +770,14 @@ def _univariate_records(
                     continue
                 rejection["fallback"] = effective.family
             observed = len(targets)
+            if pit_only:
+                padded = np.pad(actual, (0, horizon - observed), mode="edge")
+                cdf = np.clip(pit_probability(distribution, padded)[0], engine.config.pit_clip, 1 - engine.config.pit_clip)
+                records.setdefault(candidate_id, []).append({
+                    "targets": targets, "deterministic_first_step": distribution.variance[0] == 0,
+                    "pit_z": (norm.ppf(cdf),),
+                })
+                continue
             paths = distribution.sample(n_paths, seed=seed + 1)[:, :observed]
             alpha = 1 - config.confidence
             bounds = distribution.quantile([alpha / 2, 1 - alpha / 2])[:, :observed]
@@ -875,6 +887,7 @@ def train_expression(
     evaluation_start: pd.Timestamp | None = None,
     input_policies: Mapping[str, InputCandidatePolicy] | None = None,
     objective: MonthlySelectionObjective | None = None,
+    compare_specs: Mapping[str, ModelSpec] | None = None,
 ) -> CompositionRun:
     outputs = normalize_outputs(outputs_input)
     leaves = collect_leaves(outputs)
@@ -918,11 +931,13 @@ def train_expression(
             raise ValidationError("objetivo exige saída válida, janela no horizonte e origens mensais consecutivas")
         if fixed_specs is not None or promote_as:
             raise ValidationError("objetivo mensal exige uma busca, sem promoção direta por alias")
-    validate_full_horizon = configured or any(
+    validate_full_horizon = configured or compare_specs is not None or any(
         isinstance(spec, ConfiguredSpec) for spec in (fixed_specs or incumbent or {}).values()
     )
     if fixed_specs is not None and (set(fixed_specs) != set(names) or incumbent is not None or promote_as):
         raise ValidationError("avaliação fixa exige uma especificação por entrada e não promove modelos")
+    if compare_specs is not None and (fixed_specs is None or set(compare_specs) != set(names)):
+        raise ValidationError("comparação operacional exige duas combinações fixas completas")
     if evaluation_start is not None:
         evaluation_start = pd.Timestamp(evaluation_start)
         if fixed_specs is None or evaluation_start not in calendar:
@@ -947,6 +962,8 @@ def train_expression(
                              series.frequency, series.metadata, series.revision)
         if fixed_specs is not None:
             specs = (fixed_specs[leaf.name],)
+            if compare_specs is not None:
+                specs = tuple(dict.fromkeys((*specs, compare_specs[leaf.name])))
         elif leaf.name in input_policies:
             specs = input_policies[leaf.name].specifications()
         else:
@@ -985,6 +1002,7 @@ def train_expression(
             rejections=rejections,
             name=leaf.name,
             validate_full_horizon=validate_full_horizon,
+            allow_fallback=compare_specs is None,
         )
         records[leaf.name] = leaf_records
         caches[leaf.name] = leaf_cache
@@ -1027,7 +1045,9 @@ def train_expression(
 
     reference = tuple(preselected[name][0] for name in names)
     search_details = {}
-    if objective is None:
+    if compare_specs is not None:
+        combinations = list(dict.fromkeys((reference, tuple(compare_specs[name] for name in names))))
+    elif objective is None:
         combinations = _best_combinations(names, preselected, candidate_priority, policy.max_combinations)
     else:
         combinations, search_details = _impact_combinations(
@@ -1209,6 +1229,8 @@ def train_expression(
         ]
     if not eligible_scores and combination_scores and objective is None:
         raise ValidationError("nenhuma combinação passou o guardrail de cobertura")
+    if not eligible_scores and compare_specs is not None:
+        raise IneligibleModelError("comparação operacional sem origens observadas em comum")
     if not eligible_scores and (promote_as or fixed_specs is not None or (incumbent is not None and objective is None)):
         raise ValidationError("seleção exige ao menos uma saída com backtest observado")
     winner = None
@@ -1244,6 +1266,10 @@ def train_expression(
         winner = min(alternatives or eligible_scores, key=lambda item: item["aggregate_normalized_crps"], default=None)
         winner_specs = (specifications_by_id[winner["combination_id"]] if winner is not None
                         else {name: candidates[0] for name, candidates in preselected.items()})
+    if compare_specs is not None:
+        winner_specs = dict(fixed_specs)
+        effective_id = content_id("combination", winner_specs)
+        winner = next((score for score in eligible_scores if score["combination_id"] == effective_id), None)
     fitted = {}
     for name, spec in winner_specs.items():
         series = histories[name]

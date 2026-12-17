@@ -1095,12 +1095,14 @@ class ForecastEngine:
         selection = self.get_composition_run(selection_id)
         approved_id = content_id("combination", selection.selected_specs)
         combination_id = forecast.metadata.get("effective_combination_id", approved_id)
-        score = next((row for row in selection.scores if row["combination_id"] == combination_id), None)
+        score_run = self.get_composition_run(forecast.metadata["comparison_run_id"]) if (
+            "comparison_run_id" in forecast.metadata) else selection
+        score = next((row for row in score_run.scores if row["combination_id"] == combination_id), None)
 
         metrics, reason = None, None
         if score is None:
             reason = "no_archived_scores"
-        elif selection.expression_ids.get(output) != forecast.expression_ids[output]:
+        elif score_run.expression_ids.get(output) != forecast.expression_ids[output]:
             reason = "output_not_scored"
         else:
             metrics = score["by_output"].get(output)
@@ -1111,6 +1113,7 @@ class ForecastEngine:
             "forecast_id": forecast.forecast_id,
             "composition_run_id": forecast.composition_run_id,
             "selection_run_id": selection.composition_run_id,
+            "metrics_run_id": score_run.composition_run_id,
             "combination_id": combination_id,
             "approved_combination_id": approved_id,
             "effective_families": deepcopy(score.get("effective_families")) if score is not None else None,

@@ -14,6 +14,9 @@ from ._sqlite_codec import pack
 from .adapters import adapter_for, operational_spec
 from .configured_models import effective_fallback
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
+from .operational import (
+    OperationalFitError, local_substitutes, next_substitute, qualify_local, refit_dependency, resolve_fit,
+)
 from .publication import PublicationError, PublicationPolicy
 from .attribution import ProjectionAttribution, _target_position, identity
 from .candidate_policy import CandidatePolicy
@@ -164,7 +167,7 @@ class MonthlyWorkflow:
     ) -> pd.DataFrame:
         """Return archived point or cumulative backtest cells for a published output."""
         result = self.get_backtest_metrics(workflow_id, output=output, base_date=base_date, forecast_id=forecast_id)
-        return self.engine.get_backtest_rows(result["selection_run_id"], output=output, cumulative=cumulative,
+        return self.engine.get_backtest_rows(result["metrics_run_id"], output=output, cumulative=cumulative,
                                              combination_id=result["combination_id"])
 
     def explain_projection(
@@ -441,11 +444,14 @@ class MonthlyWorkflow:
         return outputs
 
     def replay(self, workflow_id, *, policies, start=None, end=None, output=None,
-               cumulative_window=(1, 6), min_calibration=20):
+               cumulative_window=(1, 6), fiscal_year_end_month=None, min_calibration=20,
+               evaluation_end=None, calibration_lookback=None, calibration_allow_shrink=False):
         """Compare policy decisions in isolated databases using the ingestion journal."""
         from .replay import replay
         return replay(self, workflow_id, policies=policies, start=start, end=end, output=output,
-                      cumulative_window=cumulative_window, min_calibration=min_calibration)
+                      cumulative_window=cumulative_window, fiscal_year_end_month=fiscal_year_end_month,
+                      min_calibration=min_calibration, evaluation_end=evaluation_end,
+                      calibration_lookback=calibration_lookback, calibration_allow_shrink=calibration_allow_shrink)
 
     def get_publication(self, workflow_id):
         """Return the latest decision, including a possible gap at the current cutoff."""
@@ -472,57 +478,129 @@ class MonthlyWorkflow:
         policy = (PublicationPolicy(**state["publication_policy"])
                   if state.get("publication_policy") is not None else None)
         champion = initial or self.repository.get_composition_run(state["champion_id"])
+        if {name: node.expression_id for name, node in outputs.items()} != dict(champion.expression_ids):
+            raise ValidationError("as fórmulas carregadas diferem da seleção aprovada")
         if policy:
             policy.validate_names(set(state["series"]) | set(state["known"]), outputs)
         attempts = []
         root = self.get_hierarchy(state["workflow_id"], state["hierarchy_id"]).root.output_name
-        alternatives = policy.alternatives(champion, root) if policy else iter(())
-        candidate = None
-        forecast = None
-        changes = ()
+        alternatives = tuple(policy.alternatives(champion, root)) if policy else ()
+        leaves = collect_leaves(outputs)
+        history = {name: self.engine.get_series(sid) for name, sid in state["series"].items()}
+        fits, pit_records = {}, {}
+        failed_specs, dependencies, failed_outputs = {}, [], []
+        tried, attempted_effective, resolved = set(), set(), {}
+        candidate, base_run = None, None
+        forecast, changes = None, ()
         status = "not_published"
-        for index in range(policy.max_candidate_attempts if policy else 1):
-            if index:
-                candidate = next(alternatives, None)
-                if candidate is None:
-                    break
-            specs = candidate["specs"] if candidate else champion.selected_specs
-            attempt = {"combination_id": content_id("combination", specs),
-                       "qualification": {k: v for k, v in candidate.items() if k != "specs"} if candidate else None}
+        local_candidates = None
+        budget = policy.max_candidate_attempts if policy else 1
+
+        local_remaining = policy.max_local_candidates if policy else 0
+        for _ in range(budget):
+            if candidate and candidate.get("local"):
+                local_remaining -= 1
+            planned = candidate["specs"] if candidate else champion.selected_specs
+            planned_id = content_id("combination", planned)
+            tried.add(planned_id)
+            attempt = {"combination_id": planned_id, "source": (
+                           "local" if candidate and candidate.get("local") else "archived" if candidate else "approved"
+                       ), "qualification": ({k: v for k, v in candidate.items() if k != "specs"}
+                                         if candidate and not candidate.get("local") else None)}
             attempts.append(attempt)
             try:
-                with self.repository.transaction():
-                    if candidate:
-                        # Recompute PIT dependence for the exact alternative with current data.
-                        config = BacktestConfig(**state["backtest"])
-                        run = self.engine.backtest_expression(
-                            outputs, backtest=config, fixed_specs=specs,
-                            policy=replace(CompositionPolicy(**state["composition_policy"]),
-                                           coverage_range=None, store_backtest_rows=False),
-                        )
-                        if any(self.engine.get_model_run(ref).spec != specs[name]
-                               for name, ref in run.selected_model_runs.items()):
-                            raise IneligibleModelError("alternativa exigiu uma substituição adicional")
-                    else:
-                        run = initial or self._refit(state, outputs, previous=previous)
-                    attempt["composition_run_id"] = run.composition_run_id
-                    attempt["rejections"] = run.rejections
+                if policy:
+                    run = initial if not candidate and initial else self._resolve_for_issue(
+                        state, outputs, champion, planned, history, fits, pit_records, leaves,
+                    )
+                else:
+                    run = initial or self._refit(state, outputs, previous=previous)
+                base_run = base_run or run
+                effective_id = content_id("combination", run.selected_specs)
+                for name, spec in planned.items():
+                    resolved[name, spec] = run.selected_specs[name]
+                attempt.update(composition_run_id=run.composition_run_id, rejections=run.rejections,
+                               effective_combination_id=effective_id,
+                               evidence=run.search_diagnostics.get("publication_evidence", "selection"))
+                duplicate = effective_id in attempted_effective
+                attempted_effective.add(effective_id)
+                tried.add(effective_id)
+                if candidate and (candidate.get("local") or run.selected_specs != planned) and not duplicate:
+                    attempt["current_qualification"] = qualify_local(
+                        self.engine, outputs, state, run.selected_specs, base_run.selected_specs, root, policy,
+                    )
+                if duplicate:
+                    attempt["status"] = "duplicate_effective_combination"
+                elif attempt.get("current_qualification", {}).get("qualified") is False:
+                    attempt["status"] = "qualification_failed"
+                else:
                     forecast = self._emit(state, outputs, run, cutoff, batch_id=batch_id,
                                           policy=policy, attempt=attempt)
-                    if forecast is None:
-                        continue
             except IneligibleModelError as exc:
                 if policy is None:
                     raise
-                attempt["reason"] = str(exc)
-                continue
-            changes = tuple({
-                "input": name, "approved_model": repr(champion.selected_specs[name]),
-                "effective_model": repr(spec), "temporary": True,
-            } for name, spec in run.selected_specs.items() if spec != champion.selected_specs[name])
-            status = "published_with_alternative" if changes else "published"
-            state["forecast_id"] = forecast.forecast_id
-            break
+                attempt.update(reason=str(exc), status="insufficient_evidence" if "composition_run_id" in attempt
+                               else "ineligible")
+                if isinstance(exc, OperationalFitError):
+                    attempt["rejections"] = exc.rejections
+                    for entry in exc.rejections:
+                        if not entry["fallback"]:
+                            failed_specs.setdefault(entry["input"], set()).add(planned[entry["input"]])
+            else:
+                if forecast is not None:
+                    recovered = {row["input"] for row in run.rejections if row.get("fallback")}
+                    attempt["status"] = "published"
+                    changes = tuple({
+                        "input": name, "approved_model": repr(champion.selected_specs[name]),
+                        "effective_model": repr(spec), "temporary": True,
+                        "cause": "ineligible_model" if name in recovered else "publication_contract",
+                    } for name, spec in run.selected_specs.items() if spec != champion.selected_specs[name])
+                    status = "published_with_alternative" if changes else "published"
+                    state["forecast_id"] = forecast.forecast_id
+                    break
+                if "violations" in attempt:
+                    attempt["status"] = "contract_violation"
+                for violation in attempt.get("violations", ()):
+                    if "input" in violation:
+                        name = violation["input"]
+                        if name in history:
+                            failed_specs.setdefault(name, set()).add(run.selected_specs[name])
+                        else:
+                            failed_outputs.append((frozenset(), {}))  # A model change cannot fix a known input.
+                    else:
+                        affected = frozenset(collect_leaves(
+                            {violation["output"]: outputs[violation["output"]]}
+                        )) & history.keys()
+                        if affected not in dependencies:
+                            dependencies.append(affected)
+                        failed_outputs.append((affected, run.selected_specs))
+            base = base_run.selected_specs if base_run else champion.selected_specs
+            candidate = next_substitute(alternatives, base, tried, failed_specs, dependencies, resolved,
+                                        failed_outputs=failed_outputs)
+            if (candidate is None and policy and policy.allow_qualified_alternatives
+                    and local_remaining and base_run and (failed_specs or dependencies)):
+                if local_candidates is None:
+                    local_candidates = local_substitutes(
+                        self.engine, history, base, state.get("input_policies", {}),
+                        CandidatePolicy(**state["candidate_policy"]), alternatives, failed_specs,
+                        dependencies, policy.max_local_candidates,
+                    )
+                candidate = next_substitute(local_candidates, base, tried, failed_specs, dependencies, resolved,
+                                            failed_outputs=failed_outputs)
+            if candidate is None:
+                break
+
+        if forecast is not None:
+            failure = None
+        elif candidate is not None:
+            failure = "attempt_budget_exhausted"
+        elif local_candidates and not local_remaining and next_substitute(
+                local_candidates, base, tried, failed_specs, dependencies, resolved, failed_outputs=failed_outputs):
+            failure = "local_budget_exhausted"
+        elif not alternatives and not local_candidates:
+            failure = "no_qualified_alternative"
+        else:
+            failure = "no_applicable_alternative"
         state["input_revisions"] = {
             name: self.engine.get_series(sid).revision for name, sid in state["series"].items()
         }
@@ -531,11 +609,12 @@ class MonthlyWorkflow:
         state["substitution_streak"] = state.get("prior_substitution_streak", 0) + 1 if changes else 0
         state["publication"] = {
             "review_recommended": state["substitution_streak"] >= 2 or forecast is None,
-            "status": status,
+            "status": status, "failure": failure,
             "cutoff": cutoff, "horizon": 24, "input_revisions": state["input_revisions"],
             "hierarchy_id": state["hierarchy_id"], "forecast_id": forecast.forecast_id if forecast else None,
             "last_valid_forecast_id": state.get("forecast_id"), "selection_run_id": state["champion_id"],
             "attempts": tuple(attempts), "substitutions": changes,
+            "qualified_alternatives": len(alternatives),
             "violations": tuple(v for attempt in attempts for v in attempt.get("violations", ())),
             "policy": state.get("publication_policy"), "seed": state["seed"], "n_paths": state["n_paths"],
         }
@@ -554,7 +633,10 @@ class MonthlyWorkflow:
         if batch_id is not None:
             metadata["source_batch_id"] = batch_id
         if policy:
-            metadata["effective_combination_id"] = attempt["combination_id"]
+            metadata["effective_combination_id"] = attempt["effective_combination_id"]
+            comparison = attempt.get("current_qualification")
+            if comparison:
+                metadata["comparison_run_id"] = comparison["comparison_run_id"]
         try:
             forecast = self.engine.compose(
                 outputs, model_ref=run, horizon=24, n_paths=state["n_paths"], seed=state["seed"],
@@ -680,6 +762,36 @@ class MonthlyWorkflow:
             ), ((series.series_id, None, series.revision) for series in registered))
             return forecast
 
+    def _resolve_for_issue(self, state, outputs, champion, planned, histories, cache, pit_cache, leaves):
+        fits, rejections = {}, []
+        declarations = state.get("input_policies", {})
+        for name, series in histories.items():
+            fit = resolve_fit(self.engine, series, name, planned[name], state["seed"], cache, rejections,
+                              declaration=declarations.get(name))
+            if fit is not None:
+                fits[name] = fit
+        if len(fits) != len(histories):
+            raise OperationalFitError(rejections)
+        models = {name: fit.model_run_id for name, fit in fits.items()}
+        specs = {name: fit.spec for name, fit in fits.items()}
+        changed = specs != champion.selected_specs
+        dependency = champion.dependency
+        if changed:
+            dependency = refit_dependency(
+                self.engine, leaves, specs, BacktestConfig(**state["backtest"]),
+                CompositionPolicy(**state["composition_policy"]), pit_cache,
+            )
+        evidence = "eligibility_fallback" if rejections else "archived_combination" if changed else "selection"
+        ids = {name: node.expression_id for name, node in outputs.items()}
+        refit = CompositionRun(
+            content_id("operational_refit", (champion.composition_run_id, ids, models, rejections, dependency)),
+            ids, models, specs, {name: fit.series_revision for name, fit in fits.items()},
+            {}, (), dependency, champion.causal, rejections=tuple(rejections),
+            search_diagnostics={"publication_evidence": evidence},
+        )
+        self.repository.save_composition_run(refit)
+        return refit
+
     def _refit(self, state, outputs, *, allow_new_tree=False, previous=None):
         champion = self.repository.get_composition_run(state["champion_id"])
         ids = {name: node.expression_id for name, node in outputs.items()}
@@ -690,8 +802,7 @@ class MonthlyWorkflow:
         for name, sid in state["series"].items():
             series = self.engine.get_series(sid)
             preferred = champion.selected_specs[name]
-            spec = (preferred if state.get("publication_policy") or isinstance(preferred, ConfiguredSpec)
-                    else operational_spec(self.engine, series, preferred))
+            spec = preferred if isinstance(preferred, ConfiguredSpec) else operational_spec(self.engine, series, preferred)
             reusable = () if previous is None else (
                 previous.selected_model_runs[name], champion.selected_model_runs[name],
             )
@@ -707,8 +818,6 @@ class MonthlyWorkflow:
                 if spec.family == "ar1" or isinstance(spec, ConfiguredSpec):
                     adapter_for(self.engine.models, spec).forecast(candidate, 24, seed=state["seed"])
             except IneligibleModelError as exc:
-                if state.get("publication_policy"):
-                    raise IneligibleModelError(f"{name} ({spec.family}): {exc}") from exc
                 fallback = (effective_fallback(self.engine, series, spec) if isinstance(spec, ConfiguredSpec)
                             else operational_spec(self.engine, series, EmpiricalLevelSpec()))
                 if fallback == spec or fallback.family not in self.engine.models.families:
@@ -1210,9 +1319,14 @@ class MonthlyWorkflow:
             cutoff = state["cutoff"]
             outputs = self._outputs(state, hierarchy, cutoff, *self._known_rows(state),
                                     available_at=state.get("calendar_available_at", cutoff))
-            run = self._refit(state, outputs, allow_new_tree=True)
+            # Bind the approved specifications to the new graph without promoting an effective fallback.
+            approved = self.repository.get_composition_run(state["champion_id"])
+            ids = {name: node.expression_id for name, node in outputs.items()}
+            run = replace(approved, composition_run_id=content_id("hierarchy_selection", (approved.composition_run_id, ids)),
+                          expression_ids=ids, metrics={}, scores=(), backtest_rows=(), search_diagnostics={})
+            self.repository.save_composition_run(run)
             state["champion_id"] = run.composition_run_id
-            forecast = self._issue(state, outputs, cutoff, initial=run)
+            forecast = self._issue(state, outputs, cutoff, previous=latest)
             last = self._last_batch(workflow_id)
             self.repository._save_source_batch({
                 "workflow_id": workflow_id, "kind": "hierarchy", "cutoff": cutoff,

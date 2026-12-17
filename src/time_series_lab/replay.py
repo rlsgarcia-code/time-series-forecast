@@ -46,6 +46,47 @@ class ReplayReport:
     summary: pd.DataFrame
     by_horizon: pd.DataFrame
 
+    @property
+    def by_publication_status(self):
+        """Summarize routine and recovered forecasts on their own realized outcomes."""
+        groups = ["policy", "output", "publication_status", "kind", "horizon"]
+        rows = [dict(zip(groups, key), **_metrics(group)) for key, group in self.cells.groupby(groups)]
+        return pd.DataFrame(rows)
+
+    def compare_reference(self, reference):
+        """Pair external point and cumulative forecasts to the same first reported outcomes."""
+        keys = ["cutoff", "target", "output", "kind", "first_horizon", "horizon"]
+        if not set(keys + ["mean"]).issubset(reference) or reference.duplicated(keys).any():
+            raise ValidationError("referência exige média e chave única por origem, alvo, saída e janela")
+        ref = reference[keys + ["mean"]].rename(columns={"mean": "reference_mean"}).copy()
+        ref["reference_mean"] = pd.to_numeric(ref.reference_mean, errors="coerce")
+        if not np.isfinite(ref.reference_mean.to_numpy(dtype=float)).all():
+            raise ValidationError("médias de referência devem ser finitas")
+        rows = self.cells.merge(ref, on=keys, how="left", validate="many_to_one")
+        rows["reference_error"] = rows.actual - rows.reference_mean
+        rows["paired"] = rows.error.notna() & rows.reference_error.notna()
+        return rows
+
+    def select_policy(self, *, output, min_publication_rate, min_h1, min_cumulative,
+                      max_mae_h1=None, max_mae_cumulative=None):
+        """Rank replayed policies by continuity with explicit paired quality requirements."""
+        if (not 0 <= min_publication_rate <= 1 or type(min_h1) is not int or min_h1 < 1
+                or type(min_cumulative) is not int or min_cumulative < 1
+                or any(limit is not None and (not np.isfinite(limit) or limit < 0)
+                       for limit in (max_mae_h1, max_mae_cumulative))):
+            raise ValidationError("critérios inválidos para selecionar uma política")
+        rows = self.summary[self.summary.output == output].copy()
+        if rows.empty:
+            raise ValidationError("saída ausente no replay")
+        rows["eligible"] = ((rows.publication_rate >= min_publication_rate)
+                            & (rows.n_h1 >= min_h1) & (rows.n_cumulative >= min_cumulative))
+        for key, limit in (("mae_h1", max_mae_h1), ("mae_cumulative", max_mae_cumulative)):
+            if limit is not None:
+                rows["eligible"] &= rows[key].le(limit)
+        return rows.sort_values(["eligible", "publication_rate", "mae_h1", "mae_cumulative", "policy"],
+                                ascending=[False, False, True, True, True]).reset_index(drop=True)
+
+
 
 def _date(value, default):
     date = pd.Timestamp(value) if value is not None else default
@@ -202,7 +243,7 @@ def _evaluate(draws, actual):
     return metrics
 
 
-def _cells(app, wid, events, observations, trees, output, window):
+def _cells(app, wid, events, observations, trees, output, window, fiscal_end):
     state = app._state(wid)
     for event in events:
         cutoff = event["cutoff"]
@@ -221,8 +262,14 @@ def _cells(app, wid, events, observations, trees, output, window):
             graph = app._build_graph(tree, variables)
         actuals = {t: app._realized_outputs(graph, forecast, observations[t][1])
                    for t in targets if t in observations}
+        spans = [("point", h, h) for h in range(1, 25)]
+        if fiscal_end is None:
+            spans.append(("cumulative", *window))
+        else:
+            remaining = (fiscal_end - cutoff.month) % 12
+            if remaining:
+                spans.append(("cumulative", 1, remaining))
         for name in names:
-            spans = [("point", h, h) for h in range(1, 25)] + [("cumulative", *window)]
             for kind, first, last in spans:
                 span = targets[first - 1:last]
                 complete = all(t in actuals for t in span)
@@ -232,17 +279,24 @@ def _cells(app, wid, events, observations, trees, output, window):
                        "observed_sequence": observations[span[-1]][0] if complete else np.nan,
                        "hierarchy_id": event["hierarchy_id"], "available_at": event["available_at"],
                        "output": name, "kind": kind, "first_horizon": first, "horizon": last,
-                       "target": span[-1], "actual": actual, **_evaluate(draws, actual)}
+                       "target": span[-1], "actual": actual, "publication_status": event["status"],
+                       "forecast_id": event["forecast_id"], **_evaluate(draws, actual)}
 
 
 def _metrics(group):
     paired = group[group.common]
+    scored = group[group.error.notna()]
+    covered = paired.actual.between(paired.lower, paired.upper)
     return {
         "n": len(paired), "available": int(group.actual.notna().sum()),
-        "scored": int(group.error.notna().sum()), "mae": paired.error.abs().mean(),
+        "issued": int(group.forecast_id.notna().sum()), "scored": len(scored),
+        "covered": int(covered.sum()), "mae": paired.error.abs().mean(),
+        "covered_all": int(scored.actual.between(scored.lower, scored.upper).sum()),
+        "mae_all": scored.error.abs().mean(),
+        "coverage_all": scored.actual.between(scored.lower, scored.upper).mean(),
         "bias": paired.error.mean(), "crps": paired.crps.mean(), "pit_mean": paired.pit.mean(),
         "pit_lower_tail": (paired.pit < .025).mean(), "pit_upper_tail": (paired.pit > .975).mean(),
-        "coverage": paired.actual.between(paired.lower, paired.upper).mean(),
+        "coverage": covered.mean(),
         "width": (paired.upper - paired.lower).mean(),
         "calibrated_coverage": paired.actual.between(paired.calibrated_lower, paired.calibrated_upper).mean(),
         "calibrated_width": (paired.calibrated_upper - paired.calibrated_lower).mean(),
@@ -266,6 +320,7 @@ def _summaries(publications, cells):
         summaries.append({
             "policy": policy, "output": output, "months": len(issued), "publication_rate": 1 - gaps.mean(),
             "gaps": int(gaps.sum()), "longest_gap": longest,
+            "planned_point_cells": len(point), "issued_point_cells": int(point.forecast_id.notna().sum()),
             "substitutions": int((issued.status == "published_with_alternative").sum()),
             "n_h1": h1["n"], "mae_h1": h1["mae"], "bias_h1": h1["bias"],
             "n_cumulative": total["n"], "mae_cumulative": total["mae"], "bias_cumulative": total["bias"],
@@ -275,18 +330,35 @@ def _summaries(publications, cells):
     return pd.DataFrame(summaries), pd.DataFrame(rows)
 
 
-def replay(source, wid, *, policies, start, end, output, cumulative_window, min_calibration):
+def replay(source, wid, *, policies, start, end, output, cumulative_window, min_calibration,
+           fiscal_year_end_month=None, evaluation_end=None, calibration_lookback=None,
+           calibration_allow_shrink=False):
     if (not policies or any(not isinstance(name, str) or not name.strip() or not isinstance(p, ReplayPolicy)
                             for name, p in policies.items()) or len(cumulative_window) != 2
             or not all(type(h) is int for h in cumulative_window)
             or not 1 <= cumulative_window[0] <= cumulative_window[1] <= 24):
         raise ValidationError("informe políticas nomeadas e uma janela inclusiva entre H1 e H24")
+    if fiscal_year_end_month is not None and (type(fiscal_year_end_month) is not int
+                                              or not 1 <= fiscal_year_end_month <= 12):
+        raise ValidationError("fim do exercício deve ser um mês entre 1 e 12")
     journal = _journal(source, wid)
-    _, batches, trees, _ = journal
+    state, batches, trees, _ = journal
     first, last = batches[0]["cutoff"], batches[-1]["cutoff"]
     start, end = _date(start, first), _date(end, last)
     if not first <= start <= end <= last:
         raise ValidationError("intervalo fora do histórico de competências do workflow")
+    evaluation_end = _date(evaluation_end, end)
+    if not end <= evaluation_end <= last:
+        raise ValidationError("fim da avaliação fora do diário ou anterior à última emissão solicitada")
+    # Read later first realizations for scoring only. None of them reaches the simulated engine.
+    future_actuals = {}
+    for sequence, batch in enumerate(batches):
+        target = batch["cutoff"]
+        if end < target <= evaluation_end and target not in future_actuals:
+            values = {name: value for name, month, value in batch["rows"] if month == target}
+            if set(values) != set(state["series"]) | set(state["known"]):
+                raise ValidationError("realizados incompletos no primeiro lote do mês de avaliação")
+            future_actuals[target] = (sequence, values)
     events, reviews, cells = [], [], []
     for name, policy in policies.items():
         with SQLiteRepository(":memory:") as scratch:
@@ -298,14 +370,16 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
             events.extend(log)
             reviews.extend(decisions)
             editions = {event["cutoff"]: event for event in log}
-            cells.extend(_cells(app, wid, editions.values(), observations, trees, output, cumulative_window))
+            cells.extend(_cells(app, wid, editions.values(), observations | future_actuals, trees, output,
+                                cumulative_window, fiscal_year_end_month))
     events = pd.DataFrame([event for event in events if event["cutoff"] >= start])
     publications = events.drop_duplicates(["policy", "cutoff"], keep="last").reset_index(drop=True)
     reviews = pd.DataFrame([review for review in reviews if review["cutoff"] >= start],
                            columns=["policy", "cutoff", "review_id", "incumbent", "challenger", "decision", "reason"])
-    cells = calibrate_intervals(pd.DataFrame(cells), min_samples=min_calibration)
+    cells = calibrate_intervals(pd.DataFrame(cells), min_samples=min_calibration,
+                                lookback=calibration_lookback, allow_shrink=calibration_allow_shrink)
     cells = cells[cells.cutoff >= start].reset_index(drop=True)
-    pair = ["cutoff", "target", "kind", "output", "horizon"]
+    pair = ["cutoff", "target", "kind", "output", "first_horizon", "horizon"]
     cells["common"] = cells.groupby(pair)["error"].transform("count") == len(policies)
     summary, horizons = _summaries(publications, cells)
     return ReplayReport(publications, events, reviews, cells, summary, horizons)

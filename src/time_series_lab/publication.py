@@ -26,6 +26,7 @@ class PublicationPolicy:
     min_coverage: float = .80
     max_relative_crps: float = 1.25
     balanced: bool = True
+    max_local_candidates: int = 0
 
     def __post_init__(self):
         for scope in ("inputs", "outputs"):
@@ -42,6 +43,7 @@ class PublicationPolicy:
                     raise ValidationError("limites da média invertidos")
             object.__setattr__(self, scope, rules)
         if (type(self.max_candidate_attempts) is not int or self.max_candidate_attempts < 1
+                or type(self.max_local_candidates) is not int or self.max_local_candidates < 0
                 or type(self.min_origins) is not int or self.min_origins < 1
                 or not 0 <= self.min_coverage <= 1 or not np.isfinite(self.max_relative_crps)
                 or self.max_relative_crps < 1 or type(self.balanced) is not bool

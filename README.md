@@ -3,7 +3,13 @@
 Laboratório e motor Python, em português, para caracterização de séries temporais, comparação de
 modelos, forecasting probabilístico, simulação, avaliação de risco e monitoramento sequencial.
 
-## Publicação e replay mensal na versão 0.4.0
+## Publicação e replay mensal na versão 0.5.0
+
+Quando um modelo perde elegibilidade, o motor tenta recuperar a entrada no mesmo corte.
+O recibo distingue a substituição por inelegibilidade de uma alternativa para cumprir o
+contrato de publicação. O [guia do consumidor](docs/validacao_consumidor_05.md) mostra como
+fechar o mês, auditar as recuperações e repetir o replay com janelas fiscais e referência
+externa.
 
 A [API de publicação e replay](docs/publicacao_e_replay.md) permite exigir uma média
 finita e não negativa nos 24 meses, mesmo que a série admita valores negativos.
@@ -16,7 +22,7 @@ sobre os mesmos dados sintéticos. O relatório separa continuidade, MAE, viés,
 PIT e calibração de intervalos mensais e acumulados. O guia também mostra como
 incluir tendência linear local e mistura probabilística na seleção.
 
-[Etapas implementadas, migração e resultados da versão 0.4.0](CHANGELOG.md)
+[Histórico de versões, migração e resultados sintéticos](CHANGELOG.md)
 
 ## 1. API de alto nível para aplicações
 
