@@ -18,6 +18,8 @@ from .operational import (
     OperationalFitError, local_substitutes, next_substitute, qualify_local, refit_dependency, resolve_fit,
 )
 from .publication import PublicationError, PublicationPolicy
+from .common_factor import CommonFactorPolicy, fit_common_factor, validate_factor_specs
+from .model_config import comparison_table, effective_spec, store_version, validate_snapshot
 from .attribution import ProjectionAttribution, _target_position, identity
 from .candidate_policy import CandidatePolicy
 from .composition import (
@@ -148,6 +150,131 @@ class MonthlyWorkflow:
             version_id, workflow_id,
         )
         return HierarchyVersion(tuple(HierarchyNode(**row) for row in rows))
+
+    def get_model_config(self, workflow_id, version_id=None):
+        """Get the active model configuration or a historical version."""
+        if version_id is None:
+            version_id = self._state(workflow_id)["model_config_id"]
+        return self.repository._required(
+            "SELECT payload FROM model_config_versions WHERE workflow_id=? AND id=?",
+            workflow_id, version_id,
+        )
+
+    def list_model_configs(self, workflow_id):
+        """Return the configuration history in activation order."""
+        self._state(workflow_id)
+        return self.repository._records(
+            "SELECT payload FROM model_config_versions WHERE workflow_id=? ORDER BY sequence",
+            workflow_id,
+        )
+
+    def preview_model_override(self, workflow_id, input_name, spec):
+        """Fit a proposed replacement and compare it to the last valid edition."""
+        with self.repository.transaction():
+            state = self._state(workflow_id)
+            current = self.get_model_config(workflow_id, state["model_config_id"])
+            replacement = effective_spec(state, input_name, spec, previous=current["specs"].get(input_name))
+            specs = current["specs"] | {input_name: replacement}
+            _, _, forecast, violations, token = validate_snapshot(self, state, specs)
+            previous = self.get_latest_forecast(workflow_id)
+            baseline = previous if previous is not None and previous.targets.equals(forecast.targets) else None
+            return {
+                "version_id": current["version_id"], "preview_token": token, "forecast": forecast,
+                "comparison_forecast_id": baseline.forecast_id if baseline else None,
+                "comparison": comparison_table(forecast, baseline), "violations": violations,
+            }
+
+    def override_model(self, workflow_id, input_name, spec, *, analyst, rationale,
+                       expected_version_id, preview_token=None, reissue=False):
+        """Activate a replacement for one forecast input."""
+        with self.repository.transaction():
+            state = self._state(workflow_id)
+            current = self.get_model_config(workflow_id, state["model_config_id"])
+            replacement = effective_spec(state, input_name, spec, previous=current["specs"].get(input_name))
+            return self._activate_model_config(
+                state, current["specs"] | {input_name: replacement}, action="override", input_name=input_name,
+                analyst=analyst, rationale=rationale, expected_version_id=expected_version_id,
+                reissue=reissue, preview_token=preview_token,
+            )
+
+    def rollback_model_config(self, workflow_id, version_id, *, analyst, rationale,
+                              expected_version_id, input_name=None, reissue=False):
+        """Restore an entire version or only one input from it in a new version."""
+        with self.repository.transaction():
+            state = self._state(workflow_id)
+            current = self.get_model_config(workflow_id, state["model_config_id"])
+            target = self.get_model_config(workflow_id, version_id)
+            if input_name is None:
+                specs = target["specs"]
+            else:
+                if input_name not in target["specs"] or input_name not in current["specs"]:
+                    raise ValidationError(f"entrada prevista desconhecida: {input_name}")
+                specs = current["specs"] | {input_name: target["specs"][input_name]}
+            return self._activate_model_config(
+                state, specs, action="rollback", input_name=input_name, restored_from=version_id,
+                analyst=analyst, rationale=rationale, expected_version_id=expected_version_id,
+                reissue=reissue,
+            )
+
+    def _activate_model_config(self, state, specs, *, action, analyst, rationale, expected_version_id,
+                               reissue, input_name=None, restored_from=None, preview_token=None):
+        if not isinstance(analyst, str) or not analyst.strip() or not isinstance(rationale, str) or not rationale.strip():
+            raise ValidationError("informe o analista e a justificativa da alteração")
+        if type(reissue) is not bool:
+            raise ValidationError("reissue deve ser booleano")
+        if expected_version_id != state["model_config_id"]:
+            raise RepositoryConflictError("a versão ativa da configuração mudou")
+        wid = state["workflow_id"]
+        current = self.get_model_config(wid, expected_version_id)
+        if set(specs) != set(state["series"]):
+            raise ValidationError("a configuração é incompatível com as entradas vigentes")
+        # Validate changed specifications against current declarations. Unchanged inputs
+        # already belong to the active configuration and are still fitted and checked below.
+        specs = {name: effective_spec(state, name, spec) if spec != current["specs"][name] else spec
+                 for name, spec in specs.items()}
+        if specs == current["specs"] and not reissue:
+            raise ValidationError("a configuração solicitada já está ativa")
+        revision = store_version(self.repository, state, specs, action=action, analyst=analyst,
+                                 rationale=rationale, restored_from=restored_from, input_name=input_name)
+        version_id = revision["version_id"]
+        run, fits, forecast, violations, current_token = validate_snapshot(self, state, specs, version_id=version_id)
+        if preview_token is not None and preview_token != current_token:
+            raise RepositoryConflictError("a prévia ficou obsoleta para os dados ou a política vigentes")
+        if violations:
+            raise PublicationError(violations)
+        for fit in fits.values():
+            self.engine._save_fit(fit)
+        self.repository.save_composition_run(run)
+        state.update(model_config_id=version_id, champion_id=run.composition_run_id)
+        forecast_id = None
+        if reissue:
+            forecast_id = forecast.forecast_id
+            self.repository.save_composed_forecast(forecast)
+            self.repository._save_publication(wid, state["cutoff"], forecast_id)
+            state.update(forecast_id=forecast_id, substitution_streak=0, publication={
+                "status": "published", "failure": None, "cutoff": state["cutoff"], "horizon": 24,
+                "input_revisions": dict(forecast.input_revisions), "hierarchy_id": state["hierarchy_id"],
+                "forecast_id": forecast_id, "last_valid_forecast_id": forecast_id,
+                "selection_run_id": run.composition_run_id, "model_config_id": version_id,
+                "attempts": ({
+                    "status": "published", "source": action, "composition_run_id": run.composition_run_id,
+                    "effective_combination_id": forecast.metadata["effective_combination_id"],
+                },), "substitutions": (), "violations": (), "qualified_alternatives": 0,
+                "review_recommended": False, "policy": state.get("publication_policy"),
+                "seed": state["seed"], "n_paths": state["n_paths"],
+                **({"common_factor": run.common_factor} if run.common_factor is not None else {}),
+            })
+        receipt = {**revision, "forecast_id": forecast_id, "reissue": reissue}
+        self.repository._sql("UPDATE model_config_versions SET payload=? WHERE id=?", pack(receipt), version_id)
+        self._update(state)
+        last = self._last_batch(wid)
+        self.repository._save_source_batch({
+            "workflow_id": wid, "batch_id": "__config__:" + version_id, "kind": "model_config",
+            "cutoff": state["cutoff"], "available_at": last["available_at"],
+            "request_hash": version_id, "forecast_id": forecast_id, "hierarchy_id": state["hierarchy_id"],
+            "model_config": receipt,
+        }, (), ())
+        return receipt
 
     def get_latest_forecast(self, workflow_id: str) -> ComposedForecast | None:
         ref = self._state(workflow_id)["forecast_id"]
@@ -488,6 +615,8 @@ class MonthlyWorkflow:
         leaves = collect_leaves(outputs)
         history = {name: self.engine.get_series(sid) for name, sid in state["series"].items()}
         fits, pit_records = {}, {}
+        factor_policy = CompositionPolicy(**state["composition_policy"]).common_factor
+        factor = fit_common_factor(history, cutoff, factor_policy) if factor_policy and initial is None else None
         failed_specs, dependencies, failed_outputs = {}, [], []
         tried, attempted_effective, resolved = set(), set(), {}
         candidate, base_run = None, None
@@ -497,6 +626,9 @@ class MonthlyWorkflow:
         budget = policy.max_candidate_attempts if policy else 1
 
         local_remaining = policy.max_local_candidates if policy else 0
+        manual_config = not policy and self.get_model_config(
+            state["workflow_id"], state["model_config_id"],
+        )["action"] in ("override", "rollback")
         for _ in range(budget):
             if candidate and candidate.get("local"):
                 local_remaining -= 1
@@ -509,10 +641,15 @@ class MonthlyWorkflow:
                                          if candidate and not candidate.get("local") else None)}
             attempts.append(attempt)
             try:
-                if policy:
-                    run = initial if not candidate and initial else self._resolve_for_issue(
-                        state, outputs, champion, planned, history, fits, pit_records, leaves,
-                    )
+                if policy or manual_config or factor_policy:
+                    if initial is not None and candidate is None:
+                        run = initial
+                    else:
+                        if factor_policy and factor is None:
+                            factor = fit_common_factor(history, cutoff, factor_policy)
+                        run = self._resolve_for_issue(
+                            state, outputs, champion, planned, history, fits, pit_records, leaves, factor=factor,
+                        )
                 else:
                     run = initial or self._refit(state, outputs, previous=previous)
                 base_run = base_run or run
@@ -537,7 +674,7 @@ class MonthlyWorkflow:
                     forecast = self._emit(state, outputs, run, cutoff, batch_id=batch_id,
                                           policy=policy, attempt=attempt)
             except IneligibleModelError as exc:
-                if policy is None:
+                if policy is None and not manual_config and not factor_policy:
                     raise
                 attempt.update(reason=str(exc), status="insufficient_evidence" if "composition_run_id" in attempt
                                else "ineligible")
@@ -581,7 +718,7 @@ class MonthlyWorkflow:
                     and local_remaining and base_run and (failed_specs or dependencies)):
                 if local_candidates is None:
                     local_candidates = local_substitutes(
-                        self.engine, history, base, state.get("input_policies", {}),
+                        self.engine, factor[0] if factor else history, base, state.get("input_policies", {}),
                         CandidatePolicy(**state["candidate_policy"]), alternatives, failed_specs,
                         dependencies, policy.max_local_candidates,
                     )
@@ -613,8 +750,12 @@ class MonthlyWorkflow:
             "cutoff": cutoff, "horizon": 24, "input_revisions": state["input_revisions"],
             "hierarchy_id": state["hierarchy_id"], "forecast_id": forecast.forecast_id if forecast else None,
             "last_valid_forecast_id": state.get("forecast_id"), "selection_run_id": state["champion_id"],
+            "model_config_id": state["model_config_id"],
             "attempts": tuple(attempts), "substitutions": changes,
             "qualified_alternatives": len(alternatives),
+            **({"common_factor": (forecast.metadata["common_factor"] if forecast else
+                                  factor[1] if factor else initial.common_factor if initial else None)}
+               if factor_policy else {}),
             "violations": tuple(v for attempt in attempts for v in attempt.get("violations", ())),
             "policy": state.get("publication_policy"), "seed": state["seed"], "n_paths": state["n_paths"],
         }
@@ -629,6 +770,7 @@ class MonthlyWorkflow:
                 baseline[leaf.name] = float(leaf.source.loc[cutoff])
         metadata = {"workflow_id": state["workflow_id"], "hierarchy_id": state["hierarchy_id"],
                     "selection_run_id": state["champion_id"], "cutoff": cutoff.isoformat(),
+                    "model_config_id": state["model_config_id"],
                     "attribution_baseline": baseline}
         if batch_id is not None:
             metadata["source_batch_id"] = batch_id
@@ -720,6 +862,9 @@ class MonthlyWorkflow:
             )
             if not run.causal:
                 raise ValidationError("a seleção inicial precisa ser causal")
+            if (run.common_factor["policy"] if run.common_factor is not None else None) != (
+                    asdict(policy.common_factor) if policy.common_factor is not None else None):
+                raise ValidationError("a seleção inicial usa outra política de fator comum")
             if set(run.selected_model_runs) != set(sources) or set(run.selected_specs) != set(sources):
                 raise ValidationError("a seleção inicial deve conter os modelos de todas as entradas previstas")
             for name, model_id in run.selected_model_runs.items():
@@ -731,6 +876,8 @@ class MonthlyWorkflow:
                     raise ValidationError(f"ajuste incompatível com a entrada {name}")
             self.repository.save_composition_run(run)
             state["champion_id"] = run.composition_run_id
+            config_version = store_version(self.repository, state, run.selected_specs, action="initial")
+            state["model_config_id"] = config_version["version_id"]
             if publication_policy is not None:
                 state["publication_policy"] = asdict(publication_policy)
             state["forecast_id"] = None
@@ -762,12 +909,15 @@ class MonthlyWorkflow:
             ), ((series.series_id, None, series.revision) for series in registered))
             return forecast
 
-    def _resolve_for_issue(self, state, outputs, champion, planned, histories, cache, pit_cache, leaves):
+    def _resolve_for_issue(self, state, outputs, champion, planned, histories, cache, pit_cache, leaves, *, factor=None):
         fits, rejections = {}, []
         declarations = state.get("input_policies", {})
-        for name, series in histories.items():
+        training, factor_state = factor if factor is not None else (histories, None)
+        if factor_state is not None:
+            validate_factor_specs(CommonFactorPolicy(**factor_state["policy"]), {k: (v,) for k, v in planned.items()})
+        for name, series in training.items():
             fit = resolve_fit(self.engine, series, name, planned[name], state["seed"], cache, rejections,
-                              declaration=declarations.get(name))
+                              declaration=declarations.get(name), factor=factor_state)
             if fit is not None:
                 fits[name] = fit
         if len(fits) != len(histories):
@@ -776,7 +926,7 @@ class MonthlyWorkflow:
         specs = {name: fit.spec for name, fit in fits.items()}
         changed = specs != champion.selected_specs
         dependency = champion.dependency
-        if changed:
+        if changed and factor_state is None:
             dependency = refit_dependency(
                 self.engine, leaves, specs, BacktestConfig(**state["backtest"]),
                 CompositionPolicy(**state["composition_policy"]), pit_cache,
@@ -784,10 +934,11 @@ class MonthlyWorkflow:
         evidence = "eligibility_fallback" if rejections else "archived_combination" if changed else "selection"
         ids = {name: node.expression_id for name, node in outputs.items()}
         refit = CompositionRun(
-            content_id("operational_refit", (champion.composition_run_id, ids, models, rejections, dependency)),
+            content_id("operational_refit", (champion.composition_run_id, ids, models, rejections, dependency, factor_state)
+                       if factor_state is not None else (champion.composition_run_id, ids, models, rejections, dependency)),
             ids, models, specs, {name: fit.series_revision for name, fit in fits.items()},
             {}, (), dependency, champion.causal, rejections=tuple(rejections),
-            search_diagnostics={"publication_evidence": evidence},
+            search_diagnostics={"publication_evidence": evidence}, common_factor=factor_state,
         )
         self.repository.save_composition_run(refit)
         return refit
@@ -1196,13 +1347,18 @@ class MonthlyWorkflow:
             exploratory = state.get("has_retroactive_data", False)
             config = backtest or BacktestConfig(**state["backtest"])
             candidates = candidate_policy or CandidatePolicy(**state["candidate_policy"])
-            policy = composition_policy or CompositionPolicy(**state["composition_policy"])
+            active_policy = CompositionPolicy(**state["composition_policy"])
+            policy = composition_policy or active_policy
+            if policy.common_factor != active_policy.common_factor:
+                raise ValidationError("compare mudanças na política de fator via replay")
             _validate_selection_config(config, policy)
             policy = replace(policy, coverage_range=None)
             declarations = state.get("input_policies", {}) if input_policies is None else dict(input_policies)
+        review_series = (fit_common_factor(histories, cutoff, policy.common_factor)[0]
+                         if policy.common_factor is not None else histories)
         incumbent = {
             name: operational_spec(self.engine, series, champion.selected_specs[name])
-            for name, series in histories.items()
+            for name, series in review_series.items()
         }
         with SQLiteRepository(":memory:") as scratch:
             reviewer = ForecastEngine(
@@ -1303,7 +1459,10 @@ class MonthlyWorkflow:
                 raise ValidationError("challenger não atende aos critérios de promoção")
             approval["approved_at"] = utc_now()
             repo._sql("INSERT INTO selection_approvals VALUES (?, ?)", review_id, pack(approval))
-            self._update({**state, "champion_id": review["challenger_id"]})
+            challenger = self.repository.get_composition_run(review["challenger_id"])
+            version = store_version(repo, state, challenger.selected_specs, action="selection",
+                                    analyst=analyst, rationale=rationale)
+            self._update({**state, "champion_id": review["challenger_id"], "model_config_id": version["version_id"]})
             return approval
 
     def activate_hierarchy(self, workflow_id, hierarchy):

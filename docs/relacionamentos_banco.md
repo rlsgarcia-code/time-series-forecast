@@ -100,7 +100,7 @@ simples do exemplo.
 | Workflow e nó → estado do detector | 1 estado corrente por nó monitorado | `detector_checkpoints` tem chave `(workflow_id, node_id)`. Guarda os acumuladores usados no próximo fechamento. |
 | Workflow → revisões de modelo → aprovações | Várias revisões, 0 ou 1 aprovação por revisão | `model_reviews` referencia o workflow e a composição candidata. `selection_approvals.review_id` é chave primária e referência à revisão. |
 
-No esquema 4, `workflows.forecast_id` aponta para a última edição válida e pode ser
+Desde o esquema 4, `workflows.forecast_id` aponta para a última edição válida e pode ser
 nulo até a primeira publicação. O corte dos realizados avança mesmo com essa referência
 inalterada. `monthly_closings.forecast_id` e `source_batches.forecast_id` ficam nulos
 quando não há emissão válida no corte. `monthly_closings.previous_forecast_id` fica nulo
@@ -119,6 +119,13 @@ Os vínculos de linhagem no cabeçalho e o nome da saída são interpretados pel
 aplicação. As referências materializadas por chaves estrangeiras estão no DDL.
 [DDL do motor](../src/time_series_lab/sqlite_repository.py#L17) ·
 [Montagem do grafo e gravação do fechamento](../src/time_series_lab/monthly_workflow.py)
+
+No esquema 5, cada workflow tem um histórico próprio em **model_config_versions**.
+Cada versão registra as especificações, a ação, o autor, a justificativa e a referência
+à versão anterior. Uma restauração identifica também a origem da configuração.
+O payload de **workflows** aponta para a configuração ativa. As emissões novas
+registram esse vínculo em seus metadados. A tabela **hierarchy_versions** continua
+registrando a estrutura da árvore. Consulte o [guia de override](override_modelos.md).
 
 ## 3. Cargas com revisões retroativas
 

@@ -7,7 +7,7 @@ trajetórias e estima a dependência usada pelo :class:`ForecastEngine`.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from heapq import heappop, heappush
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -19,6 +19,9 @@ from scipy.stats import norm
 
 from .adapters import adapter_for, operational_spec
 from .composition_selection import central_challengers, central_metrics, forecast_impact
+from .common_factor import (
+    CommonFactorPolicy, factor_paths, fit_common_factor, mark_factor_fit, reconstruct_levels, validate_factor_specs,
+)
 from .configured_models import effective_fallback
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .candidate_policy import CandidatePolicy
@@ -31,6 +34,7 @@ from .contracts import (
     EmpiricalLevelSpec,
     IneligibleModelError,
     LocalLevelSpec,
+    ModelRun,
     ModelSpec,
     PredictiveDistribution,
     TimeSeries,
@@ -216,8 +220,13 @@ class CompositionPolicy:
     allow_noncausal_known: bool = False
     store_backtest_rows: bool = False
     max_dependency_errors: int | None = None
+    common_factor: CommonFactorPolicy | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.common_factor, Mapping):
+            object.__setattr__(self, "common_factor", CommonFactorPolicy(**self.common_factor))
+        if self.common_factor is not None and not isinstance(self.common_factor, CommonFactorPolicy):
+            raise ValidationError("common_factor exige CommonFactorPolicy")
         if self.preselect_top_k < 1 or self.max_combinations < 1:
             raise ValidationError("limites de pré-seleção/composição devem ser positivos")
         if self.dependency not in {"residual_copula", "independent"}:
@@ -287,6 +296,7 @@ class CompositionRun:
     rejections: tuple[Mapping[str, Any], ...] = ()
     search_diagnostics: Mapping[str, Any] = field(default_factory=dict)
     backtest_rows: tuple[Mapping[str, Any], ...] = ()
+    common_factor: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -311,6 +321,7 @@ class CompositionRun:
             "selected_specs": self.selected_specs,
             "rejections": self.rejections,
             "search_diagnostics": self.search_diagnostics,
+            **({"common_factor": self.common_factor} if self.common_factor is not None else {}),
         }
 
 
@@ -525,6 +536,7 @@ def impose_rank_dependence(
     diagnostics: DependencyDiagnostics,
     *,
     seed: int,
+    preserve=(),
 ) -> tuple[dict[str, FloatArray], DependencyDiagnostics]:
     names = diagnostics.variable_names
     if not names:
@@ -551,9 +563,12 @@ def impose_rank_dependence(
         scale = np.where(scale > 1e-12, scale, 1.0)
         severity = np.mean((original - np.mean(original, axis=0)) / scale, axis=1)
         sorted_paths = original[np.argsort(severity)]
-        latent_order = np.argsort(latent[:, column])
-        aligned = np.empty_like(original)
-        aligned[latent_order] = sorted_paths
+        if name in preserve:
+            aligned = original
+        else:
+            latent_order = np.argsort(latent[:, column])
+            aligned = np.empty_like(original)
+            aligned[latent_order] = sorted_paths
         reordered[name] = aligned
         realized_scores[:, column] = np.mean(
             (aligned - np.mean(aligned, axis=0)) / scale, axis=1
@@ -573,6 +588,21 @@ def impose_rank_dependence(
         realized,
     )
     return reordered, updated
+
+
+def isolate_factor_entries(dependency, factor):
+    """Keep the existing dependence model for the remaining entries."""
+    active = set(factor["loadings"]) if factor is not None else set()
+    if not active:
+        return dependency
+    matrix = dependency.correlation.copy()
+    for i, name in enumerate(dependency.variable_names):
+        if name in active:
+            matrix[i, :] = matrix[:, i] = 0.
+            matrix[i, i] = 1.
+    note = "entradas com fator usam choques próprios independentes"
+    reason = dependency.reason if note in dependency.reason else f"{dependency.reason}; {note}"
+    return replace(dependency, correlation=matrix, reason=reason)
 
 
 def _spec_id(spec: ModelSpec) -> str:
@@ -721,6 +751,7 @@ def _univariate_records(
     validate_full_horizon: bool = False,
     pit_only: bool = False,
     allow_fallback: bool = True,
+    factor_origins: Mapping[int, Any] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[tuple[str, int], FloatArray]]:
     records: dict[str, list[dict[str, Any]]] = {}
     path_cache: dict[tuple[str, int], FloatArray] = {}
@@ -735,6 +766,11 @@ def _univariate_records(
             series.series_id, series.timestamps[:end], series.values[:end],
             series.frequency, series.metadata, revision=origin,
         )
+        factor = None
+        if factor_origins is not None:
+            prepared, loading, factor = factor_origins[origin](name)
+            if factor is not None:
+                train = prepared
         forecasts = {}
         horizon = config.horizon if validate_full_horizon else len(targets)
         seed = _origin_seed(config.seed, cutoff, "marginal", name)
@@ -779,11 +815,17 @@ def _univariate_records(
                 })
                 continue
             paths = distribution.sample(n_paths, seed=seed + 1)[:, :observed]
+            if factor is not None:
+                paths = reconstruct_levels(paths, factor, loading, series.values[end - 1])
+                distribution = EmpiricalDistribution(paths)
+                horizon_for_cdf = observed
+            else:
+                horizon_for_cdf = horizon
             alpha = 1 - config.confidence
             bounds = distribution.quantile([alpha / 2, 1 - alpha / 2])[:, :observed]
             # The CDF is marginal. Padding supplies a shape for the API, and the
             # CDF values past the last observed target are discarded.
-            padded = np.pad(actual, (0, horizon - observed), mode="edge")
+            padded = np.pad(actual, (0, horizon_for_cdf - observed), mode="edge")
             cdf = np.clip(pit_probability(distribution, padded)[:observed],
                           engine.config.pit_clip, 1 - engine.config.pit_clip)
             crps = _sample_crps(paths, actual, seed=seed + 2)
@@ -947,6 +989,34 @@ def train_expression(
 
     from .diagnostics import characterize_series
 
+    training, factor_state, factor_origins, origin_states = histories, None, None, {}
+    if policy.common_factor is not None:
+        factor_policy = policy.common_factor
+        validate_factor_specs(factor_policy, {
+            name: input_policies[name].specifications() if name in input_policies else ()
+            for name in names
+        })
+        for specs in (incumbent, fixed_specs, compare_specs):
+            validate_factor_specs(factor_policy, {name: (spec,) for name, spec in (specs or {}).items()})
+        training, factor_state = fit_common_factor(histories, calendar[-1], factor_policy)
+        factor_origins = {}
+        for origin in origins:
+            prepared, context = fit_common_factor(histories, calendar[origin - 1], factor_policy)
+            origin_states[origin] = {"loadings": tuple(context["loadings"])}
+
+            targets = calendar[origin : origin + backtest.horizon]
+            shared = factor_paths(context, targets, policy.n_backtest_paths, backtest.seed) if factor_policy.shared else None
+
+            def for_origin(name, prepared=prepared, context=context, targets=targets, shared=shared):
+                if name not in context["loadings"]:
+                    return None, None, None
+                paths = shared if shared is not None else factor_paths(
+                    context, targets, policy.n_backtest_paths, backtest.seed, name=name,
+                )
+                return prepared[name], context["loadings"][name], paths
+
+            factor_origins[origin] = for_origin
+
     rejections: list[dict[str, Any]] = []
     records: dict[str, dict[str, list[dict[str, Any]]]] = {}
     caches: dict[str, dict[tuple[str, int], FloatArray]] = {}
@@ -960,6 +1030,10 @@ def train_expression(
         end = series.timestamps.searchsorted(first_cutoff, side="right")
         initial = TimeSeries(series.series_id, series.timestamps[:end], series.values[:end],
                              series.frequency, series.metadata, series.revision)
+        if factor_origins is not None and leaf_origins:
+            own, _, _ = factor_origins[leaf_origins[0]](leaf.name)
+            initial = own if own is not None else initial
+        fit_series = training[leaf.name]
         if fixed_specs is not None:
             specs = (fixed_specs[leaf.name],)
             if compare_specs is not None:
@@ -981,13 +1055,13 @@ def train_expression(
             specs = tuple(dict.fromkeys((*specs, EmpiricalLevelSpec())))
         if incumbent is not None and incumbent[leaf.name] not in specs:
             specs = (*specs, incumbent[leaf.name])
-        if automatic and "constant" in engine.models.families and np.all(series.values == series.values[0]):
+        if automatic and "constant" in engine.models.families and np.all(fit_series.values == fit_series.values[0]):
             specs = tuple(dict.fromkeys((*specs, ConstantSpec())))
         declared = (frozenset(input_policies[leaf.name].specifications())
                     if leaf.name in input_policies else None)
         if configured:
             fits, declared = _admit_operational_specs(
-                engine, series, specs, declared, backtest, leaf.name, len(calendar), rejections,
+                engine, fit_series, specs, declared, backtest, leaf.name, len(calendar), rejections,
             )
             specs = tuple(fits)
             operational_fits.update({(leaf.name, spec): fit for spec, fit in fits.items()})
@@ -1002,7 +1076,7 @@ def train_expression(
             rejections=rejections,
             name=leaf.name,
             validate_full_horizon=validate_full_horizon,
-            allow_fallback=compare_specs is None,
+            allow_fallback=compare_specs is None, factor_origins=factor_origins,
         )
         records[leaf.name] = leaf_records
         caches[leaf.name] = leaf_cache
@@ -1013,7 +1087,7 @@ def train_expression(
         scored = [
             (spec, _aggregate_univariate(leaf_records[_spec_id(spec)]))
             for spec in specs if _spec_id(spec) in leaf_records
-            and (spec in declared if declared is not None else operational_spec(engine, series, spec) == spec)
+            and (spec in declared if declared is not None else operational_spec(engine, fit_series, spec) == spec)
             and (not configured or any(not row["used_fallback"] for row in leaf_records[_spec_id(spec)]))
         ]
         if policy.coverage_range is not None:
@@ -1026,17 +1100,17 @@ def train_expression(
         else:
             scored.sort(key=lambda item: item[1]["crps"])
         selected = tuple(item[0] for item in scored[: policy.preselect_top_k])
-        if automatic and np.all(series.values == series.values[0]) and "constant" in engine.models.families:
+        if automatic and np.all(fit_series.values == fit_series.values[0]) and "constant" in engine.models.families:
             selected = (ConstantSpec(),)
         if not selected:
             if configured:
                 selected = tuple(spec for spec in specs if declared is None or spec in declared)[:1]
-            elif leaf_origins or "empirical_level" not in engine.models.families:
+            elif (leaf_origins and factor_origins is None) or "empirical_level" not in engine.models.families:
                 raise ValidationError(f"nenhum candidato pré-selecionado para {leaf.name}")
             else:
-                selected = (operational_spec(engine, series, EmpiricalLevelSpec()),)
+                selected = (operational_spec(engine, fit_series, EmpiricalLevelSpec()),)
         preselected[leaf.name] = selected
-        marginal_scale = _crps_scale(initial.values)
+        marginal_scale = _crps_scale(series.values[:end])
         for spec in selected:
             observed = leaf_records.get(_spec_id(spec))
             candidate_priority[(leaf.name, _spec_id(spec))] = (
@@ -1060,7 +1134,7 @@ def train_expression(
             if any((name, spec) not in operational_fits for name, spec in incumbent.items()):
                 raise IneligibleModelError("a combinação vigente não é elegível no corte para o horizonte solicitado")
             combinations = [current, *(combo for combo in combinations if combo != current)]
-        elif all(operational_spec(engine, histories[name], spec) == spec for name, spec in incumbent.items()):
+        elif all(operational_spec(engine, training[name], spec) == spec for name, spec in incumbent.items()):
             combinations = [current, *(combo for combo in combinations if combo != current)]
         combinations = combinations[:policy.max_combinations]
     comparable = {}
@@ -1109,10 +1183,12 @@ def train_expression(
                 min_paired_errors=policy.min_paired_errors,
                 shrinkage=policy.shrinkage,
             )
+            dependency = isolate_factor_entries(dependency, origin_states.get(origin))
             joint_paths, _ = impose_rank_dependence(
                 raw_paths,
                 dependency,
                 seed=_origin_seed(backtest.seed, cutoff, "dependence"),
+                preserve=origin_states.get(origin, {}).get("loadings", ()),
             )
             used_leaves = collect_leaves(eligible_outputs)
             leaf_paths = materialize_leaves(
@@ -1272,12 +1348,12 @@ def train_expression(
         winner = next((score for score in eligible_scores if score["combination_id"] == effective_id), None)
     fitted = {}
     for name, spec in winner_specs.items():
-        series = histories[name]
+        series = training[name]
         try:
             fit = operational_fits.get((name, spec)) or engine._make_run(series, spec)
             if not configured and (spec.family == "ar1" or isinstance(spec, ConfiguredSpec)):
                 adapter_for(engine.models, spec).forecast(fit, backtest.horizon, seed=backtest.seed)
-            fitted[name] = engine._save_fit(fit)
+            fitted[name] = engine._save_fit(mark_factor_fit(fit, series, factor_state or {}, name))
         except IneligibleModelError as exc:
             if configured:
                 raise
@@ -1285,7 +1361,9 @@ def train_expression(
                         else operational_spec(engine, series, EmpiricalLevelSpec()))
             if fallback == spec or fallback.family not in engine.models.families:
                 raise
-            fitted[name] = engine.fit(series.series_id, fallback)
+            fitted[name] = engine._save_fit(mark_factor_fit(
+                engine._make_run(series, fallback), series, factor_state or {}, name,
+            ))
             rejections.append({"input": name, "series_id": series.series_id, "origin": len(calendar),
                                "cutoff": series.cutoff, "candidate_id": _spec_id(spec), "family": spec.family,
                                "reason": str(exc), "fallback": fallback.family})
@@ -1321,6 +1399,7 @@ def train_expression(
         "scores": combination_scores,
         "rejections": rejections,
         "search_diagnostics": search_diagnostics,
+        **({"common_factor": factor_state} if factor_state is not None else {}),
         "backtest_rows": content_id("backtest_rows", backtest_rows) if backtest_rows else None,
     }
     run = CompositionRun(
@@ -1338,7 +1417,7 @@ def train_expression(
         causal,
         rejections=tuple(rejections),
         search_diagnostics=search_diagnostics,
-        backtest_rows=tuple(backtest_rows),
+        backtest_rows=tuple(backtest_rows), common_factor=factor_state,
     )
     if hasattr(engine.repository, "save_composition_run"):
         engine.repository.save_composition_run(run)
@@ -1517,6 +1596,7 @@ def compose_outputs(
     persist: bool = True,
     balanced: bool = False,
     marginal_means: dict | None = None,
+    fitted_runs: Mapping[str, ModelRun] | None = None,
 ) -> ComposedForecast:
     if horizon < 1 or n_paths < 2:
         raise ValidationError("horizon deve ser positivo e n_paths >=2")
@@ -1547,7 +1627,8 @@ def compose_outputs(
         expected_revision = run.input_revisions.get(leaf.name)
         if expected_revision != series.revision:
             raise ValidationError(f"entrada {leaf.name} mudou de revisão; refaça o treinamento")
-        model_run = engine.repository.get_model_run(run.selected_model_runs[leaf.name])
+        model_run = (fitted_runs[leaf.name] if fitted_runs is not None
+                     else engine.repository.get_model_run(run.selected_model_runs[leaf.name]))
         if model_run.series_revision != series.revision or model_run.cutoff != series.cutoff:
             raise ValidationError(f"modelo obsoleto para {leaf.name}")
         adapter = adapter_for(engine.models, model_run.spec)
@@ -1565,7 +1646,23 @@ def compose_outputs(
             raise ValidationError("targets incompatíveis entre variáveis")
         input_revisions[leaf.name] = series.revision
     assert targets is not None
-    joint_paths, dependency = impose_rank_dependence(raw_paths, run.dependency, seed=seed + 99)
+    factor = run.common_factor
+    joint_paths, dependency = impose_rank_dependence(
+        raw_paths, isolate_factor_entries(run.dependency, factor), seed=seed + 99,
+        preserve=factor["loadings"] if factor is not None else (),
+    )
+    if factor is not None:
+        shared = factor_paths(factor, targets, n_paths, seed, balanced=balanced) if factor["policy"]["shared"] else None
+        for name, loading in factor["loadings"].items():
+            draws = shared if shared is not None else factor_paths(factor, targets, n_paths, seed, name, balanced=balanced)
+            series = engine.get_series(str(leaves[name].source))
+            joint_paths[name] = reconstruct_levels(joint_paths[name], draws, loading, series.values[-1])
+            if marginal_means is not None:
+                central = factor["seasonal"][targets.month.to_numpy() - 1]
+                deviation = factor["factor_values"][-1] - factor["seasonal"][factor["cutoff"].month - 1]
+                central = central + deviation * factor["rho"] ** np.arange(1, horizon + 1)
+                marginal_means[name] = series.values[-1] + np.cumsum(marginal_means[name] + loading * central)
+        metadata = {**(metadata or {}), "common_factor": factor}
     leaf_paths = materialize_leaves(
         leaves,
         joint_paths,

@@ -1,5 +1,14 @@
 # Histórico de versões
 
+## Em desenvolvimento
+
+- Fator comum mensal opcional para entradas nomeadas, com PCA ou mediana, sazonalidade,
+  reversão e comparação de políticas em replay. [Guia de uso](docs/fator_comum.md)
+
+- Histórico independente de configurações de modelos, prévia da árvore, override por entrada
+  e rollback seletivo ou integral. O esquema SQLite 5 inclui o histórico de versões.
+  [Guia de integração](docs/override_modelos.md)
+
 ## 0.5.0
 
 - O fechamento resolve a perda de elegibilidade por entrada com o contrato de publicação ativo.

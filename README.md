@@ -24,6 +24,13 @@ incluir tendência linear local e mistura probabilística na seleção.
 
 [Histórico de versões, migração e resultados sintéticos](CHANGELOG.md)
 
+O painel pode comparar os intervalos de uma troca de modelo, ativar a mudança e restaurar
+uma entrada ou uma configuração completa. Consulte o [guia de override e rollback](docs/override_modelos.md).
+
+Para simular entradas correlacionadas em conjunto, declare os nomes em
+[CommonFactorPolicy](docs/fator_comum.md). O Lab ajusta a parte própria de cada
+entrada e recompõe as trajetórias com um fator mensal compartilhado.
+
 ## 1. API de alto nível para aplicações
 
 Use `MonthlyWorkflow` para operar uma previsão hierárquica que avança um mês por vez.

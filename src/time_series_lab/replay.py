@@ -9,6 +9,7 @@ import pandas as pd
 from .calibration import calibrate_intervals
 from .candidate_policy import CandidatePolicy
 from .composition import CompositionPolicy
+from .common_factor import CommonFactorPolicy
 from .contracts import BacktestConfig, IneligibleModelError, TimeSeries, ValidationError
 from .engine import ForecastEngine
 from .monthly_workflow import KnownVintage, MonthlyWorkflow, _is_month_end
@@ -30,10 +31,18 @@ class ReplayPolicy:
     review_every: int = 0
     review_on_signal: bool = False
     approve_if_qualified: bool = False
+    apply_model_config_changes: bool = False
+    common_factor: CommonFactorPolicy | None = None
+    disable_common_factor: bool = False
 
     def __post_init__(self):
         if (type(self.review_every) is not int or self.review_every < 0
-                or type(self.approve_if_qualified) is not bool or type(self.review_on_signal) is not bool):
+                or type(self.approve_if_qualified) is not bool or type(self.review_on_signal) is not bool
+                or type(self.apply_model_config_changes) is not bool
+                or type(self.disable_common_factor) is not bool
+                or (self.common_factor is not None and (
+                    self.disable_common_factor or not isinstance(self.common_factor, CommonFactorPolicy)
+                ))):
             raise ValidationError("frequência e regras de revisão inválidas")
 
 
@@ -45,6 +54,7 @@ class ReplayReport:
     cells: pd.DataFrame
     summary: pd.DataFrame
     by_horizon: pd.DataFrame
+    factor_diagnostics: pd.DataFrame | None = None
 
     @property
     def by_publication_status(self):
@@ -167,13 +177,16 @@ def _start(app, wid, tree, snapshot, state, initial, metadata, policy):
     for name, sid in state["series"].items():
         series = pd.Series(snapshot[name]).sort_index()
         histories[name] = TimeSeries(sid, series.index, series.to_numpy(), "ME", metadata[sid])
+    composition = policy.composition_policy or CompositionPolicy(**config["composition_policy"])
+    if policy.disable_common_factor or policy.common_factor is not None:
+        composition = replace(composition, common_factor=policy.common_factor)
     app.start_workflow(
         wid, tree, histories, known_actuals={n: pd.Series(snapshot[n]) for n in state["known"]},
         vintages=tuple(KnownVintage(**v) for v in initial["initial_vintages"]),
         seed=config["seed"], n_paths=config["n_paths"],
         backtest=policy.backtest or BacktestConfig(**config["backtest"]),
         candidate_policy=policy.candidate_policy or CandidatePolicy(**config["candidate_policy"]),
-        composition_policy=policy.composition_policy or CompositionPolicy(**config["composition_policy"]),
+        composition_policy=composition,
         input_policies=(config.get("input_policies") if policy.input_policies is None else policy.input_policies),
         publication_policy=policy.publication_policy,
     )
@@ -206,6 +219,21 @@ def _simulate(app, wid, name, policy, journal, end):
             elif kind == "close_month":
                 app.close_month(wid, cutoff, actuals={k: snapshot[k][cutoff] for k in state["series"]},
                                 known_actuals={k: snapshot[k][cutoff] for k in state["known"]}, vintages=vintages)
+            elif kind == "model_config":
+                if policy.apply_model_config_changes:
+                    change = batch["model_config"]
+                    replay_state = app._state(wid)
+                    current = app.get_model_config(wid)
+                    name_changed = change["input_name"]
+                    specs = (current["specs"] | {name_changed: change["specs"][name_changed]}
+                             if name_changed is not None else change["specs"])
+                    if specs != current["specs"] or change["reissue"]:
+                        with app.repository.transaction():
+                            app._activate_model_config(
+                                replay_state, specs, action=change["action"], analyst=change["analyst"],
+                                rationale=change["rationale"], expected_version_id=current["version_id"],
+                                input_name=name_changed, reissue=change["reissue"],
+                            )
             elif kind != "hierarchy":
                 raise ValidationError(f"evento de replay desconhecido: {kind}")
         publication = app.get_publication(wid)
@@ -243,7 +271,7 @@ def _evaluate(draws, actual):
     return metrics
 
 
-def _cells(app, wid, events, observations, trees, output, window, fiscal_end):
+def _cells(app, wid, events, observations, trees, output, window, fiscal_end, factor_inputs, factor_rows):
     state = app._state(wid)
     for event in events:
         cutoff = event["cutoff"]
@@ -256,6 +284,8 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end):
         if event["forecast_id"]:
             forecast = app.repository.get_composed_forecast(event["forecast_id"])
             graph = app._archived_outputs(state, forecast)
+            if factor_inputs:
+                _factor_diagnostics(forecast, event, observations, factor_inputs, factor_rows)
         else:
             variables = {n: app.engine.variable(n, sid) for n, sid in state["series"].items()}
             variables.update({n: app.engine.variable(n, 0., mode="known") for n in state["known"]})
@@ -281,6 +311,42 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end):
                        "output": name, "kind": kind, "first_horizon": first, "horizon": last,
                        "target": span[-1], "actual": actual, "publication_status": event["status"],
                        "forecast_id": event["forecast_id"], **_evaluate(draws, actual)}
+
+
+def _factor_diagnostics(forecast, event, observations, factor_inputs, rows):
+    from scipy.stats import rankdata
+
+    factor = forecast.metadata.get("common_factor") or {}
+    names = sorted(factor_inputs.intersection(forecast.selected_model_runs, forecast.input_paths))
+    if len(names) < 2:
+        return
+    last = forecast.metadata["attribution_baseline"]
+    correlation_pairs = np.triu_indices(len(names), k=1)
+    for h, target in enumerate(forecast.targets):
+        previous = event["cutoff"] if h == 0 else forecast.targets[h - 1]
+        levels = observations.get(target, (None, {}))[1]
+        prior = last if h == 0 else observations.get(previous, (None, {}))[1]
+        actual = np.array([levels.get(n, np.nan) - prior.get(n, np.nan) for n in names])
+        draws = np.column_stack([forecast.input_paths[n][:, h] - (
+            last[n] if h == 0 else forecast.input_paths[n][:, h - 1]
+        ) for n in names])
+        ranked = rankdata(draws, axis=0)
+        ranked -= ranked.mean(axis=0)
+        norm = np.linalg.norm(ranked, axis=0)
+        valid = norm > 0
+        unit = np.divide(ranked, norm, out=np.zeros_like(ranked), where=valid)
+        pair_valid = (valid[:, None] & valid[None, :])[correlation_pairs]
+        correlations = (unit.T @ unit)[correlation_pairs][pair_valid]
+        for i, name in enumerate(names):
+            rows.append({
+                "policy": event["policy"], "cutoff": event["cutoff"], "target": target,
+                "horizon": h + 1, "input": name, "factor_active": name in factor.get("loadings", {}),
+                "loading": factor.get("loadings", {}).get(name), "fallback": factor.get("fallback", {}).get(name),
+                "explained_variance": factor.get("explained_variance"), "rho": factor.get("rho"),
+                "actual_delta": actual[i],
+                "simulated_rank_median": float(np.median(correlations)) if len(correlations) else np.nan,
+                "simulated_pairs": len(correlations), **_evaluate(draws[:, i], actual[i]),
+            })
 
 
 def _metrics(group):
@@ -359,7 +425,13 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
             if set(values) != set(state["series"]) | set(state["known"]):
                 raise ValidationError("realizados incompletos no primeiro lote do mês de avaliação")
             future_actuals[target] = (sequence, values)
-    events, reviews, cells = [], [], []
+    events, reviews, cells, factor_rows = [], [], [], []
+    initial_composition = CompositionPolicy(**batches[0].get("initial_config", state)["composition_policy"])
+    factor_policies = [initial_composition.common_factor] + [
+        p.common_factor or (p.composition_policy.common_factor if p.composition_policy else None)
+        for p in policies.values()
+    ]
+    factor_inputs = {name for p in factor_policies if p for name in p.inputs}
     for name, policy in policies.items():
         with SQLiteRepository(":memory:") as scratch:
             config = replace(source.engine.config, pit_clip=journal[0]["pit_clip"])
@@ -371,7 +443,7 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
             reviews.extend(decisions)
             editions = {event["cutoff"]: event for event in log}
             cells.extend(_cells(app, wid, editions.values(), observations | future_actuals, trees, output,
-                                cumulative_window, fiscal_year_end_month))
+                                cumulative_window, fiscal_year_end_month, factor_inputs, factor_rows))
     events = pd.DataFrame([event for event in events if event["cutoff"] >= start])
     publications = events.drop_duplicates(["policy", "cutoff"], keep="last").reset_index(drop=True)
     reviews = pd.DataFrame([review for review in reviews if review["cutoff"] >= start],
@@ -382,4 +454,5 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
     pair = ["cutoff", "target", "kind", "output", "first_horizon", "horizon"]
     cells["common"] = cells.groupby(pair)["error"].transform("count") == len(policies)
     summary, horizons = _summaries(publications, cells)
-    return ReplayReport(publications, events, reviews, cells, summary, horizons)
+    diagnostics = pd.DataFrame([row for row in factor_rows if row["cutoff"] >= start])
+    return ReplayReport(publications, events, reviews, cells, summary, horizons, diagnostics)

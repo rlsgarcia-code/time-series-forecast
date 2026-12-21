@@ -13,7 +13,7 @@ from .contracts import CycleResult, RepositoryConflictError, ValidationError, ut
 from .engine import ForecastEngine
 
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _SCHEMA = """
 CREATE TABLE series (id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
     FOREIGN KEY(id, revision) REFERENCES series_revisions(series_id, revision)
@@ -137,6 +137,17 @@ CREATE INDEX publications_by_cutoff ON workflow_publications(workflow_id, cutoff
 """
 
 
+_MODEL_CONFIG_SCHEMA = """
+CREATE TABLE model_config_versions (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) DEFERRABLE INITIALLY DEFERRED,
+    parent_id TEXT REFERENCES model_config_versions(id),
+    payload BLOB NOT NULL);
+CREATE INDEX model_config_history ON model_config_versions(workflow_id, sequence);
+"""
+
+
 def _timestamp_key(value):
     return pd.Timestamp(value).tz_convert("UTC").isoformat(timespec="nanoseconds")
 
@@ -173,6 +184,15 @@ class SQLiteRepository:
                             self._index_archived_publications()
                     if 0 < version < 4:
                         self._allow_publication_gaps()
+                    if version < 5:
+                        self._create_tables(_MODEL_CONFIG_SCHEMA)
+                        from .model_config import store_version
+                        for state in self._records("SELECT payload FROM workflows"):
+                            run = self.get_composition_run(state["champion_id"])
+                            state.pop("model_config_id", None)
+                            record = store_version(self, state, run.selected_specs, action="migration")
+                            state["model_config_id"] = record["version_id"]
+                            self._sql("UPDATE workflows SET payload=? WHERE id=?", pack(state), state["workflow_id"])
                     if self._connection.execute("PRAGMA foreign_key_check").fetchone():
                         raise ValidationError("referências SQLite inconsistentes durante a migração")
                     self._connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
@@ -195,7 +215,7 @@ class SQLiteRepository:
 
     def _schema_version(self):
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, _SCHEMA_VERSION):
+        if version not in (0, 1, 2, 3, 4, _SCHEMA_VERSION):
             raise ValidationError(f"versão de banco SQLite incompatível: {version}")
         return version
 

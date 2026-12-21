@@ -9,7 +9,8 @@ negativas quando o suporte da entrada é `real`. O
 ## Atualizar e fechar uma competência
 
 Instale a versão 0.5.0 no ambiente da aplicação e faça uma cópia do SQLite para o primeiro
-replay. A versão usa o esquema SQLite 4. Os recibos antigos continuam acessíveis e conservam
+replay. A versão 0.5.0 usa o esquema SQLite 4. A evolução de
+[configurações de modelos](override_modelos.md) migra para o esquema 5. Os recibos antigos continuam acessíveis e conservam
 os campos que existiam na versão que os gerou. Congele a versão do pacote, as fórmulas,
 as políticas, as sementes e os parâmetros antes de comparar.
 

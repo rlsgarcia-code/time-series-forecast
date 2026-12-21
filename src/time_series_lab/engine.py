@@ -312,6 +312,9 @@ class ForecastEngine:
         run = self._resolve_run(series_id, model_ref)
         if series.revision != run.series_revision and hasattr(self.repository, "get_series_revision"):
             series = self.repository.get_series_revision(series_id, run.series_revision)
+        if run.diagnostics.get("common_factor_residual"):
+            series = replace(series, timestamps=run.diagnostics["training_index"],
+                             values=run.diagnostics["training_values"])
         return diagnose_residuals(series, run, max_lag=max_lag)
 
     def plot_characterization(
@@ -746,6 +749,8 @@ class ForecastEngine:
             raise NotFittedError(
                 "modelo obsoleto: ajuste novamente após alterar a série"
             )
+        if run.diagnostics.get("common_factor_residual"):
+            raise ValidationError("use compose para reconstruir o nível de uma entrada com fator comum")
         adapter = adapter_for(self.models, run.spec)
         distribution = adapter.forecast(
             run, horizon, seed=self.config.default_seed if seed is None else seed
@@ -793,6 +798,8 @@ class ForecastEngine:
             raise NotFittedError(
                 "modelo obsoleto: ajuste novamente após alterar a série"
             )
+        if run.diagnostics.get("common_factor_residual"):
+            raise ValidationError("use compose para simular uma entrada com fator comum")
         scenario = scenario or BaselineScenario()
         adapter = adapter_for(self.models, run.spec)
         paths = adapter.simulate(
@@ -870,6 +877,8 @@ class ForecastEngine:
     ) -> MonitoringSession:
         alias = model_alias or self.config.default_alias
         run = self.get_champion(series_id, alias=alias)
+        if run.diagnostics.get("common_factor_residual"):
+            raise ValidationError("use o monitoramento da composição para uma entrada com fator comum")
         policy = policy or MonitoringPolicy()
         payload = {
             "series_id": series_id,

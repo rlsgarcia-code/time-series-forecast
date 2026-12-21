@@ -7,6 +7,7 @@ from .replay import ReplayPolicy, ReplayReport
 from .attribution import ProjectionAttribution, ProjectionErrorAttribution
 from .monthly_workflow import HierarchyNode, HierarchyVersion, KnownVintage, MonthlyWorkflow
 from .sqlite_repository import SQLiteRepository, open_engine
+from .common_factor import CommonFactorPolicy
 from .composition import (
     ComposedForecast,
     CompositionPolicy,
@@ -160,6 +161,7 @@ from .sequential_detection import (
 from .volatility import GARCHFit, fit_garch11, garch_variance, simulate_garch11
 
 __all__ = [
+    "CommonFactorPolicy",
     "HierarchyNode",
     "HierarchyVersion",
     "KnownVintage",

@@ -7,6 +7,7 @@ from .composition import (
     CompositionPolicy, _forecast_histories, _origin_seed, _pit_frame, _spec_id,
     _univariate_records, estimate_dependency, train_expression,
 )
+from .common_factor import mark_factor_fit
 from .configured_models import effective_fallback
 from .contracts import BacktestConfig, IneligibleModelError, content_id
 from .selection_config import ConfiguredSpec
@@ -18,7 +19,7 @@ class OperationalFitError(IneligibleModelError):
         super().__init__(" | ".join(f"{r['input']} ({r['family']}): {r['reason']}" for r in rejections))
 
 
-def fit_for_issue(engine, series, name, spec, seed, fits):
+def fit_for_issue(engine, series, name, spec, seed, fits, factor=None):
     key = (name, _spec_id(spec))
     if key not in fits:
         try:
@@ -28,16 +29,16 @@ def fit_for_issue(engine, series, name, spec, seed, fits):
         except IneligibleModelError as error:
             fits[key] = str(error)
         else:
-            fits[key] = engine._save_fit(fit)
+            fits[key] = engine._save_fit(mark_factor_fit(fit, series, factor or {}, name))
     result = fits[key]
     if isinstance(result, str):
         raise IneligibleModelError(result)
     return result
 
 
-def resolve_fit(engine, series, name, preferred, seed, fits, rejections, declaration=None):
+def resolve_fit(engine, series, name, preferred, seed, fits, rejections, declaration=None, factor=None):
     try:
-        return fit_for_issue(engine, series, name, preferred, seed, fits)
+        return fit_for_issue(engine, series, name, preferred, seed, fits, factor)
     except IneligibleModelError as error:
         fallback = effective_fallback(engine, series, preferred)
         entry = {"input": name, "series_id": series.series_id, "cutoff": series.cutoff,
@@ -52,7 +53,7 @@ def resolve_fit(engine, series, name, preferred, seed, fits, rejections, declara
             if spec == preferred or spec.family not in engine.models.families:
                 continue
             try:
-                replacement = fit_for_issue(engine, series, name, spec, seed, fits)
+                replacement = fit_for_issue(engine, series, name, spec, seed, fits, factor)
             except IneligibleModelError as failure:
                 entry.setdefault("fallback_rejections", []).append({"family": spec.family, "reason": str(failure)})
             else:

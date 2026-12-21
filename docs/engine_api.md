@@ -442,6 +442,16 @@ O Notebook 16 fornece o ciclo didático para
 `dict[str, dict[str, ForecastVariable]]`: as séries primitivas recebem modelos, expressões privadas
 formam as folhas e as somas constroem grupos e total com coerência caminho a caminho.
 
+### Fator comum para entradas correlacionadas
+
+Declare os nomes das entradas mensais em modo `forecast` com
+`CompositionPolicy(common_factor=CommonFactorPolicy(inputs=("a", "b")))`.
+Passe essa política a `engine.backtest_expression(..., policy=...)` ou a
+`workflow.start_workflow(..., composition_policy=...)`. O backtest ajusta o fator
+em cada origem, seleciona os modelos da parte própria e entrega um `CompositionRun`.
+Use `engine.compose(..., model_ref=run)` para simular os níveis e avaliar o grafo.
+[Parâmetros, diagnóstico da emissão e comparação em replay](fator_comum.md)
+
 ## 9. Monitoramento causal
 
 `start_monitoring()` preserva o forecast inicial. Depois, cada `process_observation()` executa:
