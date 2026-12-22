@@ -20,6 +20,8 @@ CASES = [
     ("15_composicao_probabilistica_hierarquica.ipynb", ["g(X_1,X_2,X_3)", "distribuição marginal", "distribuição conjunta", "CandidatePolicy", "CompositionPolicy", "O que ocorreu dentro de", "CompositionRun", "ModelRun", "ModelAdapter", "PredictiveDistribution", "DependencyDiagnostics", "EmpiricalDistribution", "vintages", "timestamp-alvo", "De onde vem a CDF preditiva", "GaussianMixtureDistribution", "CDF empírica", "uniformidade do PIT", "metodo_composicao_probabilistica.md", "composition_mechanics.md", "align_paths_by_rank", "materialize_leaves", "evaluate_outputs", "distribuição empírica", "CDF", "covariância", "assess_risk", "Exercícios"]),
     ("16_ciclo_hierarquico_dict.ipynb", ["Hierarquia de expressões probabilísticas", "EDITE SOMENTE ESTA CÉLULA", "GROUPED_EXPRESSIONS", "dict[str, dict[str, ForecastVariable]]", "build_grouped_expressions", "private_g", "entradas primitivas", "derived_leaf_outputs", "group_nodes", "backtest_expression", "Dependência entre entradas", "Prova de coerência", "Exercícios"]),
     ("17_novos_dados_desvios.ipynb", ["Novos dados, desvios e atualização", "EDITE SOMENTE ESTA CÉLULA", "fixed-origin", "prequential", "Probability Integral", "benjamini_hochberg_flags", "CUSUM", "EWMA", "mudança de escala", "Ljung", "Change-point", "taxonomia", "challenger", "score_composed_month", "ComposedForecast", "Exercícios"]),
+    ("18_investigacao_execucao.ipynb", ["ExecutionReport", "inspect_execution", "objective_history",
+                                        "compare_correlations", "coherence_checks", "Exercícios"]),
 ]
 
 
@@ -45,6 +47,6 @@ def test_planned_notebook_is_complete_and_explicit(filename: str, required: list
 
 
 def test_each_planned_notebook_has_a_plan_document() -> None:
-    for number in range(1, 18):
+    for number in range(1, 19):
         assert Path(f"docs/plano_notebook_{number:02d}.md").exists()
 

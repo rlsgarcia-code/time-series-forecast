@@ -3,6 +3,13 @@
 Laboratório e motor Python, em português, para caracterização de séries temporais, comparação de
 modelos, forecasting probabilístico, simulação, avaliação de risco e monitoramento sequencial.
 
+## Investigação de uma execução mensal
+
+Use `workflow.inspect_execution(workflow_id, base_date="2026-10-31")` para consultar a decisão
+do corte, inclusive quando nenhuma previsão foi publicada. O [guia de integração](docs/investigacao_execucao.md)
+mostra como ligar os logs, investigar modelos e fator comum, conferir a árvore e exportar JSON e HTML.
+O [Notebook 18](notebooks/18_investigacao_execucao.ipynb) reproduz o fluxo até o primeiro realizado.
+
 ## Publicação e replay mensal na versão 0.5.0
 
 Quando um modelo perde elegibilidade, o motor tenta recuperar a entrada no mesmo corte.
@@ -710,6 +717,7 @@ sistema e seus limites estão em [`docs/system_vision.md`](docs/system_vision.md
 | [15](notebooks/15_composicao_probabilistica_hierarquica.ipynb) | Composição de variáveis | distribuição de $Y=g(X_1,X_2,X_3)$ com objetos de baixo nível, caminhos conjuntos, covariância e CDF empírica |
 | [16](notebooks/16_ciclo_hierarquico_dict.ipynb) | Hierarquia derivada | funções de variáveis aleatórias formam folhas, grupos, total e risco |
 | [17](notebooks/17_novos_dados_desvios.ipynb) | Novos realizados e desvios | avaliação fixed-origin, replay prequential, taxonomia, triagem e challenger |
+| [18](notebooks/18_investigacao_execucao.ipynb) | Investigação de uma execução | seleção conjunta, fator, simulação, logs, atribuição e exportação |
 
 Cada notebook possui plano em `docs/plano_notebook_XX.md`, funções matemáticas explícitas,
 exercícios, gabarito e testes rápidos.

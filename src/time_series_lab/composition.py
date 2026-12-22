@@ -23,6 +23,7 @@ from .common_factor import (
     CommonFactorPolicy, factor_distribution, factor_mean, factor_paths, fit_common_factor, mark_factor_fit, reconstruct_levels, validate_factor_specs,
 )
 from .configured_models import effective_fallback
+from .execution_trace import event, timed
 from .selection_config import JointSearchPolicy, ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .candidate_policy import CandidatePolicy
 from .contracts import (
@@ -915,6 +916,9 @@ def _actual_leaf_values(
     return values
 
 
+fit_current_factor = timed("factor.fit")(fit_common_factor)
+
+
 def train_expression(
     engine: Any,
     outputs_input: ForecastVariable | Mapping[str, ForecastVariable],
@@ -1007,7 +1011,7 @@ def train_expression(
         for specs in (incumbent, fixed_specs, compare_specs):
             validate_factor_specs(factor_policy, {name: (spec,) for name, spec in (specs or {}).items()})
         fold_cache = _trial.prefix_cache if _trial is not None else {}
-        training, factor_state = fit_common_factor(
+        training, factor_state = fit_current_factor(
             histories, calendar[-1], factor_policy, engine=engine, cache=fold_cache,
         )
         factor_origins = {}
@@ -1039,6 +1043,7 @@ def train_expression(
     preselected: dict[str, tuple[ModelSpec, ...]] = {}
     candidate_priority: dict[tuple[str, str], float] = {}
     operational_fits = {}
+    marginal_specs, decisions = {}, {}
     for leaf in forecast_leaves:
         series = histories[leaf.name]
         leaf_origins = [i for i in origins if series.timestamps[0] <= calendar[i - 1]]
@@ -1062,6 +1067,7 @@ def train_expression(
                 available_families=engine.models.families,
             )
             specs = plan.candidates
+            decisions[leaf.name] = tuple(plan.to_frame().to_dict("records"))
         automatic = fixed_specs is None and leaf.name not in input_policies
         if automatic and specs in ((ConstantSpec(),), (EmpiricalLevelSpec(),)):
             # Fixed challengers become estimable as the series gains observations.
@@ -1075,6 +1081,7 @@ def train_expression(
             specs = tuple(dict.fromkeys((*specs, ConstantSpec())))
         declared = (frozenset(input_policies[leaf.name].specifications())
                     if leaf.name in input_policies else None)
+        marginal_specs[leaf.name] = specs
         if configured:
             fits, declared = _admit_operational_specs(
                 engine, fit_series, specs, declared, backtest, leaf.name, len(calendar), rejections,
@@ -1309,6 +1316,22 @@ def train_expression(
     combination_scores.sort(key=lambda row: row["combination_id"])
     backtest_rows.sort(key=lambda row: (row["combination_id"], row["output"], row["origin"], row["horizon"], row["kind"]))
     search_diagnostics = _search_diagnostics(names, preselected, combinations)
+    search_diagnostics["candidate_decisions"] = decisions
+    ranking = {}
+    for name in names:
+        rows = []
+        for spec in dict.fromkeys((*marginal_specs[name], *preselected[name])):
+            samples = records[name].get(_spec_id(spec), ())
+            rows.append({"candidate_id": _spec_id(spec), "family": spec.family,
+                         "specification": repr(spec), "origins": len(samples),
+                         "fallback_origins": sum(int(row["used_fallback"]) for row in samples),
+                         "preselected": spec in preselected[name],
+                         **(_aggregate_univariate(samples) if samples else {})})
+        ranking[name] = tuple(sorted(rows, key=lambda r: (r.get("crps", float("inf")), r["candidate_id"])))
+    search_diagnostics["marginal_candidates"] = ranking
+    search_diagnostics["backtest_config"] = asdict(backtest)
+    event("candidates.scored", inputs=len(ranking), candidates=sum(map(len, ranking.values())),
+          combinations=len(combinations), rejections=len(rejections))
     if evaluation_start is not None:
         search_diagnostics["evaluation_start"] = evaluation_start
     if input_policies:

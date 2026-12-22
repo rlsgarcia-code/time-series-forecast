@@ -1,0 +1,309 @@
+# Como investigar uma execução mensal no Time Series Lab
+
+O ponto de entrada é `MonthlyWorkflow.inspect_execution()`. O resultado é um
+`ExecutionReport` consultado enquanto o motor está aberto. Ele lê o diário de lotes,
+as revisões e as trajetórias arquivadas no SQLite. A consulta não treina, promove
+ou publica modelos. A caracterização e os diagnósticos residuais são calculados sob demanda.
+
+## 1. Execute um caso reproduzível
+
+Na raiz do repositório, rode `uv sync`, `make validate-18` e `uv run jupyter lab`.
+Abra o [Notebook 18](../notebooks/18_investigacao_execucao.ipynb) para observar a seleção
+conjunta, o PCA, as trajetórias, a chegada de um realizado e uma lacuna.
+
+Este exemplo menor usa a série sintética e as fórmulas de
+[replay_monthly.py](../examples/replay_monthly.py). Salve o trecho na raiz e execute com
+`uv run python` seguido do nome do arquivo.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from examples.replay_monthly import ALTERNATIVE, FORMULAS, initialize, synthetic
+from time_series_lab import MonthlyWorkflow, open_engine
+
+x = synthetic()
+with TemporaryDirectory() as folder:
+    db = Path(folder) / "demo.sqlite"
+    with open_engine(db) as engine:
+        app = initialize(engine, ALTERNATIVE)
+        initial = app.get_publication("demo")
+        app.close_month("demo", x.index[50], {"x": x.iloc[50]}, {})
+
+    with open_engine(db) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        current = app.inspect_execution("demo")
+        print(current.summary())
+        print(current.timeline())
+        print(current.attempts()[["attempt", "source", "status"]])
+        print(current.warnings())
+        print(current.variable("x").selection())
+
+        original = app.inspect_execution("demo", forecast_id=initial["forecast_id"])
+        print(original.realized())
+        print(original.analyze("total", 1)["error"].contributions)
+        assert original.forecast_id != current.forecast_id
+        assert current.simulation().coherence_checks().exact.all()
+        current.to_html(Path(folder) / "relatorio.html", detail="full")
+```
+
+A primeira tentativa no novo corte viola a média mínima em H2. O recibo mostra
+qual alternativa permitiu publicar. Repita com `BLOCK` no lugar de `ALTERNATIVE`
+e proteja o acesso a `simulation()` com `if current.forecast_id is not None`.
+A previsão original continua disponível para medir o erro.
+
+## 2. Integre a aplicação
+
+Use a mesma base e o registro de fórmulas versionadas da emissão para calcular realizados
+e Shapley. Para inspecionar somente as tabelas arquivadas é possível passar `formulas={}`.
+Antes de abrir uma base existente, confira o caminho. `open_engine` cria uma base se ela não existir.
+
+```python
+from pathlib import Path
+from time_series_lab import MonthlyWorkflow, open_engine
+
+def investigar(db_path, formulas, workflow_id, output, input_name, destino, *, base_date=None):
+    db = Path(db_path).resolve(strict=True)
+    destino = Path(destino)
+    destino.mkdir(exist_ok=True, parents=True)
+    with open_engine(db) as engine:
+        app = MonthlyWorkflow(engine, formulas=formulas)
+        r = app.inspect_execution(workflow_id, base_date=base_date)
+        tabelas = r.to_frames()
+        tabelas["tentativas"] = r.attempts()
+        tabelas["ranking"] = r.variable(input_name).candidates()
+        if r.forecast_id is not None:
+            tabelas["backtest"] = r.backtest(output)
+            tabelas["realizados"] = r.realized()
+            tabelas["comparacao"] = r.simulation().compare_correlations(horizon=1)
+        nome = r.execution_id or f"lote-{r.sequence}"
+        r.to_json(destino / f"{nome}.json", detail="full", include_realized=True)
+        r.to_html(destino / f"{nome}.html", detail="summary")
+        return tabelas
+```
+
+| Seletor | Decisão recuperada |
+|---|---|
+| Sem seletor | Última decisão de publicação do workflow, inclusive uma lacuna |
+| `base_date="2026-10-31"` | Última decisão no fim de mês, no fuso do workflow |
+| `execution_id=...` | Decisão exata, inclusive uma tentativa final sem emissão |
+| `forecast_id=...` | Emissão específica, útil ao voltar a uma data-base após revisão |
+
+Use um seletor por chamada. A consulta ignora recargas sem nova decisão e mudanças
+manuais sem reemissão. Guarde o `execution_id` retornado em `get_publication()`
+ou em `close_month(...)["publication"]` quando quiser distinguir reedições no mesmo dia.
+Para identificar a análise que embasou uma decisão, salve também `selection_run_id`.
+O identificador do ajuste efetivo pode diferir após o reajuste ou a recuperação.
+
+### Decida o que mostrar no painel
+
+- **published** indica que há nova previsão. Confira o horizonte e o contrato do recibo.
+- **published_with_alternative** indica recuperação. Veja `r.receipt["substitutions"]`,
+  `r.attempts()` e `r.metrics(output)["metrics_run_id"]`. A troca vale para essa emissão.
+- **not_published** indica lacuna. Mostre `failure`, `attempts` e as violações. O campo
+  `last_valid_forecast_id` pode apontar para um corte anterior. Nessa situação
+  `r.forecast` é `None` e chamadas que exigem uma emissão levantam `ValidationError`.
+
+Uma revisão de modelos sem publicação tem seu próprio recibo em `app.get_review()`.
+Uma mudança manual tem histórico em `app.list_model_configs()`. Use `r.hierarchy()` para
+associar saídas à árvore. Uma consulta histórica lê as revisões das variáveis previstas
+e os valores conhecidos até a sequência do lote. Isso distingue recargas com a mesma
+data de disponibilidade. Preserve os registros antigos de fórmulas na aplicação.
+
+## 3. Leia as evidências na ordem da decisão
+
+Nas consultas abaixo, `r` é o relatório de uma emissão, `nome` é uma chave de
+`r.inputs` e `saida` é um nome em `r.hierarchy().output`.
+
+### Dados e modelos
+
+```python
+v = r.variable(nome)
+print(v.history().tail())
+print(v.characterization().summary)
+print(v.decisions())
+print(v.candidates())
+print(v.rejections())
+print(v.selection())
+print(v.forecast().head())
+if v.selection()["model_run_id"]:
+    diagnostico = v.residuals()
+    print(diagnostico.tests, diagnostico.acf)
+```
+
+- A caracterização descreve o histórico até o corte. `decisions()` registra as regras
+  da proposta automática no prefixo inicial. Uma lista declarada pelo consumidor
+  dispensa essa proposta. Entradas conhecidas não têm ranking ou resíduos de ajuste.
+- O ranking marginal mostra CRPS em nível, cobertura, número de origens, substituições
+  e pré-seleção. Compare a amostra antes de comparar os erros. O vencedor da árvore
+  pode diferir do primeiro colocado individual. Na busca conjunta o ranking se refere
+  à variante selecionada. A política pode ter sido aprovada em um corte anterior.
+- `selection()` distingue a especificação aprovada da efetiva e identifica o componente
+  ajustado. `residuals()` descreve a escala do modelo efetivo, inclusive janela e
+  transformação. Os erros fora da amostra estão em `backtest()` e `realized()`.
+- Para inspecionar as linhas internas por origem e alvo, configure
+  `CompositionPolicy(store_backtest_rows=True, ...)` **antes da seleção**. As métricas
+  agregadas podem existir mesmo com a tabela vazia. Em overrides sem avaliação,
+  consulte `r.metrics(saida)["reason"]`. Evite atribuir ao substituto métricas do aprovado.
+
+### Fator e busca conjunta
+
+```python
+f = r.factor()
+print(f.temporal(), f.explained_variance())
+print(f.loadings(), f.history().tail(), f.own_history().tail())
+print(f.residual_correlations(include_factor=True))
+print(f.forecast().head(), v.decomposition().head())
+opt = r.optimization()
+print(opt.winner(), opt.iterations(), opt.objective_history(), opt.rejections())
+print(r.combinations())
+```
+
+O peso de extração constrói F. O coeficiente OLS e seu multiplicador definem a
+sensibilidade efetiva. A parte própria é a diferença mensal, simples ou logarítmica,
+menos a sensibilidade vezes F. `residual_correlations()` mede a correlação entre
+essas partes próprias. Persistência de correlação sugere dependência remanescente.
+Em `temporal()`, a sazonalidade e o coeficiente de reversão descrevem a referência.
+Confira `model` para identificar a família realmente utilizada. A variância explicada
+é uma medida de extração PCA e pode estar ausente.
+
+A tabela `decomposition()` reconcilia em nível a média com `last + factor + own`,
+também em log, após a transformação inversa por caminho. Em uma troca para nível
+direto ela fica vazia. Para investigar uma tentativa rejeitada use as colunas
+`last`, `factor`, `own`, `mean` e `horizon` disponíveis em `r.warnings()`.
+Se não houver trajetórias compartilhadas arquivadas de F, `f.forecast()` fica vazia.
+
+Na [busca conjunta](selecao_conjunta.md), compare `pairs_id`, MAE de H1, MAE acumulado,
+CRPS, penalidade e rejeições. `best_eligible` acompanha o menor custo admissível
+na ordem das propostas avaliadas. Uma referência mantida por falta de evidência
+pode estar marcada como selecionada sem ser elegível. A busca piloto usa outro custo,
+descrito em [ajuste do fator](ajuste_fator_comum.md). Sem busca, use `r.combinations()`
+e o ranking marginal. A seleção interna não demonstra ganho futuro.
+
+### Simulação e realizado
+
+```python
+sim = r.simulation()
+print(sim.distributions(scope="input").head())
+print(sim.quantiles(saida, (.05, .5, .95)))
+print(sim.coherence_checks())
+print(sim.compare_correlations(horizon=6, method="spearman"))
+print(r.metrics(saida)["metrics"])
+print(r.backtest(saida, cumulative=True).head())
+print(r.realized().head())
+analise = r.analyze(saida, 1)
+print(analise["projection"].contributions)
+if analise["error"] is not None:
+    print(analise["error"].contributions, analise["error"].context_gap)
+```
+
+1. A faixa de `distributions()` é central de 95%. Probabilidade de caminho negativo
+   e violação de média mínima são medidas distintas. `coherence_checks()` verifica cada
+   agregado contra os filhos em todos os caminhos e horizontes. Quantis não são aditivos.
+2. `correlation_matrix("historical")` usa pares de variações mensais sincronizadas.
+   `correlation_matrix("simulated", horizon=6)` usa as variações H6 menos H5
+   entre caminhos. H1 usa o último nível observado. As entradas em log usam diferenças
+   de log. A comparação exclui as curvas conhecidas, mostra contagens por par e deixa
+   indefinida a correlação de séries constantes ou com menos de três pares.
+   A correlação histórica mistura regimes e sazonalidade. A simulada é condicional ao corte.
+   A matriz da cópula em `r.forecast.dependency` trata outra etapa, anterior à recomposição.
+3. `realized()` usa os primeiros fechamentos disponíveis **na data da consulta** e a
+   árvore da emissão, com erro realizado menos média e CRPS empírico exato.
+   Os sinais H1 só aparecem quando aquela emissão foi efetivamente monitorada.
+   Para usar uma revisão específica, passe `actuals_version="revised"` e
+   `available_at` com fuso a `analyze()`. Em Shapley confira `context_gap` e
+   `reconciliation_error`. Para comparar políticas, use [replay](publicacao_e_replay.md)
+   com cortes comuns e contabilize lacunas separadamente. As execuções simuladas ficam
+   na base isolada do replay. Consulte `ReplayReport.events` para os recibos desse ensaio.
+
+## 4. Logging e custo
+
+Configure o logger uma vez na inicialização da aplicação. O exemplo emite JSON por linha.
+
+```python
+import json
+import logging
+
+class FormatoLab(logging.Formatter):
+    def format(self, record):
+        return json.dumps(record.lab, ensure_ascii=False, default=str)
+
+logger = logging.getLogger("time_series_lab.execution")
+handler = logging.StreamHandler()
+handler.setFormatter(FormatoLab())
+logger.addHandler(handler)
+logger.setLevel(logging.DEBUG)
+logger.propagate = False
+```
+
+Passe `trace_level` ao construir o `MonthlyWorkflow` que executa o corte.
+
+| Nível | Conteúdo |
+|---|---|
+| `off` | Desliga a telemetria nova. Preserva recibos, métricas e ranking estatístico. |
+| `summary` | Padrão. Identificador, etapas, tempos, tentativas, violações e decisão. |
+| `full` | Acrescenta eventos DEBUG por proposta conjunta, sensibilidade e rejeições de candidatos. |
+
+Os tempos em milissegundos são medidos com relógio monotônico. Etapas aninhadas
+se sobrepõem. A linha do tempo arquivada vai até a decisão dentro da transação.
+O logger externo também recebe a conclusão da chamada ou o tipo da exceção.
+Uma operação revertida não deixa recibo persistido. O reenvio idempotente mantém
+o recibo original. Os eventos resumindo as tentativas são emitidos na decisão final.
+Os ajustes internos de cada origem não gravam trajetórias de todos os candidatos.
+
+A telemetria usa o próprio recibo SQLite, sem migração. Em lotes antigos os tempos,
+o identificador e os rankings adicionais podem faltar. Não há reconstrução de
+decisões anteriores ao diário de lotes. O motor não serializa código das fórmulas.
+Os próprios nomes, valores e parâmetros são sensíveis. Controle o acesso aos logs e arquivos.
+
+## 5. Exportação e validação
+
+`to_frames()` devolve um dicionário de DataFrames. `to_json()` e `to_html()` retornam
+texto e opcionalmente gravam em UTF-8. O modo padrão resume decisão e saídas.
+`detail="full"` inclui históricos, perfis, resíduos, busca, decomposição, backtest disponível
+e correlações para `horizon` (padrão H1). `include_realized=True` adiciona a avaliação
+posterior. JSON representa medidas ausentes por `null`. O HTML é autocontido.
+A exportação completa pode ser grande. Faça-a sob demanda e mantenha os caminhos
+brutos no repositório de origem.
+
+### Como ler o HTML interativo
+
+Com o motor aberto e a emissão inicial do exemplo da seção 1, grave o arquivo fora
+do diretório temporário para consultá-lo depois.
+
+```python
+original = app.inspect_execution("demo", forecast_id=initial["forecast_id"])
+original.to_html("execucao.html", detail="full", include_realized=True, horizon=1)
+```
+
+Abra `execucao.html` no navegador. O arquivo inclui os gráficos, estilos e um
+script local para os controles. Funciona offline. Com JavaScript desativado,
+a primeira série e as tabelas permanecem acessíveis. Proteja o arquivo como os dados
+de origem, pois a versão completa inclui históricos e pode conter realizados.
+
+1. **Previsão mensal.** Comece pelo total. Clique no gráfico ou escolha um mês e
+   troque a série para examinar uma folha ou uma entrada. O mês permanece selecionado.
+   A linha mostra a média. As faixas centrais de 50% e 95% usam os quantis
+   empíricos `q25` e `q75`, `lower` e `upper`, calculados sobre os caminhos
+   arquivados de cada mês. Não some os limites das folhas para obter os do total.
+   O cartão das entradas com decomposição mostra o último nível e os efeitos
+   acumulados do fator e da parte própria.
+2. **Pontos de atenção.** Confira tentativas rejeitadas, substituições e desvios
+   observados. Uma trajetória negativa pode ocorrer mesmo com média positiva.
+   Verifique a regra de publicação antes de interpretar isso como violação.
+   Em uma lacuna, o relatório mostra o diagnóstico sem reapresentar uma emissão antiga.
+3. **Método.** Verifique o modelo efetivo de cada entrada e, quando houver,
+   a sensibilidade e a projeção do fator. Compare o custo da seleção com o da
+   referência nos mesmos pares. A variância explicada pelo fator mede movimento
+   conjunto histórico. O ganho de previsão exige avaliação em novos cortes.
+4. **Validação.** Confira a cobertura interna do total em cada horizonte junto
+   com o número de pares. Com `n=0`, a cobertura é desconhecida. A avaliação
+   posterior das saídas usa os fechamentos disponíveis na data da consulta.
+   Um erro positivo indica subestimação. O escore `z` aparece quando o fechamento
+   registrou uma surpresa para aquela emissão. Para incorporar novos realizados,
+   exporte novamente com o mesmo `forecast_id`.
+5. **Dados técnicos.** Os links abrem as tabelas de origem. O parâmetro
+   `horizon` da exportação escolhe o mês da comparação de correlações. Mudar
+   o mês no gráfico só muda a leitura da previsão. Nenhuma interação refaz o ajuste.
+
+Execute `uv run python -m pytest tests/test_execution_report.py` para conferir recarga,
+identidade da emissão, causalidade, lacunas, alternativas, configuração manual e exportações.

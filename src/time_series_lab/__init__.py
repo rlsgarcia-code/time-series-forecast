@@ -161,7 +161,10 @@ from .sequential_detection import (
 )
 from .volatility import GARCHFit, fit_garch11, garch_variance, simulate_garch11
 
+from .execution_report import ExecutionReport
+
 __all__ = [
+    "ExecutionReport",
     "CommonFactorPolicy",
     "FactorSearchPolicy",
     "JointSearchPolicy",

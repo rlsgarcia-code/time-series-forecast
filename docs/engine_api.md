@@ -4,6 +4,10 @@ Com uma política de publicação ativa, um fechamento pode concluir sem nova em
 Consulte `get_publication()` antes de usar a última previsão como atual.
 [Contratos, alternativas qualificadas, replay, calibração e novos modelos](publicacao_e_replay.md)
 
+Veja [Como investigar uma execução mensal](investigacao_execucao.md) para integrar
+`MonthlyWorkflow.inspect_execution()`, configurar `trace_level`, analisar o `ExecutionReport`
+e exportar as evidências de uma emissão ou lacuna.
+
 ## 1. Objetivo
 
 `ForecastEngine` é a fachada de aplicação do Time Series Lab. Ela coordena os modelos,

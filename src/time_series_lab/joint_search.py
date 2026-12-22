@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, replace
 from itertools import product
+import logging
 
 from .common_factor import mark_factor_fit
 from .composition import (
@@ -9,6 +10,7 @@ from .composition import (
 )
 from .contracts import IneligibleModelError, ValidationError, content_id
 from .factor_search import FactorSearchPolicy
+from .execution_trace import event, timed
 
 
 def _variant(model, rotation=(0., 0.), multipliers=None):
@@ -152,6 +154,7 @@ def _best(results, baseline, deployed, policy, grid):
                default=deployed or baseline)
 
 
+@timed("optimization")
 def train_joint(engine, outputs, backtest, policy, candidates, declarations, incumbent,
                 incumbent_variant, publication, sample, promote_as):
     joint, factor = policy.joint_search, policy.common_factor
@@ -246,7 +249,13 @@ def train_joint(engine, outputs, backtest, policy, candidates, declarations, inc
             test(variant, min(local, total - trial.evaluations))
             winner = _best(trial.results, baseline, deployed, policy, grid)
 
+    for i, result in enumerate(trial.results, 1):
+        row = result["audit"]
+        event("optimization.evaluated", level=logging.DEBUG, iteration=i, joint_id=row["joint_id"],
+              loss=row["loss"], eligible=not row["rejections"])
     selected = winner["audit"]
+    event("optimization.selected", joint_id=selected["joint_id"], loss=selected["loss"],
+          evaluations=trial.evaluations)
     active_rows = [r for r in trial.results if r["audit"]["variant"] == selected["variant"]]
     diagnostics = dict(winner["run"].search_diagnostics)
     decision = "challenger" if deployed else "selected"

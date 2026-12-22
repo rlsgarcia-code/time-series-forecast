@@ -2,6 +2,10 @@
 
 ## Em desenvolvimento
 
+- [Investigação de execuções mensais](docs/investigacao_execucao.md) com telemetria estruturada,
+  ranking marginal, fator e busca conjunta, correlações das variações e coerência por trajetória.
+  Inclui exportações JSON/HTML, DataFrames e o Notebook 18.
+
 - Análise fatorial linear de um fator como opção de extração, com variância própria por
   entrada, diagnóstico de ajuste e comparação com PCA e mediana no replay.
 

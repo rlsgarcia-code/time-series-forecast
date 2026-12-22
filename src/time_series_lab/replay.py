@@ -508,7 +508,7 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
             config = replace(source.engine.config, pit_clip=journal[0]["pit_clip"])
             engine = ForecastEngine(repository=scratch, config=config, models=source.engine.models,
                                     detectors=source.engine.detectors)
-            app = MonthlyWorkflow(engine, formulas=source.formulas)
+            app = MonthlyWorkflow(engine, formulas=source.formulas, trace_level=source.trace_level)
             log, decisions, observations = _simulate(app, wid, name, policy, journal, end)
             events.extend(log)
             reviews.extend(decisions)

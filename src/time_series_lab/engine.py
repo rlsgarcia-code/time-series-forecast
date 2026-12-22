@@ -12,6 +12,7 @@ import pandas as pd
 from scipy.stats import norm
 
 from .backtesting import sample_crps
+from .execution_trace import timed
 from .publication import PublicationError, PublicationPolicy
 from .adapters import adapter_for, built_in_adapters, operational_spec, validate_fit
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
@@ -608,6 +609,7 @@ class ForecastEngine:
         )
         return TrainingResult(report, decision, run, record)
 
+    @timed("selection")
     def backtest_expression(
         self,
         outputs: ForecastVariable | Mapping[str, ForecastVariable],
