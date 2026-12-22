@@ -9,6 +9,7 @@ Use `workflow.inspect_execution(workflow_id, base_date="2026-10-31")` para consu
 do corte, inclusive quando nenhuma previsão foi publicada. O [guia de integração](docs/investigacao_execucao.md)
 mostra como ligar os logs, investigar modelos e fator comum, conferir a árvore e exportar JSON e HTML.
 O [Notebook 18](notebooks/18_investigacao_execucao.ipynb) reproduz o fluxo até o primeiro realizado.
+Para automatizar a exportação após cada fechamento, siga o [roteiro para o agente da aplicação consumidora](docs/agente_relatorio_mensal.md).
 
 ## Publicação e replay mensal na versão 0.5.0
 
