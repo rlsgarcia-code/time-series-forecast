@@ -35,6 +35,8 @@ Execute `uv run python examples/replay_common_factor.py` para comparar seis pol�
 O [guia de replay para a aplicação](docs/fator_comum.md#replay-para-a-aplicação-consumidora)
 mostra como medir o ganho por entrada, investigar médias negativas e calcular a
 parcela do orçamento das folhas que melhoraram.
+Use as [instruções para o agente da aplicação consumidora](docs/agente_replay_fator_comum.md)
+para executar o experimento com dados reais e preparar o relatório comparativo.
 
 ## 1. API de alto nível para aplicações
 
