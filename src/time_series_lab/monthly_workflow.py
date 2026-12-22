@@ -572,13 +572,15 @@ class MonthlyWorkflow:
 
     def replay(self, workflow_id, *, policies, start=None, end=None, output=None,
                cumulative_window=(1, 6), fiscal_year_end_month=None, min_calibration=20,
-               evaluation_end=None, calibration_lookback=None, calibration_allow_shrink=False):
+               evaluation_end=None, calibration_lookback=None, calibration_allow_shrink=False,
+               reference=None, budgets=None):
         """Compare policy decisions in isolated databases using the ingestion journal."""
         from .replay import replay
         return replay(self, workflow_id, policies=policies, start=start, end=end, output=output,
                       cumulative_window=cumulative_window, fiscal_year_end_month=fiscal_year_end_month,
                       min_calibration=min_calibration, evaluation_end=evaluation_end,
-                      calibration_lookback=calibration_lookback, calibration_allow_shrink=calibration_allow_shrink)
+                      calibration_lookback=calibration_lookback, calibration_allow_shrink=calibration_allow_shrink,
+                      reference=reference, budgets=budgets)
 
     def get_publication(self, workflow_id):
         """Return the latest decision, including a possible gap at the current cutoff."""
@@ -616,7 +618,7 @@ class MonthlyWorkflow:
         history = {name: self.engine.get_series(sid) for name, sid in state["series"].items()}
         fits, pit_records = {}, {}
         factor_policy = CompositionPolicy(**state["composition_policy"]).common_factor
-        factor = fit_common_factor(history, cutoff, factor_policy) if factor_policy and initial is None else None
+        factor = None
         failed_specs, dependencies, failed_outputs = {}, [], []
         tried, attempted_effective, resolved = set(), set(), {}
         candidate, base_run = None, None
@@ -646,7 +648,7 @@ class MonthlyWorkflow:
                         run = initial
                     else:
                         if factor_policy and factor is None:
-                            factor = fit_common_factor(history, cutoff, factor_policy)
+                            factor = fit_common_factor(history, cutoff, factor_policy, engine=self.engine)
                         run = self._resolve_for_issue(
                             state, outputs, champion, planned, history, fits, pit_records, leaves, factor=factor,
                         )
@@ -862,8 +864,8 @@ class MonthlyWorkflow:
             )
             if not run.causal:
                 raise ValidationError("a seleção inicial precisa ser causal")
-            if (run.common_factor["policy"] if run.common_factor is not None else None) != (
-                    asdict(policy.common_factor) if policy.common_factor is not None else None):
+            selected_factor = CommonFactorPolicy(**run.common_factor["policy"]) if run.common_factor else None
+            if selected_factor != policy.common_factor:
                 raise ValidationError("a seleção inicial usa outra política de fator comum")
             if set(run.selected_model_runs) != set(sources) or set(run.selected_specs) != set(sources):
                 raise ValidationError("a seleção inicial deve conter os modelos de todas as entradas previstas")
@@ -1354,7 +1356,7 @@ class MonthlyWorkflow:
             _validate_selection_config(config, policy)
             policy = replace(policy, coverage_range=None)
             declarations = state.get("input_policies", {}) if input_policies is None else dict(input_policies)
-        review_series = (fit_common_factor(histories, cutoff, policy.common_factor)[0]
+        review_series = (fit_common_factor(histories, cutoff, policy.common_factor, engine=self.engine)[0]
                          if policy.common_factor is not None else histories)
         incumbent = {
             name: operational_spec(self.engine, series, champion.selected_specs[name])
@@ -1378,7 +1380,8 @@ class MonthlyWorkflow:
             ))
 
         with self.repository.transaction():
-            if self._state(workflow_id) != state or any(
+            # The publication contains arrays and dated factor scores.
+            if content_id("workflow", self._state(workflow_id)) != content_id("workflow", state) or any(
                 self.engine.get_series(s.series_id).revision != s.revision for s in histories.values()
             ):
                 raise RepositoryConflictError("o workflow mudou durante a revisão")

@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
+from .backtesting import sample_crps
 from .publication import PublicationError, PublicationPolicy
 from .adapters import adapter_for, built_in_adapters, operational_spec, validate_fit
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
@@ -80,14 +81,6 @@ from .contracts import (
 
 def _candidate_id(spec: ModelSpec) -> str:
     return content_id("candidate", spec)
-
-
-def _sample_crps(distribution, actual: np.ndarray, *, seed: int) -> np.ndarray:
-    first = distribution.sample(384, seed=seed)[:, :len(actual)]
-    second = distribution.sample(384, seed=seed + 1)[:, :len(actual)]
-    return np.mean(np.abs(first - actual[None, :]), axis=0) - 0.5 * np.mean(
-        np.abs(first - second), axis=0
-    )
 
 
 class ForecastEngine:
@@ -433,7 +426,7 @@ class ForecastEngine:
                 standard_deviation = np.sqrt(distribution.variance)
                 alpha = 1 - config.confidence
                 bounds = distribution.quantile([alpha / 2, 1 - alpha / 2])
-                crps = _sample_crps(distribution, actual, seed=seed + 100)
+                crps = sample_crps(distribution, actual, seed=seed + 100)
                 for step in range(len(actual)):
                     rows.append(
                         {

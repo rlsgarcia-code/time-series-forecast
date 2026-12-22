@@ -54,6 +54,22 @@ from .state_space import kalman_filter_local_level
 from .volatility import fit_garch11
 
 
+def balanced_sample(distribution, n_paths, seed):
+    """Reduce integration noise without truncating paths or changing their order in time."""
+    rng = np.random.default_rng(seed)
+    if isinstance(distribution, EmpiricalDistribution):
+        paths = distribution.paths
+        copies, remainder = divmod(n_paths, len(paths))
+        indices = np.concatenate((np.tile(np.arange(len(paths)), copies),
+                                  rng.choice(len(paths), remainder, replace=False)))
+        return paths[rng.permutation(indices)]
+    if isinstance(distribution, GaussianDistribution):
+        half = n_paths // 2
+        draws = distribution.sample(n_paths - half, seed=seed)
+        return np.vstack((draws, 2 * distribution.mean - draws[:half]))
+    return distribution.sample(n_paths, seed=seed)
+
+
 def _validate_horizon_paths(horizon: int, n_paths: int) -> None:
     if horizon < 1 or n_paths < 1:
         raise ValidationError("horizon e n_paths devem ser positivos")

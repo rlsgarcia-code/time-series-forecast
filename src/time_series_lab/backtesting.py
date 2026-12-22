@@ -63,3 +63,11 @@ def select_model(scoreboard: dict[str, dict[str, float]], metric: str = "crps") 
         raise ValueError("scoreboard vazio ou métrica ausente")
     return min(scoreboard, key=lambda name: scoreboard[name][metric])
 
+
+
+def sample_crps(distribution, actual: np.ndarray, *, seed: int) -> np.ndarray:
+    first = distribution.sample(384, seed=seed)[:, :len(actual)]
+    second = distribution.sample(384, seed=seed + 1)[:, :len(actual)]
+    return np.mean(np.abs(first - actual[None, :]), axis=0) - 0.5 * np.mean(
+        np.abs(first - second), axis=0
+    )

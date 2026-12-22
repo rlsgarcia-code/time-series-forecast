@@ -30,6 +30,11 @@ uma entrada ou uma configuração completa. Consulte o [guia de override e rollb
 Para simular entradas correlacionadas em conjunto, declare os nomes em
 [CommonFactorPolicy](docs/fator_comum.md). O Lab ajusta a parte própria de cada
 entrada e recompõe as trajetórias com um fator mensal compartilhado.
+Com `factor_forecast="engine"`, o Lab seleciona a dinâmica de F em cada corte.
+Execute `uv run python examples/replay_common_factor.py` para comparar seis políticas.
+O [guia de replay para a aplicação](docs/fator_comum.md#replay-para-a-aplicação-consumidora)
+mostra como medir o ganho por entrada, investigar médias negativas e calcular a
+parcela do orçamento das folhas que melhoraram.
 
 ## 1. API de alto nível para aplicações
 

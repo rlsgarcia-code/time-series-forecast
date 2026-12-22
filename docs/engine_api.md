@@ -450,6 +450,14 @@ Passe essa política a `engine.backtest_expression(..., policy=...)` ou a
 `workflow.start_workflow(..., composition_policy=...)`. O backtest ajusta o fator
 em cada origem, seleciona os modelos da parte própria e entrega um `CompositionRun`.
 Use `engine.compose(..., model_ref=run)` para simular os níveis e avaliar o grafo.
+O extrator pode ser PCA, mediana ou análise fatorial linear de um fator.
+`factor_forecast="engine"` seleciona o modelo temporal por CRPS H1 em origens internas.
+`workflow.replay(..., reference="local", budgets=orcamentos)` recebe a chave de uma
+política de comparação e um DataFrame opcional de orçamentos por folha e versão.
+`ReplayReport` expõe `input_levels`, `input_comparison`, `factor_performance`,
+`factor_contributions` e `economic_comparison`.
+[Exemplo de integração e interpretação](fator_comum.md#replay-para-a-aplicação-consumidora)
+
 [Parâmetros, diagnóstico da emissão e comparação em replay](fator_comum.md)
 
 ## 9. Monitoramento causal

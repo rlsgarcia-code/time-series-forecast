@@ -2,6 +2,9 @@
 
 ## Em desenvolvimento
 
+- Análise fatorial linear de um fator como opção de extração, com variância própria por
+  entrada, diagnóstico de ajuste e comparação com PCA e mediana no replay.
+
 - Fator comum mensal opcional para entradas nomeadas, com PCA ou mediana, sazonalidade,
   reversão e comparação de políticas em replay. [Guia de uso](docs/fator_comum.md)
 

@@ -76,6 +76,10 @@ class PublicationPolicy:
                         continue
                     item = {scope: name, "horizon": index + 1, "target": forecast.targets[index],
                             "mean": float(mean), "rule": key, "limit": limits.get(key, True)}
+                    parts = forecast.metadata.get("factor_contributions", {}).get(name)
+                    if scope == "input" and parts:
+                        item.update(last=parts["last"], factor=float(parts["factor"][index]),
+                                    own=float(parts["own"][index]))
                     if scope == "input" and marginal_means and name in marginal_means:
                         marginal = float(marginal_means[name][index])
                         item["marginal_mean"] = marginal

@@ -68,7 +68,7 @@ def validate_snapshot(app, state, specs, *, version_id=None):
     training, factor = histories, None
     if composition.common_factor is not None:
         validate_factor_specs(composition.common_factor, {name: (spec,) for name, spec in specs.items()})
-        training, factor = fit_common_factor(histories, cutoff, composition.common_factor)
+        training, factor = fit_common_factor(histories, cutoff, composition.common_factor, engine=engine)
     fits = {}
     for name, series in training.items():
         try:

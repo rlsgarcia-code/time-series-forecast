@@ -17,10 +17,10 @@ import pandas as pd
 from numpy.typing import NDArray
 from scipy.stats import norm
 
-from .adapters import adapter_for, operational_spec
+from .adapters import adapter_for, balanced_sample, operational_spec
 from .composition_selection import central_challengers, central_metrics, forecast_impact
 from .common_factor import (
-    CommonFactorPolicy, factor_paths, fit_common_factor, mark_factor_fit, reconstruct_levels, validate_factor_specs,
+    CommonFactorPolicy, factor_distribution, factor_mean, factor_paths, fit_common_factor, mark_factor_fit, reconstruct_levels, validate_factor_specs,
 )
 from .configured_models import effective_fallback
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
@@ -613,22 +613,6 @@ def _origin_seed(seed, cutoff, stream, name=""):
     return int(content_id("seed", (seed, cutoff, stream, name)).split("_")[-1][:16], 16)
 
 
-def _balanced_sample(distribution, n_paths, seed):
-    """Reduce integration noise without truncating paths or changing their order in time."""
-    rng = np.random.default_rng(seed)
-    if isinstance(distribution, EmpiricalDistribution):
-        paths = distribution.paths
-        copies, remainder = divmod(n_paths, len(paths))
-        indices = np.concatenate((np.tile(np.arange(len(paths)), copies),
-                                  rng.choice(len(paths), remainder, replace=False)))
-        return paths[rng.permutation(indices)]
-    if isinstance(distribution, GaussianDistribution):
-        half = n_paths // 2
-        draws = distribution.sample(n_paths - half, seed=seed)
-        return np.vstack((draws, 2 * distribution.mean - draws[:half]))
-    return distribution.sample(n_paths, seed=seed)
-
-
 def _sample_crps(paths: FloatArray, actual: FloatArray, *, seed: int) -> FloatArray:
     rng = np.random.default_rng(seed)
     paired = paths[rng.permutation(paths.shape[0])]
@@ -998,20 +982,28 @@ def train_expression(
         })
         for specs in (incumbent, fixed_specs, compare_specs):
             validate_factor_specs(factor_policy, {name: (spec,) for name, spec in (specs or {}).items()})
-        training, factor_state = fit_common_factor(histories, calendar[-1], factor_policy)
+        fold_cache = {}
+        training, factor_state = fit_common_factor(
+            histories, calendar[-1], factor_policy, engine=engine, cache=fold_cache,
+        )
         factor_origins = {}
         for origin in origins:
-            prepared, context = fit_common_factor(histories, calendar[origin - 1], factor_policy)
+            prepared, context = fit_common_factor(
+                histories, calendar[origin - 1], factor_policy, engine=engine, cache=fold_cache,
+            )
             origin_states[origin] = {"loadings": tuple(context["loadings"])}
 
             targets = calendar[origin : origin + backtest.horizon]
-            shared = factor_paths(context, targets, policy.n_backtest_paths, backtest.seed) if factor_policy.shared else None
+            temporal = factor_distribution(engine, context, len(targets))
+            shared = factor_paths(
+                context, targets, policy.n_backtest_paths, backtest.seed, distribution=temporal,
+            ) if factor_policy.shared else None
 
-            def for_origin(name, prepared=prepared, context=context, targets=targets, shared=shared):
+            def for_origin(name, prepared=prepared, context=context, targets=targets, shared=shared, temporal=temporal):
                 if name not in context["loadings"]:
                     return None, None, None
                 paths = shared if shared is not None else factor_paths(
-                    context, targets, policy.n_backtest_paths, backtest.seed, name=name,
+                    context, targets, policy.n_backtest_paths, backtest.seed, name=name, distribution=temporal,
                 )
                 return prepared[name], context["loadings"][name], paths
 
@@ -1636,7 +1628,7 @@ def compose_outputs(
         distribution = adapter.forecast(model_run, horizon, seed=stream)
         if marginal_means is not None:
             marginal_means[leaf.name] = distribution.mean
-        raw_paths[leaf.name] = (_balanced_sample(distribution, n_paths, stream + 1) if balanced
+        raw_paths[leaf.name] = (balanced_sample(distribution, n_paths, stream + 1) if balanced
                                 else distribution.sample(n_paths, seed=stream + 1))
         offset = pd.tseries.frequencies.to_offset(series.frequency)
         leaf_targets = pd.date_range(series.cutoff + offset, periods=horizon, freq=series.frequency)
@@ -1652,17 +1644,29 @@ def compose_outputs(
         preserve=factor["loadings"] if factor is not None else (),
     )
     if factor is not None:
-        shared = factor_paths(factor, targets, n_paths, seed, balanced=balanced) if factor["policy"]["shared"] else None
+        temporal = factor_distribution(engine, factor, horizon)
+        shared = factor_paths(
+            factor, targets, n_paths, seed, balanced=balanced, distribution=temporal,
+        ) if factor["policy"]["shared"] else None
+        contributions = {}
         for name, loading in factor["loadings"].items():
-            draws = shared if shared is not None else factor_paths(factor, targets, n_paths, seed, name, balanced=balanced)
-            series = engine.get_series(str(leaves[name].source))
-            joint_paths[name] = reconstruct_levels(joint_paths[name], draws, loading, series.values[-1])
+            draws = shared if shared is not None else factor_paths(
+                factor, targets, n_paths, seed, name, balanced=balanced, distribution=temporal,
+            )
+            last = engine.get_series(str(leaves[name].source)).values[-1]
+            own = joint_paths[name]
+            contributions[name] = {
+                "last": float(last),
+                "factor": np.cumsum(loading * draws.mean(axis=0)),
+                "own": np.cumsum(own.mean(axis=0)),
+            }
+            joint_paths[name] = reconstruct_levels(own, draws, loading, last)
             if marginal_means is not None:
-                central = factor["seasonal"][targets.month.to_numpy() - 1]
-                deviation = factor["factor_values"][-1] - factor["seasonal"][factor["cutoff"].month - 1]
-                central = central + deviation * factor["rho"] ** np.arange(1, horizon + 1)
-                marginal_means[name] = series.values[-1] + np.cumsum(marginal_means[name] + loading * central)
-        metadata = {**(metadata or {}), "common_factor": factor}
+                central = factor_mean(factor, targets, temporal)
+                marginal_means[name] = last + np.cumsum(marginal_means[name] + loading * central)
+        metadata = {**(metadata or {}), "common_factor": factor, "factor_contributions": contributions}
+        if shared is not None:
+            metadata["factor_paths"] = shared
     leaf_paths = materialize_leaves(
         leaves,
         joint_paths,

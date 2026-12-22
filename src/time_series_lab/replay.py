@@ -9,7 +9,8 @@ import pandas as pd
 from .calibration import calibrate_intervals
 from .candidate_policy import CandidatePolicy
 from .composition import CompositionPolicy
-from .common_factor import CommonFactorPolicy
+from .common_factor import CommonFactorPolicy, observed_factor
+from .factor_reports import contribution_rows, economic_comparison, input_comparison
 from .contracts import BacktestConfig, IneligibleModelError, TimeSeries, ValidationError
 from .engine import ForecastEngine
 from .monthly_workflow import KnownVintage, MonthlyWorkflow, _is_month_end
@@ -55,6 +56,11 @@ class ReplayReport:
     summary: pd.DataFrame
     by_horizon: pd.DataFrame
     factor_diagnostics: pd.DataFrame | None = None
+    input_levels: pd.DataFrame | None = None
+    input_comparison: pd.DataFrame | None = None
+    factor_performance: pd.DataFrame | None = None
+    factor_contributions: pd.DataFrame | None = None
+    economic_comparison: pd.DataFrame | None = None
 
     @property
     def by_publication_status(self):
@@ -271,13 +277,15 @@ def _evaluate(draws, actual):
     return metrics
 
 
-def _cells(app, wid, events, observations, trees, output, window, fiscal_end, factor_inputs, factor_rows):
+def _cells(app, wid, events, observations, trees, output, window, fiscal_end, factor_inputs, factor_rows,
+           levels, performance):
     state = app._state(wid)
     for event in events:
         cutoff = event["cutoff"]
         tree = trees[event["hierarchy_id"]]
-        names = [output] if output is not None else [node.output_name for node in tree.nodes]
-        if set(names) - {node.output_name for node in tree.nodes}:
+        names = [node.output_name for node in tree.nodes
+                 if output is None or node.output_name == output or node.kind == "leaf"]
+        if output is not None and output not in names:
             raise ValidationError("saída de replay ausente na hierarquia")
         forecast = None
         targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=24, freq="ME")
@@ -290,6 +298,7 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
             variables = {n: app.engine.variable(n, sid) for n, sid in state["series"].items()}
             variables.update({n: app.engine.variable(n, 0., mode="known") for n in state["known"]})
             graph = app._build_graph(tree, variables)
+        _level_rows(forecast, event, observations, targets, state["series"], levels, performance)
         actuals = {t: app._realized_outputs(graph, forecast, observations[t][1])
                    for t in targets if t in observations}
         spans = [("point", h, h) for h in range(1, 25)]
@@ -301,6 +310,8 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
                 spans.append(("cumulative", 1, remaining))
         for name in names:
             for kind, first, last in spans:
+                if output is not None and name != output and kind != "point":
+                    continue
                 span = targets[first - 1:last]
                 complete = all(t in actuals for t in span)
                 actual = sum(actuals[t][name] for t in span) if complete else np.nan
@@ -311,6 +322,43 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
                        "output": name, "kind": kind, "first_horizon": first, "horizon": last,
                        "target": span[-1], "actual": actual, "publication_status": event["status"],
                        "forecast_id": event["forecast_id"], **_evaluate(draws, actual)}
+
+
+def _level_rows(forecast, event, observations, targets, inputs, levels, performance):
+    metadata = forecast.metadata if forecast else {}
+    factor = metadata.get("common_factor") or {}
+    parts = metadata.get("factor_contributions", {})
+    paths = metadata.get("factor_paths")
+    baseline = metadata.get("attribution_baseline", {})
+    previous = baseline
+    for h, target in enumerate(targets):
+        current = observations.get(target, (None, {}))[1]
+        key = dict(policy=event["policy"], cutoff=event["cutoff"], target=target, horizon=h + 1)
+        for name in inputs:
+            actual = current.get(name, np.nan)
+            draws = forecast.input_paths[name][:, h] if forecast else None
+            contribution = parts.get(name)
+            levels.append({
+                **key, "input": name, "actual": actual, "publication_status": event["status"],
+                "factor_active": contribution is not None, "loading": factor.get("loadings", {}).get(name),
+                "last": baseline.get(name, np.nan),
+                "factor": contribution["factor"][h] if contribution else np.nan,
+                "own": contribution["own"][h] if contribution else np.nan,
+                **_evaluate(draws, actual),
+            })
+        if paths is not None:
+            actual = observed_factor(factor, current, previous)
+            metrics = _evaluate(paths[:, h], actual)
+            zero_error = abs(actual)  # Point forecast zero in frozen standardized units.
+            persistence_error = abs(actual - factor["factor_values"][-1])
+            performance.append({
+                **key, "actual": actual, "model": factor.get("temporal_model", factor["policy"]["factor_forecast"]),
+                "fallback": factor.get("temporal_fallback"), "zero_error": zero_error,
+                "mae_gain_vs_zero": zero_error - abs(metrics["error"]),
+                "persistence_error": persistence_error,
+                "mae_gain_vs_persistence": persistence_error - abs(metrics["error"]), **metrics,
+            })
+        previous = current
 
 
 def _factor_diagnostics(forecast, event, observations, factor_inputs, rows):
@@ -342,7 +390,8 @@ def _factor_diagnostics(forecast, event, observations, factor_inputs, rows):
                 "policy": event["policy"], "cutoff": event["cutoff"], "target": target,
                 "horizon": h + 1, "input": name, "factor_active": name in factor.get("loadings", {}),
                 "loading": factor.get("loadings", {}).get(name), "fallback": factor.get("fallback", {}).get(name),
-                "explained_variance": factor.get("explained_variance"), "rho": factor.get("rho"),
+                "explained_variance": factor.get("explained_variance"),
+                "rho": None if "temporal_fit" in factor else factor.get("rho"),
                 "actual_delta": actual[i],
                 "simulated_rank_median": float(np.median(correlations)) if len(correlations) else np.nan,
                 "simulated_pairs": len(correlations), **_evaluate(draws[:, i], actual[i]),
@@ -398,7 +447,7 @@ def _summaries(publications, cells):
 
 def replay(source, wid, *, policies, start, end, output, cumulative_window, min_calibration,
            fiscal_year_end_month=None, evaluation_end=None, calibration_lookback=None,
-           calibration_allow_shrink=False):
+           calibration_allow_shrink=False, reference=None, budgets=None):
     if (not policies or any(not isinstance(name, str) or not name.strip() or not isinstance(p, ReplayPolicy)
                             for name, p in policies.items()) or len(cumulative_window) != 2
             or not all(type(h) is int for h in cumulative_window)
@@ -407,6 +456,11 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
     if fiscal_year_end_month is not None and (type(fiscal_year_end_month) is not int
                                               or not 1 <= fiscal_year_end_month <= 12):
         raise ValidationError("fim do exercício deve ser um mês entre 1 e 12")
+    if reference is None:
+        reference = next((name for name, policy in policies.items() if policy.disable_common_factor),
+                         next(iter(policies)))
+    if reference not in policies:
+        raise ValidationError("referência de replay desconhecida")
     journal = _journal(source, wid)
     state, batches, trees, _ = journal
     first, last = batches[0]["cutoff"], batches[-1]["cutoff"]
@@ -426,6 +480,7 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
                 raise ValidationError("realizados incompletos no primeiro lote do mês de avaliação")
             future_actuals[target] = (sequence, values)
     events, reviews, cells, factor_rows = [], [], [], []
+    levels, performance = [], []
     initial_composition = CompositionPolicy(**batches[0].get("initial_config", state)["composition_policy"])
     factor_policies = [initial_composition.common_factor] + [
         p.common_factor or (p.composition_policy.common_factor if p.composition_policy else None)
@@ -443,16 +498,32 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
             reviews.extend(decisions)
             editions = {event["cutoff"]: event for event in log}
             cells.extend(_cells(app, wid, editions.values(), observations | future_actuals, trees, output,
-                                cumulative_window, fiscal_year_end_month, factor_inputs, factor_rows))
+                                cumulative_window, fiscal_year_end_month, factor_inputs, factor_rows,
+                                levels, performance))
     events = pd.DataFrame([event for event in events if event["cutoff"] >= start])
     publications = events.drop_duplicates(["policy", "cutoff"], keep="last").reset_index(drop=True)
     reviews = pd.DataFrame([review for review in reviews if review["cutoff"] >= start],
                            columns=["policy", "cutoff", "review_id", "incumbent", "challenger", "decision", "reason"])
-    cells = calibrate_intervals(pd.DataFrame(cells), min_samples=min_calibration,
+    cells = pd.DataFrame(cells)
+    economics = economic_comparison(cells[cells.cutoff >= start], trees, reference, budgets)
+    if output is not None:
+        cells = cells[cells.output == output].reset_index(drop=True)
+    cells = calibrate_intervals(cells, min_samples=min_calibration,
                                 lookback=calibration_lookback, allow_shrink=calibration_allow_shrink)
     cells = cells[cells.cutoff >= start].reset_index(drop=True)
     pair = ["cutoff", "target", "kind", "output", "first_horizon", "horizon"]
     cells["common"] = cells.groupby(pair)["error"].transform("count") == len(policies)
     summary, horizons = _summaries(publications, cells)
     diagnostics = pd.DataFrame([row for row in factor_rows if row["cutoff"] >= start])
-    return ReplayReport(publications, events, reviews, cells, summary, horizons, diagnostics)
+    levels = pd.DataFrame([row for row in levels if row["cutoff"] >= start])
+    performance = pd.DataFrame([row for row in performance if row["cutoff"] >= start], columns=[
+        "policy", "cutoff", "target", "horizon", "actual", "model", "fallback", "zero_error",
+        "mae_gain_vs_zero", "persistence_error", "mae_gain_vs_persistence",
+        "mean", "lower", "upper", "pit", "crps", "error",
+    ])
+    return ReplayReport(
+        publications, events, reviews, cells, summary, horizons, diagnostics,
+        input_levels=levels, input_comparison=input_comparison(levels, reference),
+        factor_performance=performance, factor_contributions=contribution_rows(publications, levels),
+        economic_comparison=economics,
+    )

@@ -49,7 +49,7 @@ def start(engine, histories, *, common=None, n=60):
     return app, forecast
 
 
-@pytest.mark.parametrize("extractor", ["pca", "median"])
+@pytest.mark.parametrize("extractor", ["pca", "median", "factor_analysis"])
 def test_fit_uses_only_the_prefix_and_reconstructs_differences(extractor):
     raw = data()
     source = {n: TimeSeries.from_pandas(n, s, frequency="ME") for n, s in raw.items()}
@@ -73,14 +73,17 @@ def test_fit_uses_only_the_prefix_and_reconstructs_differences(extractor):
     np.testing.assert_array_equal(training["d"].values, raw["d"].values[:52])
 
 
-def test_composition_reopens_and_refits_factor_and_override(tmp_path):
+@pytest.mark.parametrize("extractor", ["pca", "factor_analysis"])
+def test_composition_reopens_and_refits_factor_and_override(tmp_path, extractor):
     raw = data()
-    policy = CommonFactorPolicy(NAMES)
+    policy = CommonFactorPolicy(NAMES, extractor=extractor)
     path = tmp_path / "factor.sqlite"
     with open_engine(path) as engine:
         app, initial = start(engine, raw, common=policy)
         factor = initial.metadata["common_factor"]
         assert factor["policy"]["inputs"] == NAMES and set(factor["loadings"]) == set(NAMES)
+        if extractor == "factor_analysis":
+            assert set(factor["factor_analysis"]["noise_variances"]) == set(NAMES)
         training_run = engine.get_model_run(initial.selected_model_runs["a"])
         assert training_run.diagnostics["common_factor_residual"]
         assert len(training_run.diagnostics["training_values"]) == 59
@@ -148,7 +151,8 @@ def test_late_and_constant_entries_do_not_block_fitting_the_factor():
     np.testing.assert_array_equal(training["c"].values, raw["c"].values)
 
 
-def test_selection_folds_are_invariant_to_later_observations():
+@pytest.mark.parametrize("extractor", ["pca", "factor_analysis"])
+def test_selection_folds_are_invariant_to_later_observations(extractor):
     raw = data()
     cutoff = raw["a"].index[39]
     # Keep the targets scored at this origin unchanged and perturb only subsequent months.
@@ -161,9 +165,190 @@ def test_selection_folds_are_invariant_to_later_observations():
             result = engine.backtest_expression(
                 {"a": leaves["a"], "total": leaves["a"] + leaves["b"] + leaves["c"]},
                 backtest=BacktestConfig(40, horizon=2, step=6),
-                policy=CompositionPolicy(common_factor=CommonFactorPolicy(NAMES),
+                policy=CompositionPolicy(common_factor=CommonFactorPolicy(NAMES, extractor=extractor),
                                          coverage_range=None, store_backtest_rows=True, n_backtest_paths=150),
                 fixed_specs={name: EmpiricalLevelSpec() for name in NAMES},
             )
             rows.append([row for row in result.backtest_rows if row["cutoff"] == cutoff])
     assert rows[0] and rows[0] == rows[1]
+
+
+def test_factor_analysis_estimates_different_noise_variances():
+    raw = data(300)
+    rng = np.random.default_rng(45)
+    raw["c"] += np.cumsum(rng.normal(0., 2., len(raw["c"])))
+    panel = {n: TimeSeries.from_pandas(n, s, frequency="ME") for n, s in raw.items()}
+    cutoff = raw["a"].index[-1]
+    fa = CommonFactorPolicy(NAMES, extractor="factor_analysis")
+    _, context = fit_common_factor(panel, cutoff, fa)
+    diagnostics = context["factor_analysis"]
+    noise = diagnostics["noise_variances"]
+    assert noise["c"] > 4 * max(noise["a"], noise["b"])
+    assert 0 < diagnostics["posterior_variance"] < 1
+    # Compare each estimate with the same independently generated common signal.
+    rng = np.random.default_rng(27)
+    deviation = np.zeros(len(raw["a"]))
+    for i in range(1, len(deviation)):
+        deviation[i] = .65 * deviation[i-1] + rng.normal(0, .5)
+    true_factor = np.sin(2 * np.pi * raw["a"].index.month.to_numpy() / 12) + deviation
+    _, pca = fit_common_factor(panel, cutoff, replace(fa, extractor="pca"))
+    assert np.corrcoef(context["factor_values"], true_factor[1:])[0, 1] > np.corrcoef(
+        pca["factor_values"], true_factor[1:],
+    )[0, 1]
+
+
+def test_factor_analysis_falls_back_when_the_core_has_only_two_entries():
+    raw = data()
+    policy = CommonFactorPolicy(("a", "b"), extractor="factor_analysis")
+    with open_engine(":memory:") as engine:
+        _, forecast = start(engine, raw, common=policy)
+        factor = forecast.metadata["common_factor"]
+        assert not factor["loadings"]
+        assert set(factor["fallback"]) == {"a", "b"}
+        assert all("3 entradas variáveis" in reason for reason in factor["fallback"].values())
+
+
+def test_replay_compares_the_three_extractors_with_the_same_temporal_model():
+    raw = data()
+    policy = CommonFactorPolicy(NAMES, factor_forecast="seasonal_ar1")
+    with open_engine(":memory:") as engine:
+        app, _ = start(engine, raw, common=policy)
+        for i in range(60, 63):
+            app.close_month("demo", raw["a"].index[i], {n: s.iloc[i] for n, s in raw.items()}, {})
+        report = app.replay(
+            "demo", end=raw["a"].index[61], evaluation_end=raw["a"].index[62],
+            policies={method: ReplayPolicy(common_factor=replace(policy, extractor=method))
+                      for method in ("pca", "median", "factor_analysis")},
+            fiscal_year_end_month=12,
+        )
+    assert report.publications.groupby("policy").size().eq(3).all()
+    for row in report.publications.itertuples():
+        assert row.common_factor["policy"]["extractor"] == row.policy
+        assert row.common_factor["policy"]["factor_forecast"] == "seasonal_ar1"
+        assert set(row.common_factor["loadings"]) == set(NAMES)
+    h1 = report.cells.query("horizon == 1 and kind == 'point'")
+    assert h1.common.all()
+    assert h1.groupby("policy").error.count().nunique() == 1
+    assert report.factor_diagnostics.groupby("policy").factor_active.all().all()
+
+
+@pytest.mark.parametrize("extractor", ["pca", "median", "factor_analysis"])
+def test_frozen_projection_reproduces_training_scores_and_ignores_future(extractor):
+    from time_series_lab.common_factor import observed_factor
+
+    raw = data()
+    histories = {name: TimeSeries.from_pandas(name, series) for name, series in raw.items()}
+    policy = CommonFactorPolicy(NAMES, extractor=extractor, factor_forecast="engine")
+    cutoff = raw["a"].index[45]
+    with open_engine(":memory:") as engine:
+        _, state = fit_common_factor(histories, cutoff, policy, engine=engine)
+        future = {name: replace(s, values=np.where(s.timestamps <= cutoff, s.values, s.values * 10))
+                  for name, s in histories.items()}
+        _, again = fit_common_factor(future, cutoff, policy, engine=engine)
+    assert state["temporal_scores"] == again["temporal_scores"]
+    assert len(state["temporal_origins"]) == 12 and max(state["temporal_origins"]) < cutoff
+    assert state["temporal_model"] == min(state["temporal_scores"], key=state["temporal_scores"].get)
+    for date, expected in zip(state["factor_index"], state["factor_values"], strict=True):
+        current = {name: series[date] for name, series in raw.items()}
+        prior = {name: series[date - pd.offsets.MonthEnd()] for name, series in raw.items()}
+        assert observed_factor(state, current, prior) == pytest.approx(expected)
+
+
+def test_engine_temporal_fit_is_reproducible_after_reopen_and_monthly_review(tmp_path):
+    policy = CommonFactorPolicy(NAMES, factor_forecast="engine", factor_candidates=("local_level", "ar1"))
+    raw = data()
+    path = tmp_path / "factor_engine.sqlite"
+    with open_engine(path) as engine:
+        app, forecast = start(engine, raw, common=policy)
+        state = forecast.metadata["common_factor"]
+        assert state["temporal_fit"]["spec"].family == state["temporal_model"]
+        assert set(state["temporal_scores"]) == {"local_level", "ar1"}
+        for name, parts in forecast.metadata["factor_contributions"].items():
+            assert np.allclose(forecast.input_paths[name].mean(axis=0),
+                               parts["last"] + parts["factor"] + parts["own"])
+            assert np.allclose(forecast.metadata["marginal_means"][name], forecast.input_paths[name].mean(axis=0),
+                               atol=.1)
+    with open_engine(path) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        assert app.get_latest_forecast("demo").forecast_id == forecast.forecast_id
+        outputs = app._archived_outputs(app._state("demo"), forecast)
+        repeated = engine.compose(outputs, model_ref=forecast.composition_run_id, horizon=24,
+                                  n_paths=300, seed=7, publication_policy=PublicationPolicy(inputs={"a": {"mean_min": 0}}))
+        np.testing.assert_array_equal(repeated.paths["total"], forecast.paths["total"])
+        app.close_month("demo", raw["a"].index[60], {key: s.iloc[60] for key, s in raw.items()}, {})
+        assert app.get_publication("demo")["common_factor"]["temporal_origins"][-1] == raw["a"].index[59]
+        app.review_models("demo")
+        preview = app.preview_model_override("demo", "a", MedianSpec(9))
+        assert preview["forecast"].metadata["common_factor"]["temporal_model"] in policy.factor_candidates
+
+
+def test_temporal_fallback_and_candidate_contract():
+    raw = data()
+    source = {n: TimeSeries.from_pandas(n, s) for n, s in raw.items()}
+    with pytest.raises(ValidationError, match="candidatos"):
+        CommonFactorPolicy(NAMES, factor_forecast="engine", factor_candidates=("unknown",))
+    with open_engine(":memory:") as engine:
+        _, state = fit_common_factor(source, raw["a"].index[25],
+                                     CommonFactorPolicy(NAMES, factor_forecast="engine"), engine=engine)
+    assert state["temporal_model"] == "seasonal_ar1"
+    assert "quatro" in state["temporal_fallback"]
+
+
+def test_replay_input_levels_economic_vintages_and_rejected_contributions():
+    raw = data()
+    dates = raw["a"].index
+    # Force negative levels while retaining the same standardized differences.
+    raw["a"] -= 500
+    policy = CommonFactorPolicy(NAMES, factor_forecast="engine")
+    banned = PublicationPolicy(inputs={"a": {"mean_min": 0}}, max_candidate_attempts=1)
+    budgets = pd.DataFrame([
+        {"output": "left", "target": dates[60], "as_of": dates[59], "value": 90.},
+        {"output": "right", "target": dates[60], "as_of": dates[59], "value": 10.},
+        {"output": "right", "target": dates[60], "as_of": dates[60], "value": 910.},
+    ])
+    with open_engine(":memory:") as engine:
+        app, _ = start(engine, raw)
+        for i in (60, 61, 62):
+            app.close_month("demo", dates[i], {name: series.iloc[i] for name, series in raw.items()}, {})
+        before = engine.repository._connection.total_changes
+        report = app.replay(
+            "demo", policies={"local": ReplayPolicy(disable_common_factor=True),
+                              "engine": ReplayPolicy(common_factor=policy),
+                              "blocked": ReplayPolicy(common_factor=policy, publication_policy=banned)},
+            reference="local", end=dates[61], evaluation_end=dates[62], output="total", budgets=budgets,
+        )
+        assert before == engine.repository._connection.total_changes
+    assert set(report.cells.output) == {"total"}
+    comparison = report.input_comparison.query("horizon == 1 and input == 'a'").set_index("policy")
+    assert comparison.loc["engine", "n"] == 3
+    assert comparison.loc["blocked", "issued"] == 0 and comparison.loc["blocked", "n"] == 0
+    rows = report.input_levels.query("horizon == 1 and policy == 'engine' and input == 'a'")
+    assert comparison.loc["engine", "mae"] == pytest.approx(rows.error.abs().mean())
+    np.testing.assert_allclose(rows.actual, raw["a"].iloc[60:63])
+    assert report.factor_performance.query("horizon == 1").actual.notna().all()
+    assert report.factor_performance.query("horizon == 24").actual.isna().all()
+    rejected = report.factor_contributions.query("status == 'rejected'")
+    assert rejected.shape[0] == 3 * 24 and (rejected["mean"] < 0).all()
+    np.testing.assert_allclose(rejected["mean"], rejected["last"] + rejected.factor + rejected.own)
+    econ = report.economic_comparison.query("policy == 'engine' and horizon == 1")
+    assert econ.iloc[0].total_budget == 100.
+    assert econ.iloc[0].budget_share_improved in {0., .1, .9, 1.}
+    assert econ.iloc[1:].budget_share_improved.isna().all()
+    np.testing.assert_allclose(econ.net_error, report.cells.query(
+        "policy == 'engine' and kind == 'point' and horizon == 1").error)
+
+
+def test_six_policy_replay_has_comparable_published_inputs_and_factor_scores():
+    from examples.replay_common_factor import synthetic_replay
+
+    result = synthetic_replay()
+    assert set(result.summary.policy) == {
+        "local", "pca_seasonal", "pca_ar1", "median_ar1", "fa_ar1", "pca_engine",
+    }
+    assert result.summary.n_h1.eq(8).all()
+    scores = result.factor_performance.query("policy == 'pca_engine' and horizon == 1")
+    assert scores.actual.notna().sum() == 8
+    np.testing.assert_allclose(scores.mae_gain_vs_persistence, scores.persistence_error - scores.error.abs())
+    assert result.input_comparison.query("horizon == 1").n.eq(8).all()
+    assert result.input_comparison.query("horizon == 24").gain.isna().all()
+    assert result.economic_comparison.query("horizon == 1 and paired == 2").total_budget.eq(100.).all()
