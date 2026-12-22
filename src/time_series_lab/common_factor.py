@@ -1,6 +1,7 @@
 """One shared monthly factor for named forecast inputs."""
 
 from dataclasses import asdict, dataclass, replace
+from collections.abc import Mapping
 
 import numpy as np
 import pandas as pd
@@ -12,6 +13,7 @@ from .contracts import (
     MedianSpec, ModelRun, TimeSeries, ValidationError, content_id,
 )
 from .selection_config import ConfiguredSpec
+from .factor_search import FactorSearchPolicy, select_direction
 
 
 _FACTOR_MODELS = {
@@ -31,6 +33,11 @@ class CommonFactorPolicy:
     seasonal_shrinkage: float = 2.0
     shared: bool = True
     factor_candidates: tuple[str, ...] = _DEFAULT_CANDIDATES
+    log_inputs: tuple[str, ...] = ()
+    level_inputs: tuple[str, ...] = ()
+    search: FactorSearchPolicy | None = None
+    # Resolved settings for a jointly selected model. OLS is refitted at every origin.
+    variant: Mapping | None = None
 
     def __post_init__(self):
         if isinstance(self.inputs, str):
@@ -51,6 +58,32 @@ class CommonFactorPolicy:
             raise ValidationError("candidatos temporais do fator inválidos")
         object.__setattr__(self, "factor_candidates", tuple(sorted(self.factor_candidates)))
         object.__setattr__(self, "inputs", tuple(sorted(inputs)))
+        for key in ("log_inputs", "level_inputs"):
+            names = getattr(self, key)
+            if (not isinstance(names, (tuple, list)) or not all(isinstance(n, str) for n in names)
+                    or len(set(names)) != len(names) or not set(names) <= set(inputs)):
+                raise ValidationError(f"{key} exige um subconjunto das entradas do fator")
+            object.__setattr__(self, key, tuple(sorted(names)))
+        if self.variant is not None:
+            choice = self.variant
+            if (not isinstance(choice, Mapping) or set(choice) != {"model", "rotation", "multipliers"}
+                    or not isinstance(choice["model"], str) or choice["model"] not in _SUPPORTED
+                    or self.search is not None or self.extractor != "pca"
+                    or not isinstance(choice["rotation"], (list, tuple)) or len(choice["rotation"]) != 2
+                    or not isinstance(choice["multipliers"], Mapping)
+                    or not set(choice["multipliers"]) <= set(inputs)
+                    or not all(isinstance(x, (int, float)) and -1 <= x <= 1 for x in choice["rotation"])
+                    or not all(isinstance(x, (int, float)) and 0 <= x <= 2 for x in choice["multipliers"].values())):
+                raise ValidationError("configuração conjunta do fator inválida")
+            object.__setattr__(self, "variant", dict(choice, rotation=tuple(choice["rotation"]),
+                                                     multipliers=dict(choice["multipliers"])))
+        if isinstance(self.search, Mapping):
+            object.__setattr__(self, "search", FactorSearchPolicy(**self.search))
+        if self.search is not None and (
+            not isinstance(self.search, FactorSearchPolicy) or self.extractor != "pca"
+            or not set(self.search.input_weights) <= set(inputs)
+        ):
+            raise ValidationError("busca exige PCA e pesos das entradas do fator")
 
 
 def validate_factor_specs(policy, specs):
@@ -154,8 +187,30 @@ def _linear_factor_scores(panel):
     }
 
 
-def fit_common_factor(histories, cutoff, policy, *, engine=None, cache=None):
+def fit_common_factor(histories, cutoff, policy, *, engine=None, cache=None, rotation=(0., 0.), multipliers=None):
     """Fit the factor on a prefix and return the training series for its own component."""
+    if policy.variant is not None:
+        variant = policy.variant
+        fixed = replace(policy, variant=None, factor_forecast="seasonal_ar1")
+        key = ("basis", cutoff, tuple(variant["rotation"]), tuple(sorted(variant["multipliers"].items())))
+        if cache is None or key not in cache:
+            training, state = fit_common_factor(histories, cutoff, fixed, engine=engine,
+                                                rotation=variant["rotation"], multipliers=variant["multipliers"])
+            if cache is not None:
+                cache[key] = training, state
+        else:
+            training, state = cache[key]
+        state = dict(state, policy=asdict(policy), variant=variant)
+        if state["loadings"]:
+            family = variant["model"]
+            if family != "seasonal_ar1":
+                if engine is None or family not in engine.models.families:
+                    raise IneligibleModelError(f"adaptador temporal indisponível: {family}")
+                fit = _temporal_fit(engine, state, family)
+                adapter_for(engine.models, fit.spec).forecast(fit, 24, seed=0)
+                state["temporal_fit"] = {k: v for k, v in vars(fit).items() if k != "created_at"}
+            state["temporal_model"] = family
+        return training, state
     if not set(policy.inputs) <= histories.keys():
         raise ValidationError("o fator comum aceita apenas nomes de entradas forecast existentes")
     offsets = [pd.tseries.frequencies.to_offset(histories[name].frequency) for name in policy.inputs]
@@ -174,15 +229,24 @@ def fit_common_factor(histories, cutoff, policy, *, engine=None, cache=None):
             state["fallback"][name] = "sem histórico"
             continue
         series = prefixes[name]
-        delta = np.diff(series.values)
+        if name in policy.log_inputs:
+            if np.any(series.values <= 0):
+                raise ValidationError(f"{name}: diferenças logarítmicas exigem histórico estritamente positivo")
+            delta = np.diff(np.log(series.values))
+        else:
+            delta = np.diff(series.values)
         if len(delta) < policy.min_overlap or np.std(delta) <= 1e-12:
             state["fallback"][name] = "poucas diferenças ou variação insuficiente"
             continue
         changes[name] = pd.Series(delta, index=series.timestamps[1:])
     if len(changes) < 2:
+        if policy.search is not None:
+            state["search"] = {"fallback": "menos de duas entradas elegíveis"}
         state["fallback"].update({name: "menos de duas entradas elegíveis" for name in changes})
         return prefixes, state
 
+    if policy.search is not None:
+        return select_direction(histories, cutoff, policy, engine, cache if cache is not None else {})
     panel = pd.DataFrame(changes).sort_index()
     if policy.extractor in {"pca", "factor_analysis"}:
         core = panel.dropna()
@@ -207,8 +271,22 @@ def fit_common_factor(histories, cutoff, policy, *, engine=None, cache=None):
             state["pca_core"] = tuple(core.columns)
             _, singular, vectors = np.linalg.svd(standardized.to_numpy(), full_matrices=False)
             weights = vectors[0] * (-1 if vectors[0].sum() < 0 else 1)
+            state["rotation"] = rotation
+            state["spectrum"] = tuple(map(float, singular[:4]))
+            for axis, coordinate in enumerate(rotation, 1):
+                if not coordinate:
+                    continue
+                if (axis >= len(singular) or singular[axis] <= 1e-8 * singular[0]
+                        or any(abs(singular[axis] - singular[j]) <= 1e-6 * singular[0]
+                               for j in (axis - 1, axis + 1) if j < len(singular))):
+                    raise IneligibleModelError(f"PC{axis + 1} ausente ou ambíguo")
+                direction = vectors[axis]
+                sign = -1 if direction[np.argmax(np.abs(direction))] < 0 else 1
+                weights = weights + coordinate * sign * direction
+            if any(rotation):
+                weights /= np.linalg.norm(weights)
             factor = standardized @ weights
-            state["explained_variance"] = float(singular[0]**2 / (singular @ singular))
+            state["explained_variance"] = float(factor @ factor / (singular @ singular))
         else:
             try:
                 factor, state["factor_analysis"] = _linear_factor_scores(standardized)
@@ -252,10 +330,23 @@ def fit_common_factor(histories, cutoff, policy, *, engine=None, cache=None):
             state["fallback"][name] = "fator sem variação no trecho da entrada"
             continue
         loading = float((x @ (pair.delta.to_numpy() - pair.delta.mean())) / (x @ x))
+        if name in policy.level_inputs:
+            state["fallback"][name] = "previsão direta em nível"
+            continue
+        state.setdefault("ols_loadings", {})[name] = loading
+        loading *= (multipliers or {}).get(name, 1.)
         own = pair.delta.to_numpy() - loading * pair.factor.to_numpy()
         state["loadings"][name] = loading
         state.setdefault("overlap", {})[name] = len(pair)
         prefixes[name] = replace(prefixes[name], timestamps=pair.index, values=own)
+    if multipliers is not None:
+        correlations = {}
+        for name in state["loadings"]:
+            own = prefixes[name].values
+            observed = state["factor_values"][-len(own):]
+            correlations[name] = (float(np.corrcoef(own, observed)[0, 1])
+                                  if np.std(own) > 1e-12 else None)
+        state["own_factor_correlations"] = correlations
     if state["loadings"] and policy.factor_forecast == "engine":
         _select_temporal(engine, histories, state, policy, cache if cache is not None else {})
     return prefixes, state
@@ -269,7 +360,12 @@ def observed_factor(state, current, previous):
     for name, center in projection["center"].items():
         if name not in current or name not in previous:
             return np.nan
-        z = (current[name] - previous[name] - center) / projection["scale"][name]
+        change = current[name] - previous[name]
+        if name in state["policy"].get("log_inputs", ()):
+            if min(current[name], previous[name]) <= 0:
+                return np.nan
+            change = np.log(current[name]) - np.log(previous[name])
+        z = (change - center) / projection["scale"][name]
         scores.append(z if weights is None else z * weights[name])
     raw = np.median(scores) if weights is None else sum(scores)
     return float((raw - projection["offset"]) / projection["std"])
@@ -283,9 +379,10 @@ def _temporal_fit(engine, state, family):
     return engine._make_run(series, spec)
 
 
-def _factor_fold(engine, histories, policy, cutoff, target):
+def _factor_fold(engine, histories, policy, cutoff, target, rotation):
     # Refit even the standardization and the PCA basis inside the nested backtest.
-    _, past = fit_common_factor(histories, cutoff, replace(policy, factor_forecast="seasonal_ar1"))
+    _, past = fit_common_factor(histories, cutoff, replace(policy, factor_forecast="seasonal_ar1", level_inputs=()),
+                                rotation=rotation)
     if not past["loadings"]:
         return None
     current, previous = {}, {}
@@ -322,10 +419,15 @@ def _select_temporal(engine, histories, state, policy, cache):
     folds = []
     recent = dates[-13:]
     for cutoff, target in zip(recent[:-1], recent[1:], strict=True):
-        if cutoff not in cache:
-            cache[cutoff] = _factor_fold(engine, histories, policy, cutoff, target)
-        if cache[cutoff] is not None:
-            folds.append(cache[cutoff])
+        rotation = state.get("rotation", (0., 0.))
+        key = ("temporal", cutoff, target, rotation)
+        if key not in cache:
+            try:
+                cache[key] = _factor_fold(engine, histories, policy, cutoff, target, rotation)
+            except IneligibleModelError:
+                cache[key] = None
+        if cache[key] is not None:
+            folds.append(cache[key])
     scores, fits = {}, {}
     rejected = [{"cutoff": date, "family": family, "reason": reason}
                 for date, _, failures in folds for family, reason in failures.items()]
@@ -406,5 +508,12 @@ def factor_paths(state, targets, n_paths, seed, name=None, balanced=False, distr
     return result
 
 
-def reconstruct_levels(own, factor, loading, last):
-    return last + np.cumsum(own + loading * factor, axis=1)
+def reconstruct_levels(own, factor, loading, last, *, logarithmic=False):
+    changes = np.cumsum(own + loading * factor, axis=1)
+    if not logarithmic:
+        return last + changes
+    with np.errstate(over="ignore", under="ignore"):
+        levels = np.exp(np.log(last) + changes)
+    if not np.all(np.isfinite(levels) & (levels > 0)):
+        raise IneligibleModelError("reconstrução logarítmica fora da faixa numérica positiva")
+    return levels

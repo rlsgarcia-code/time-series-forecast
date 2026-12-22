@@ -23,7 +23,7 @@ from .common_factor import (
     CommonFactorPolicy, factor_distribution, factor_mean, factor_paths, fit_common_factor, mark_factor_fit, reconstruct_levels, validate_factor_specs,
 )
 from .configured_models import effective_fallback
-from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
+from .selection_config import JointSearchPolicy, ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .candidate_policy import CandidatePolicy
 from .contracts import (
     BacktestConfig,
@@ -221,12 +221,20 @@ class CompositionPolicy:
     store_backtest_rows: bool = False
     max_dependency_errors: int | None = None
     common_factor: CommonFactorPolicy | None = None
+    joint_search: JointSearchPolicy | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.common_factor, Mapping):
             object.__setattr__(self, "common_factor", CommonFactorPolicy(**self.common_factor))
         if self.common_factor is not None and not isinstance(self.common_factor, CommonFactorPolicy):
             raise ValidationError("common_factor exige CommonFactorPolicy")
+        if isinstance(self.joint_search, Mapping):
+            object.__setattr__(self, "joint_search", JointSearchPolicy(**self.joint_search))
+        if self.joint_search is not None and (
+            not isinstance(self.joint_search, JointSearchPolicy) or self.common_factor is None
+            or self.common_factor.extractor != "pca" or self.common_factor.variant is not None
+        ):
+            raise ValidationError("a busca conjunta exige um fator PCA sem configuração fixa")
         if self.preselect_top_k < 1 or self.max_combinations < 1:
             raise ValidationError("limites de pré-seleção/composição devem ser positivos")
         if self.dependency not in {"residual_copula", "independent"}:
@@ -752,7 +760,7 @@ def _univariate_records(
         )
         factor = None
         if factor_origins is not None:
-            prepared, loading, factor = factor_origins[origin](name)
+            prepared, loading, factor, logarithmic = factor_origins[origin](name)
             if factor is not None:
                 train = prepared
         forecasts = {}
@@ -800,7 +808,14 @@ def _univariate_records(
                 continue
             paths = distribution.sample(n_paths, seed=seed + 1)[:, :observed]
             if factor is not None:
-                paths = reconstruct_levels(paths, factor, loading, series.values[end - 1])
+                try:
+                    paths = reconstruct_levels(paths, factor, loading, series.values[end - 1],
+                                               logarithmic=logarithmic)
+                except IneligibleModelError as exc:
+                    rejections.append({"input": name, "origin": origin, "cutoff": cutoff,
+                                       "family": spec.family, "candidate_id": candidate_id,
+                                       "reason": str(exc), "fallback": None})
+                    continue
                 distribution = EmpiricalDistribution(paths)
                 horizon_for_cdf = observed
             else:
@@ -914,6 +929,7 @@ def train_expression(
     input_policies: Mapping[str, InputCandidatePolicy] | None = None,
     objective: MonthlySelectionObjective | None = None,
     compare_specs: Mapping[str, ModelSpec] | None = None,
+    publication_policy=None, incumbent_variant=None, publication_sample=None, _trial=None,
 ) -> CompositionRun:
     outputs = normalize_outputs(outputs_input)
     leaves = collect_leaves(outputs)
@@ -923,6 +939,14 @@ def train_expression(
         raise ValidationError("backtest composto exige ao menos uma variável forecast")
     policy = policy or CompositionPolicy()
     candidate_policy = candidate_policy or CandidatePolicy()
+    if policy.joint_search is not None:
+        from .joint_search import train_joint
+        if fixed_specs is not None or evaluation_start is not None or compare_specs is not None:
+            raise ValidationError("avaliação fixa exige a configuração resolvida da busca conjunta")
+        if objective is not None and objective != policy.joint_search.objective:
+            raise ValidationError("objetivo mensal difere da busca conjunta")
+        return train_joint(engine, outputs, backtest, policy, candidate_policy, input_policies,
+                           incumbent, incumbent_variant, publication_policy, publication_sample, promote_as)
     noncausal_known = [
         item.name
         for item in leaves.values()
@@ -982,7 +1006,7 @@ def train_expression(
         })
         for specs in (incumbent, fixed_specs, compare_specs):
             validate_factor_specs(factor_policy, {name: (spec,) for name, spec in (specs or {}).items()})
-        fold_cache = {}
+        fold_cache = _trial.prefix_cache if _trial is not None else {}
         training, factor_state = fit_common_factor(
             histories, calendar[-1], factor_policy, engine=engine, cache=fold_cache,
         )
@@ -1001,11 +1025,11 @@ def train_expression(
 
             def for_origin(name, prepared=prepared, context=context, targets=targets, shared=shared, temporal=temporal):
                 if name not in context["loadings"]:
-                    return None, None, None
+                    return None, None, None, False
                 paths = shared if shared is not None else factor_paths(
                     context, targets, policy.n_backtest_paths, backtest.seed, name=name, distribution=temporal,
                 )
-                return prepared[name], context["loadings"][name], paths
+                return prepared[name], context["loadings"][name], paths, name in factor_policy.log_inputs
 
             factor_origins[origin] = for_origin
 
@@ -1023,7 +1047,7 @@ def train_expression(
         initial = TimeSeries(series.series_id, series.timestamps[:end], series.values[:end],
                              series.frequency, series.metadata, series.revision)
         if factor_origins is not None and leaf_origins:
-            own, _, _ = factor_origins[leaf_origins[0]](leaf.name)
+            own, _, _, _ = factor_origins[leaf_origins[0]](leaf.name)
             initial = own if own is not None else initial
         fit_series = training[leaf.name]
         if fixed_specs is not None:
@@ -1295,6 +1319,13 @@ def train_expression(
         eligible_scores = [
             item for item in combination_scores if low <= item["aggregate_coverage"] <= high
         ]
+    if _trial is not None:
+        return _trial.evaluate(
+            scores=combination_scores, specs=specifications_by_id, rows=backtest_rows,
+            reference=dict(zip(names, reference, strict=True)), factor=factor_state,
+            records=records, training=training, fits=operational_fits, rejections=rejections,
+            details={**search_diagnostics, **search_details}, combinations=len(combinations),
+        )
     if not eligible_scores and combination_scores and objective is None:
         raise ValidationError("nenhuma combinação passou o guardrail de cobertura")
     if not eligible_scores and compare_specs is not None:
@@ -1418,6 +1449,16 @@ def train_expression(
             raise ValidationError("repositório não suporta aliases de composição")
         engine.repository.set_composition_alias(promote_as, run.composition_run_id)
     return run
+
+
+def operational_policy(state):
+    """Apply the approved factor rule without repeating selection on monthly refits."""
+    policy = CompositionPolicy(**state["composition_policy"])
+    variant = state.get("factor_variant")
+    if variant is None:
+        return policy
+    factor = replace(policy.common_factor, search=None, variant=variant)
+    return replace(policy, joint_search=None, common_factor=factor)
 
 
 def _admit_operational_specs(engine, series, specs, declared, backtest, name, origin, rejections):
@@ -1655,6 +1696,21 @@ def compose_outputs(
             )
             last = engine.get_series(str(leaves[name].source)).values[-1]
             own = joint_paths[name]
+            if name in factor["policy"].get("log_inputs", ()):
+                levels = reconstruct_levels(own, draws, loading, last, logarithmic=True)
+                joint_paths[name] = levels
+                # Split the level change along the straight line in log space.
+                # expm1(x)/x tends to 1 at zero, even for cancelling effects.
+                common_change = np.cumsum(loading * draws, axis=1)
+                change = np.cumsum(own + loading * draws, axis=1)
+                slope = np.divide(levels - last, change, out=np.full_like(change, last),
+                                  where=np.abs(change) > 1e-10)
+                effect = (slope * common_change).mean(axis=0)
+                contributions[name] = {"last": float(last), "factor": effect,
+                                       "own": (levels - last).mean(axis=0) - effect}
+                if marginal_means is not None:
+                    marginal_means.pop(name, None)
+                continue
             contributions[name] = {
                 "last": float(last),
                 "factor": np.cumsum(loading * draws.mean(axis=0)),

@@ -1,5 +1,7 @@
 # Plano de implementação · Fator comum ajustado pelo erro de previsão
 
+**Implementado até P3.** O [guia de recuperação e ajuste](ajuste_fator_comum.md) cobre a seleção em etapas. O [guia da seleção conjunta](selecao_conjunta.md) mostra a API executável para comparar configurações completas pelo erro da saída, acumulado e CRPS. O plano abaixo é histórico. Continuam em aberto os pesos financeiros versionados dentro da seleção e a verificação integral de publicação em cada origem interna com horizonte parcialmente observado.
+
 **Estado** — Proposta de evolução do Lab. A API nova abaixo é um desenho para implementação. A referência é o checkout local de `279608b` com as mudanças locais de análise fatorial linear. Os 35 testes existentes de fator, publicação/replay, seleção mensal e configuração de modelos passaram nessa base.
 
 ## Decisão a tomar com o replay

@@ -27,6 +27,7 @@ class PublicationPolicy:
     max_relative_crps: float = 1.25
     balanced: bool = True
     max_local_candidates: int = 0
+    allow_factor_level_fallback: bool = True
 
     def __post_init__(self):
         for scope in ("inputs", "outputs"):
@@ -47,7 +48,8 @@ class PublicationPolicy:
                 or type(self.min_origins) is not int or self.min_origins < 1
                 or not 0 <= self.min_coverage <= 1 or not np.isfinite(self.max_relative_crps)
                 or self.max_relative_crps < 1 or type(self.balanced) is not bool
-                or type(self.allow_qualified_alternatives) is not bool):
+                or type(self.allow_qualified_alternatives) is not bool
+                or type(self.allow_factor_level_fallback) is not bool):
             raise ValidationError("orçamento ou qualificação de publicação inválidos")
 
     def validate_names(self, inputs, outputs):

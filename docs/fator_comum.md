@@ -6,6 +6,9 @@ chaves passadas em `histories` ao iniciar o workflow ou os nomes das variáveis
 `forecast` no grafo. O conjunto pode atravessar a hierarquia. As fórmulas
 recebem as trajetórias dos níveis nas unidades originais.
 
+Consulte [médias negativas, recuperação e PCA ajustável](ajuste_fator_comum.md)
+para escolher a escala por entrada e comparar sensibilidades no replay.
+
 ## Configurar o motor
 
 Neste exemplo, `workflow` é um `MonthlyWorkflow` existente em memória, aberto
@@ -47,6 +50,9 @@ O `CompositionRun` resultante carrega os parâmetros necessários para
 | `extractor` | `"pca"` | Use `"pca"` para o primeiro componente, `"median"` para a mediana mensal ou `"factor_analysis"` para análise fatorial linear de um fator. |
 | `factor_forecast` | `"seasonal_ar1"` | Estima o padrão mensal e a persistência do desvio. Use `"seasonal"` para manter apenas o padrão mensal ou `"engine"` para selecionar por CRPS. |
 | `factor_candidates` | `("ar1", "local_level", "empirical_level", "seasonal_ar1")` | Grade temporal quando `factor_forecast="engine"`. |
+| `log_inputs` | `()` | Diferenças logarítmicas para entradas estritamente positivas. |
+| `level_inputs` | `()` | Mantém as entradas na extração e prevê seus níveis diretamente. |
+| `search` | `None` | `FactorSearchPolicy` ajusta direção e sensibilidades do PCA em origens internas. |
 | `min_overlap` | `24` | Número mínimo de diferenças mensais usadas para estimar o fator e o coeficiente de cada entrada. |
 | `seasonal_shrinkage` | `2.0` | Penalidade positiva que aproxima o efeito de cada mês da média global. |
 | `shared` | `True` | Usa a mesma trajetória do fator nas entradas participantes. `False` sorteia uma trajetória por entrada para comparação no replay. |

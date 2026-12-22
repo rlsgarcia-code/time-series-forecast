@@ -4,12 +4,12 @@ from dataclasses import replace
 
 from .adapters import adapter_for
 from .composition import (
-    CompositionPolicy, _forecast_histories, _origin_seed, _pit_frame, _spec_id,
-    _univariate_records, estimate_dependency, train_expression,
+    operational_policy, _aggregate_univariate, _forecast_histories, _origin_seed, _pit_frame, _spec_id,
+    _univariate_records, collect_leaves, estimate_dependency, train_expression,
 )
 from .common_factor import mark_factor_fit
 from .configured_models import effective_fallback
-from .contracts import BacktestConfig, IneligibleModelError, content_id
+from .contracts import BacktestConfig, EmpiricalLevelSpec, IneligibleModelError, LocalLevelSpec, content_id
 from .selection_config import ConfiguredSpec
 
 
@@ -147,7 +147,7 @@ def local_substitutes(engine, history, base, declarations, candidate_policy, alt
 
 def qualify_local(engine, outputs, state, effective, reference, root, publication):
     config = BacktestConfig(**state["backtest"])
-    policy = replace(CompositionPolicy(**state["composition_policy"]), coverage_range=None)
+    policy = replace(operational_policy(state), coverage_range=None)
     # This run provides validation evidence. The operational refit supplies current models and PITs.
     scored = train_expression(engine, outputs, backtest=config, fixed_specs=effective,
                               compare_specs=reference, policy=policy, candidate_policy=None, promote_as=None)
@@ -164,3 +164,70 @@ def qualify_local(engine, outputs, state, effective, reference, root, publicatio
                                and metrics["coverage"] >= publication.min_coverage
                                and result["crps"] <= publication.max_relative_crps * result["reference_crps"])
     return result
+
+
+def qualify_factor_levels(engine, outputs, state, reference, names, root, publication):
+    """Refit just the offending inputs on levels. Keep their observations in the PCA panel."""
+    config = BacktestConfig(**state["backtest"])
+    policy = replace(operational_policy(state), coverage_range=None,
+                     store_backtest_rows=True)
+    factor = policy.common_factor
+    direct = replace(factor, level_inputs=tuple(set(factor.level_inputs).union(names)))
+    calendar, histories = _forecast_histories(
+        engine, [leaf for leaf in collect_leaves(outputs).values() if leaf.mode == "forecast"],
+    )
+    origins = range(config.initial_train_size, len(calendar), config.step)
+    effective = dict(reference)
+    for name in names:
+        declaration = state.get("input_policies", {}).get(name)
+        candidates = declaration.specifications() if declaration else (
+            reference[name], LocalLevelSpec(), EmpiricalLevelSpec(),
+        )
+        candidates = tuple(dict.fromkeys(s for s in candidates if s.family in engine.models.families))
+        records, _ = _univariate_records(
+            engine, histories[name], candidates, config, calendar=calendar, origins=origins,
+            n_paths=policy.n_backtest_paths, rejections=[], name=name,
+            validate_full_horizon=True, allow_fallback=False,
+        )
+        ranked = []
+        for spec in candidates:
+            rows = records.get(_spec_id(spec), ())
+            if len(rows) < publication.min_origins:
+                continue
+            try:
+                fit = engine._make_run(histories[name], spec)
+                dist = adapter_for(engine.models, spec).forecast(fit, 24, seed=state["seed"])
+            except IneligibleModelError:
+                continue
+            rule = publication.inputs[name]
+            if ((dist.mean < rule.get("mean_min", -float("inf"))).any()
+                    or (dist.mean > rule.get("mean_max", float("inf"))).any()):
+                continue
+            ranked.append((_aggregate_univariate(rows)["crps"], _spec_id(spec), spec))
+        if not ranked:
+            raise IneligibleModelError(f"{name}: sem modelo em nível com evidência e média admissível")
+        effective[name] = min(ranked)[2]
+
+    def score(specs, decomposition):
+        run = train_expression(engine, outputs, backtest=config, fixed_specs=specs, compare_specs=specs,
+                               policy=replace(policy, common_factor=decomposition),
+                               candidate_policy=None, promote_as=None)
+        if not run.causal or run.rejections or not run.metrics or len(run.scores) != 1:
+            raise IneligibleModelError("comparação em nível exige ajustes causais sem substituições")
+        cells = {(r["output"], r["origin"], r["target"]) for r in run.backtest_rows if r["kind"] == "point"}
+        return run, cells
+
+    baseline, control_cells = score(reference, factor)
+    run, cells = score(effective, direct)
+    if cells != control_cells:
+        raise IneligibleModelError("pares de origem e alvo diferentes na comparação em nível")
+    metrics = run.scores[0]["by_output"].get(root)
+    n = metrics["by_horizon"][1]["n"] if metrics else 0
+    crps, control = run.metrics["normalized_crps"], baseline.metrics["normalized_crps"]
+    return run, {
+        "comparison_run_id": run.composition_run_id, "reference_run_id": baseline.composition_run_id,
+        "origins_h1": n, "paired_cells": len(cells), "coverage": metrics["coverage"] if metrics else None,
+        "crps": crps, "reference_crps": control,
+        "qualified": bool(metrics and n >= publication.min_origins and metrics["coverage"] >= publication.min_coverage
+                          and crps <= publication.max_relative_crps * control),
+    }

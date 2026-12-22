@@ -90,3 +90,27 @@ class MonthlySelectionObjective:
             not math.isfinite(self.half_life_months) or self.half_life_months <= 0
         ):
             raise ValidationError("half_life_months deve ser finito e positivo")
+
+
+@dataclass(frozen=True)
+class JointSearchPolicy:
+    """Compare complete factor and local model configurations on one output."""
+
+    objective: MonthlySelectionObjective
+    max_evaluations: int = 48
+    local_combinations: int = 3
+    h1_weight: float = 1.
+    cumulative_weight: float = 1.
+    crps_weight: float = 1.
+
+    def __post_init__(self):
+        if isinstance(self.objective, dict):
+            object.__setattr__(self, "objective", MonthlySelectionObjective(**self.objective))
+        if (not isinstance(self.objective, MonthlySelectionObjective)
+                or type(self.max_evaluations) is not int or self.max_evaluations < 2
+                or type(self.local_combinations) is not int or self.local_combinations < 1
+                or self.local_combinations > self.max_evaluations
+                or any(isinstance(w, bool) or not isinstance(w, (float, int)) or not math.isfinite(w) or w < 0
+                       for w in (self.h1_weight, self.cumulative_weight, self.crps_weight))
+                or self.h1_weight + self.cumulative_weight <= 0):
+            raise ValidationError("objetivo, orçamento ou pesos inválidos para a busca conjunta")

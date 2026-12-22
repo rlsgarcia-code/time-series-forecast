@@ -15,7 +15,7 @@ from .adapters import adapter_for, operational_spec
 from .configured_models import effective_fallback
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .operational import (
-    OperationalFitError, local_substitutes, next_substitute, qualify_local, refit_dependency, resolve_fit,
+    OperationalFitError, local_substitutes, next_substitute, qualify_factor_levels, qualify_local, refit_dependency, resolve_fit,
 )
 from .publication import PublicationError, PublicationPolicy
 from .common_factor import CommonFactorPolicy, fit_common_factor, validate_factor_specs
@@ -24,7 +24,7 @@ from .attribution import ProjectionAttribution, _target_position, identity
 from .candidate_policy import CandidatePolicy
 from .composition import (
     ComposedForecast, CompositionPolicy, CompositionRun, ForecastVariable,
-    collect_leaves, evaluate_outputs,
+    collect_leaves, evaluate_outputs, operational_policy,
 )
 from .contracts import (
     BacktestConfig, EmpiricalLevelSpec, IneligibleModelError, Observation, RepositoryConflictError,
@@ -232,7 +232,10 @@ class MonthlyWorkflow:
         # already belong to the active configuration and are still fitted and checked below.
         specs = {name: effective_spec(state, name, spec) if spec != current["specs"][name] else spec
                  for name, spec in specs.items()}
-        if specs == current["specs"] and not reissue:
+        if restored_from is not None and input_name is None and "factor_variant" in state:
+            restored = self.get_model_config(wid, restored_from)
+            state["factor_variant"] = restored["factor_variant"]
+        if specs == current["specs"] and state.get("factor_variant") == current.get("factor_variant") and not reissue:
             raise ValidationError("a configuração solicitada já está ativa")
         revision = store_version(self.repository, state, specs, action=action, analyst=analyst,
                                  rationale=rationale, restored_from=restored_from, input_name=input_name)
@@ -263,6 +266,7 @@ class MonthlyWorkflow:
                 "review_recommended": False, "policy": state.get("publication_policy"),
                 "seed": state["seed"], "n_paths": state["n_paths"],
                 **({"common_factor": run.common_factor} if run.common_factor is not None else {}),
+                **({"factor_variant": state["factor_variant"]} if "factor_variant" in state else {}),
             })
         receipt = {**revision, "forecast_id": forecast_id, "reissue": reissue}
         self.repository._sql("UPDATE model_config_versions SET payload=? WHERE id=?", pack(receipt), version_id)
@@ -617,7 +621,7 @@ class MonthlyWorkflow:
         leaves = collect_leaves(outputs)
         history = {name: self.engine.get_series(sid) for name, sid in state["series"].items()}
         fits, pit_records = {}, {}
-        factor_policy = CompositionPolicy(**state["composition_policy"]).common_factor
+        factor_policy = operational_policy(state).common_factor
         factor = None
         failed_specs, dependencies, failed_outputs = {}, [], []
         tried, attempted_effective, resolved = set(), set(), {}
@@ -628,6 +632,8 @@ class MonthlyWorkflow:
         budget = policy.max_candidate_attempts if policy else 1
 
         local_remaining = policy.max_local_candidates if policy else 0
+        recover_levels = set()
+        factor_failed = False
         manual_config = not policy and self.get_model_config(
             state["workflow_id"], state["model_config_id"],
         )["action"] in ("override", "rollback")
@@ -680,6 +686,10 @@ class MonthlyWorkflow:
                     raise
                 attempt.update(reason=str(exc), status="insufficient_evidence" if "composition_run_id" in attempt
                                else "ineligible")
+                if factor_policy and factor is None and initial is None and state.get("factor_variant"):
+                    # Repeating the same ineligible factor with a different local family cannot fix it.
+                    factor_failed = True
+                    break
                 if isinstance(exc, OperationalFitError):
                     attempt["rejections"] = exc.rejections
                     for entry in exc.rejections:
@@ -703,6 +713,9 @@ class MonthlyWorkflow:
                     if "input" in violation:
                         name = violation["input"]
                         if name in history:
+                            if (run is base_run and "factor" in violation and policy.allow_qualified_alternatives
+                                    and policy.allow_factor_level_fallback):
+                                recover_levels.add(name)
                             failed_specs.setdefault(name, set()).add(run.selected_specs[name])
                         else:
                             failed_outputs.append((frozenset(), {}))  # A model change cannot fix a known input.
@@ -726,12 +739,76 @@ class MonthlyWorkflow:
                     )
                 candidate = next_substitute(local_candidates, base, tried, failed_specs, dependencies, resolved,
                                             failed_outputs=failed_outputs)
-            if candidate is None:
+            if candidate is None or (recover_levels and len(attempts) == budget - 1):
                 break
+
+        if (factor_failed and policy and policy.allow_qualified_alternatives and len(attempts) < budget):
+            # Only an archived, paired and qualified PC1 alternative can replace a failed shared fit.
+            from .joint_search import qualified_reference
+            reference = qualified_reference(champion, root, policy)
+            if reference:
+                attempt = {"source": "factor_reference", "combination_id": reference["combination_id"],
+                           "qualification": reference, "effective_combination_id": reference["combination_id"]}
+                attempts.append(attempt)
+                fixed = replace(factor_policy, variant=reference["variant"])
+                try:
+                    factor = fit_common_factor(history, cutoff, fixed, engine=self.engine)
+                    run = self._resolve_for_issue(state, outputs, champion, reference["specs"],
+                                                  history, {}, {}, leaves, factor=factor)
+                    if run.selected_specs != reference["specs"]:
+                        raise IneligibleModelError("a referência exigiu outra substituição")
+                    attempt.update(composition_run_id=run.composition_run_id, rejections=run.rejections)
+                    forecast = self._emit(state, outputs, run, cutoff, batch_id=batch_id,
+                                          policy=policy, attempt=attempt)
+                    attempt["status"] = "published" if forecast else "contract_violation"
+                except IneligibleModelError as exc:
+                    attempt.update(status="ineligible", reason=str(exc))
+                if forecast:
+                    state["forecast_id"] = forecast.forecast_id
+                    status = "published_with_alternative"
+                    changes = tuple({
+                        "input": n, "cause": "ineligible_factor", "temporary": True,
+                        "approved_model": repr(champion.selected_specs[n]), "effective_model": repr(s),
+                    } for n, s in run.selected_specs.items()
+                        if n in factor_policy.inputs or s != champion.selected_specs[n])
+
+        if forecast is None and recover_levels and len(attempts) < budget:
+            names = tuple(sorted(recover_levels))
+            attempt = {"source": "factor_level", "level_inputs": names, "qualification": None,
+                       "combination_id": content_id("factor_level", (base_run.composition_run_id, names))}
+            attempts.append(attempt)
+            candidate = None
+            try:
+                run, evidence = qualify_factor_levels(
+                    self.engine, outputs, state, base_run.selected_specs, names, root, policy,
+                )
+                attempt.update(composition_run_id=run.composition_run_id, rejections=run.rejections,
+                               effective_combination_id=content_id("combination", run.selected_specs),
+                               current_qualification=evidence, evidence="paired_factor_level")
+                if evidence["qualified"]:
+                    forecast = self._emit(state, outputs, run, cutoff, batch_id=batch_id,
+                                          policy=policy, attempt=attempt)
+                    attempt["status"] = "published" if forecast is not None else "contract_violation"
+                else:
+                    attempt["status"] = "qualification_failed"
+            except IneligibleModelError as exc:
+                attempt.update(reason=str(exc), status="insufficient_evidence")
+            if forecast is not None:
+                status = "published_with_alternative"
+                state["forecast_id"] = forecast.forecast_id
+                changes = tuple({
+                    "input": name, "approved_model": repr(champion.selected_specs[name]),
+                    "effective_model": repr(spec), "temporary": True,
+                    "cause": "factor_level_fallback" if name in names else "ineligible_model",
+                } for name, spec in run.selected_specs.items()
+                    if name in names or spec != champion.selected_specs[name])
 
         if forecast is not None:
             failure = None
-        elif candidate is not None:
+        elif factor_failed:
+            failure = "ineligible_factor"
+        elif candidate is not None or (recover_levels and len(attempts) >= budget
+                                       and attempts[-1]["source"] != "factor_level"):
             failure = "attempt_budget_exhausted"
         elif local_candidates and not local_remaining and next_substitute(
                 local_candidates, base, tried, failed_specs, dependencies, resolved, failed_outputs=failed_outputs):
@@ -755,6 +832,7 @@ class MonthlyWorkflow:
             "model_config_id": state["model_config_id"],
             "attempts": tuple(attempts), "substitutions": changes,
             "qualified_alternatives": len(alternatives),
+            **({"factor_variant": state["factor_variant"]} if "factor_variant" in state else {}),
             **({"common_factor": (forecast.metadata["common_factor"] if forecast else
                                   factor[1] if factor else initial.common_factor if initial else None)}
                if factor_policy else {}),
@@ -778,6 +856,8 @@ class MonthlyWorkflow:
             metadata["source_batch_id"] = batch_id
         if policy:
             metadata["effective_combination_id"] = attempt["effective_combination_id"]
+            if attempt["source"] == "factor_reference":
+                metadata["factor_reference_id"] = attempt["qualification"]["joint_id"]
             comparison = attempt.get("current_qualification")
             if comparison:
                 metadata["comparison_run_id"] = comparison["comparison_run_id"]
@@ -861,11 +941,18 @@ class MonthlyWorkflow:
                 raise ValidationError("selected_run deve ser um CompositionRun")
             run = selected_run or self.engine.backtest_expression(
                 outputs, backtest=config, candidate_policy=candidates, policy=policy, input_policies=input_policies,
+                publication_policy=publication_policy, publication_sample=(n_paths, seed),
             )
             if not run.causal:
                 raise ValidationError("a seleção inicial precisa ser causal")
             selected_factor = CommonFactorPolicy(**run.common_factor["policy"]) if run.common_factor else None
-            if selected_factor != policy.common_factor:
+            if policy.joint_search:
+                joint = run.search_diagnostics.get("joint_search")
+                if (not joint or joint["policy"] != asdict(policy.joint_search)
+                        or joint["factor_policy"] != asdict(policy.common_factor)):
+                    raise ValidationError("seleção incompatível com a busca conjunta")
+                state["factor_variant"] = joint["selected"]
+            if selected_factor != operational_policy(state).common_factor:
                 raise ValidationError("a seleção inicial usa outra política de fator comum")
             if set(run.selected_model_runs) != set(sources) or set(run.selected_specs) != set(sources):
                 raise ValidationError("a seleção inicial deve conter os modelos de todas as entradas previstas")
@@ -1351,12 +1438,14 @@ class MonthlyWorkflow:
             candidates = candidate_policy or CandidatePolicy(**state["candidate_policy"])
             active_policy = CompositionPolicy(**state["composition_policy"])
             policy = composition_policy or active_policy
-            if policy.common_factor != active_policy.common_factor:
+            if (policy.common_factor != active_policy.common_factor
+                    or policy.joint_search != active_policy.joint_search):
                 raise ValidationError("compare mudanças na política de fator via replay")
             _validate_selection_config(config, policy)
-            policy = replace(policy, coverage_range=None)
+            if policy.joint_search is None:
+                policy = replace(policy, coverage_range=None)
             declarations = state.get("input_policies", {}) if input_policies is None else dict(input_policies)
-        review_series = (fit_common_factor(histories, cutoff, policy.common_factor, engine=self.engine)[0]
+        review_series = (fit_common_factor(histories, cutoff, operational_policy(state).common_factor, engine=self.engine)[0]
                          if policy.common_factor is not None else histories)
         incumbent = {
             name: operational_spec(self.engine, series, champion.selected_specs[name])
@@ -1372,6 +1461,10 @@ class MonthlyWorkflow:
             challenger = reviewer.backtest_expression(
                 outputs, backtest=config, candidate_policy=candidates, policy=policy,
                 incumbent=incumbent, input_policies=declarations, objective=objective,
+                incumbent_variant=state.get("factor_variant"),
+                publication_sample=(state["n_paths"], state["seed"]),
+                publication_policy=(PublicationPolicy(**state["publication_policy"])
+                                    if state.get("publication_policy") else None),
             )
             fits = [scratch.get_model_run(ref) for ref in challenger.selected_model_runs.values()]
         if exploratory:
@@ -1409,7 +1502,13 @@ class MonthlyWorkflow:
                 "data_revision": data_revision, "exploratory": exploratory,
                 "evaluation_basis": "revised_snapshot" if exploratory else "operational_history",
             }
-            if objective is not None:
+            if policy.joint_search:
+                joint = challenger.search_diagnostics["joint_search"]
+                result.update(incumbent=joint["incumbent_score"], reference=joint["reference_score"],
+                              decision=challenger.search_diagnostics["decision"])
+                if result["decision"] == "no_qualified_challenger":
+                    result["challenger"] = None
+            elif objective is not None:
                 result["decision"] = challenger.search_diagnostics["decision"]
                 if result["decision"] == "no_qualified_challenger":
                     result["challenger"] = None
@@ -1463,6 +1562,8 @@ class MonthlyWorkflow:
             approval["approved_at"] = utc_now()
             repo._sql("INSERT INTO selection_approvals VALUES (?, ?)", review_id, pack(approval))
             challenger = self.repository.get_composition_run(review["challenger_id"])
+            if "joint_search" in challenger.search_diagnostics:
+                state["factor_variant"] = challenger.search_diagnostics["joint_search"]["selected"]
             version = store_version(repo, state, challenger.selected_specs, action="selection",
                                     analyst=analyst, rationale=rationale)
             self._update({**state, "champion_id": review["challenger_id"], "model_config_id": version["version_id"]})

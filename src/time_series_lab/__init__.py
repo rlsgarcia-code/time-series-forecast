@@ -8,6 +8,7 @@ from .attribution import ProjectionAttribution, ProjectionErrorAttribution
 from .monthly_workflow import HierarchyNode, HierarchyVersion, KnownVintage, MonthlyWorkflow
 from .sqlite_repository import SQLiteRepository, open_engine
 from .common_factor import CommonFactorPolicy
+from .factor_search import FactorSearchPolicy
 from .composition import (
     ComposedForecast,
     CompositionPolicy,
@@ -16,7 +17,7 @@ from .composition import (
     ForecastVariable,
 )
 from .candidate_policy import CandidateDecision, CandidatePlan, CandidatePolicy
-from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
+from .selection_config import JointSearchPolicy, ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .contracts import (
     AR1Spec,
     ARIMASpec,
@@ -162,6 +163,8 @@ from .volatility import GARCHFit, fit_garch11, garch_variance, simulate_garch11
 
 __all__ = [
     "CommonFactorPolicy",
+    "FactorSearchPolicy",
+    "JointSearchPolicy",
     "HierarchyNode",
     "HierarchyVersion",
     "KnownVintage",

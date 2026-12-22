@@ -163,6 +163,8 @@ def _review(app, wid, policy):
         return {"decision": "ineligible", "reason": str(exc)}
     record = {"review_id": result["review_id"], "incumbent": result["incumbent"],
               "challenger": result["challenger"], "decision": "review_only"}
+    if "joint_search" in result["search_diagnostics"]:
+        record["joint_search"] = result["search_diagnostics"]["joint_search"]
     if result["exploratory"]:
         record["decision"] = "exploratory"
     elif result.get("decision") == "no_qualified_challenger":
@@ -185,7 +187,9 @@ def _start(app, wid, tree, snapshot, state, initial, metadata, policy):
         histories[name] = TimeSeries(sid, series.index, series.to_numpy(), "ME", metadata[sid])
     composition = policy.composition_policy or CompositionPolicy(**config["composition_policy"])
     if policy.disable_common_factor or policy.common_factor is not None:
-        composition = replace(composition, common_factor=policy.common_factor)
+        if policy.common_factor is not None and policy.composition_policy and composition.joint_search:
+            raise ValidationError("declare o fator da busca conjunta somente em composition_policy")
+        composition = replace(composition, common_factor=policy.common_factor, joint_search=None)
     app.start_workflow(
         wid, tree, histories, known_actuals={n: pd.Series(snapshot[n]) for n in state["known"]},
         vintages=tuple(KnownVintage(**v) for v in initial["initial_vintages"]),
@@ -247,6 +251,9 @@ def _simulate(app, wid, name, policy, journal, end):
                  "policy": name, "sequence": sequence, "kind": kind, "batch_id": batch["batch_id"],
                  "available_at": batch["available_at"], "hierarchy_id": batch["hierarchy_id"],
                  "retroactive": batch.get("retroactive", False)}
+        if "factor_variant" in event:
+            selection = app.engine.get_composition_run(event["selection_run_id"])
+            event["joint_search"] = selection.search_diagnostics.get("joint_search")
         events.append(event)
         if sequence and cutoff > batches[sequence - 1]["cutoff"]:
             advances += 1
@@ -341,6 +348,15 @@ def _level_rows(forecast, event, observations, targets, inputs, levels, performa
             levels.append({
                 **key, "input": name, "actual": actual, "publication_status": event["status"],
                 "factor_active": contribution is not None, "loading": factor.get("loadings", {}).get(name),
+                "ols_loading": factor.get("ols_loadings", {}).get(name),
+                "sensitivity_multiplier": (
+                    factor["variant"]["multipliers"].get(name, 1.) if factor.get("variant")
+                    else factor.get("search", {}).get("multipliers", {}).get(name)
+                ) if contribution else None,
+                "factor_scale": ("log" if name in factor.get("policy", {}).get("log_inputs", ()) else "identity")
+                if contribution else None,
+                "factor_level_fallback": any(change["input"] == name and change.get("cause") == "factor_level_fallback"
+                                             for change in event.get("substitutions", ())),
                 "last": baseline.get(name, np.nan),
                 "factor": contribution["factor"][h] if contribution else np.nan,
                 "own": contribution["own"][h] if contribution else np.nan,
@@ -502,8 +518,10 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
                                 levels, performance))
     events = pd.DataFrame([event for event in events if event["cutoff"] >= start])
     publications = events.drop_duplicates(["policy", "cutoff"], keep="last").reset_index(drop=True)
-    reviews = pd.DataFrame([review for review in reviews if review["cutoff"] >= start],
-                           columns=["policy", "cutoff", "review_id", "incumbent", "challenger", "decision", "reason"])
+    columns = ["policy", "cutoff", "review_id", "incumbent", "challenger", "decision", "reason"]
+    if any("joint_search" in review for review in reviews):
+        columns.append("joint_search")
+    reviews = pd.DataFrame([review for review in reviews if review["cutoff"] >= start], columns=columns)
     cells = pd.DataFrame(cells)
     economics = economic_comparison(cells[cells.cutoff >= start], trees, reference, budgets)
     if output is not None:

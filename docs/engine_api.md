@@ -452,6 +452,13 @@ em cada origem, seleciona os modelos da parte própria e entrega um `Composition
 Use `engine.compose(..., model_ref=run)` para simular os níveis e avaliar o grafo.
 O extrator pode ser PCA, mediana ou análise fatorial linear de um fator.
 `factor_forecast="engine"` seleciona o modelo temporal por CRPS H1 em origens internas.
+A [API de recuperação e ajuste do fator](ajuste_fator_comum.md) descreve
+`PublicationPolicy.allow_factor_level_fallback`, `CommonFactorPolicy.log_inputs`,
+`level_inputs` e `search=FactorSearchPolicy(...)`.
+A [seleção conjunta](selecao_conjunta.md) é opcional em
+`CompositionPolicy(joint_search=JointSearchPolicy(objective=...))`. Em
+`engine.backtest_expression`, passe também `publication_policy` e
+`publication_sample=(n_paths, seed)` para verificar o contrato no corte atual.
 `workflow.replay(..., reference="local", budgets=orcamentos)` recebe a chave de uma
 política de comparação e um DataFrame opcional de orçamentos por folha e versão.
 `ReplayReport` expõe `input_levels`, `input_comparison`, `factor_performance`,

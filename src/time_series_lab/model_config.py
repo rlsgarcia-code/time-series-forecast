@@ -7,7 +7,7 @@ import pandas as pd
 
 from ._sqlite_codec import pack
 from .common_factor import fit_common_factor, mark_factor_fit, validate_factor_specs
-from .composition import CompositionPolicy, CompositionRun, collect_leaves, compose_outputs
+from .composition import CompositionRun, collect_leaves, compose_outputs, operational_policy
 from .contracts import BacktestConfig, EmpiricalDistribution, IneligibleModelError, ValidationError, content_id, utc_now
 from .operational import refit_dependency
 from .publication import PublicationPolicy
@@ -23,6 +23,8 @@ def store_version(repo, state, specs, *, action, analyst=None, rationale=None,
         "input_name": input_name, "specs": dict(specs), "cutoff": state["cutoff"],
         "hierarchy_id": state["hierarchy_id"],
     }
+    if "factor_variant" in state:
+        revision["factor_variant"] = state["factor_variant"]
     revision["version_id"] = content_id("model_config", revision)
     revision["created_at"] = utc_now()
     repo._sql("INSERT INTO model_config_versions (id,workflow_id,parent_id,payload) VALUES (?,?,?,?)",
@@ -64,7 +66,7 @@ def validate_snapshot(app, state, specs, *, version_id=None):
     approved = app.repository.get_composition_run(state["champion_id"])
     if ids != dict(approved.expression_ids):
         raise ValidationError("as fórmulas carregadas diferem da seleção aprovada")
-    composition = CompositionPolicy(**state["composition_policy"])
+    composition = operational_policy(state)
     training, factor = histories, None
     if composition.common_factor is not None:
         validate_factor_specs(composition.common_factor, {name: (spec,) for name, spec in specs.items()})

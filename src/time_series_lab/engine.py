@@ -621,6 +621,9 @@ class ForecastEngine:
         evaluation_start: pd.Timestamp | None = None,
         input_policies: Mapping[str, InputCandidatePolicy] | None = None,
         objective: MonthlySelectionObjective | None = None,
+        publication_policy: PublicationPolicy | None = None,
+        incumbent_variant: Mapping | None = None,
+        publication_sample: tuple[int, int] | None = None,
     ) -> CompositionRun:
         """Seleciona modelos pelas saídas derivadas e congela uma composição auditável."""
 
@@ -635,6 +638,8 @@ class ForecastEngine:
             fixed_specs=fixed_specs,
             evaluation_start=evaluation_start,
             input_policies=input_policies, objective=objective,
+            publication_policy=publication_policy, incumbent_variant=incumbent_variant,
+            publication_sample=publication_sample,
         )
 
     def compose(
@@ -1101,6 +1106,9 @@ class ForecastEngine:
             "comparison_run_id" in forecast.metadata) else selection
         score = next((row for row in score_run.scores if row["combination_id"] == combination_id), None)
 
+        if "factor_reference_id" in forecast.metadata:
+            score = selection.search_diagnostics["joint_search"]["reference_score"]
+            combination_id = forecast.metadata["factor_reference_id"]
         metrics, reason = None, None
         if score is None:
             reason = "no_archived_scores"

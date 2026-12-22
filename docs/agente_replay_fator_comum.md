@@ -86,6 +86,16 @@ print(primeiras[["policy", "cutoff", "attempt", "input", "horizon", "target",
 
 Para entradas com fator, confira `mean ≈ last + factor + own`. As parcelas são acumuladas até o horizonte indicado. Identifique se a queda vem de F, da parte própria ou da soma. Confira a média marginal quando houver divergência amostral. Investigue falhas de ajuste, violações nas saídas e recuperação de cada competência em `attempts`, `status` e `failure` do recibo.
 
+### Teste adicional quando uma média negativa bloqueia a emissão
+
+Execute a [comparação de recuperação, escala e sensibilidades](ajuste_fator_comum.md) nos mesmos cortes. Use [compare_adjustment](../examples/replay_factor_adjustment.py) com `positive` limitado às entradas estritamente positivas por contrato. Passe uma tupla vazia se nenhuma cumprir essa hipótese. Preserve a regra de publicação, os candidatos e as sementes. Mantenha uma referência com `allow_factor_level_fallback=False` para separar o efeito da recuperação do ganho de modelagem.
+
+Para cada lacuna informe primeira violação, causa, modelos, evidência pareada e estado final. Confira `report.input_levels.factor_level_fallback`, a escala efetiva e a evolução de `loading` frente a `ols_loading`. Mostre separadamente as recuperações por nível, as emissões obtidas com o próprio fator e os cortes sem emissão. Avalie a calibração e o erro individual mesmo quando o total melhora.
+
+### Experimento de seleção conjunta pelo total
+
+Aplique [comparar e inspecionar](selecao_conjunta.md) em um replay separado, com a mesma árvore, datas, conjuntos candidatos, limites de publicação, escala e sementes em todas as políticas. Compare `local`, `pca`, `etapas` e `conjunta`. Comece sem revisões e passe à revisão mensal com o mesmo protocolo em todos os braços. Registre duração, número de avaliações, `joint_id`, famílias e pesos efetivos. Confirme os pares internos por `pairs_id`. Informe quantas entradas tiveram exposição testada e quantas permaneceram sem alternativa dentro do orçamento. Separe seleção sugerida, aprovação, emissão e recuperação. Reporte ganhos de H1 e do acumulado no período externo e destaque eventuais perdas nas entradas individuais.
+
 ### Resultado financeiro e qualidade da árvore
 
 - Compare `report.summary`, `report.by_horizon` e `report.cells` nas folhas, grupos e total. Priorize MAE H1, erro acumulado do exercício nas janelas completas, viés, CRPS, cobertura e largura por horizonte. Verifique a coerência das somas por trajetória em uma emissão disponível.

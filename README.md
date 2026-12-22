@@ -38,6 +38,16 @@ parcela do orçamento das folhas que melhoraram.
 Use as [instruções para o agente da aplicação consumidora](docs/agente_replay_fator_comum.md)
 para executar o experimento com dados reais e preparar o relatório comparativo.
 
+Para investigar uma média negativa e evitar que uma entrada bloqueie toda a árvore,
+consulte [recuperação em nível, diferenças logarítmicas e PCA ajustável](docs/ajuste_fator_comum.md).
+Execute `uv run python examples/replay_factor_adjustment.py` para reproduzir a falha
+e comparar seis políticas nos mesmos cortes.
+
+Para escolher a direção do PCA, a dinâmica de F, as sensibilidades e os modelos
+locais pelo erro de uma saída e do seu acumulado, use a [seleção conjunta](docs/selecao_conjunta.md).
+Execute `uv run python examples/replay_joint_search.py` para comparar o resultado
+com o modelo local e o PCA em bases isoladas.
+
 ## 1. API de alto nível para aplicações
 
 Use `MonthlyWorkflow` para operar uma previsão hierárquica que avança um mês por vez.
