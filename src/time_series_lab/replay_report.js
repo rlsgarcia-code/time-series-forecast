@@ -1,0 +1,512 @@
+(() => {
+  const {series: groups, graphs, selections} = JSON.parse(document.getElementById('replay-data').textContent);
+  const policy = document.getElementById('policy');
+  const series = document.getElementById('replay-series');
+  const cutoff = document.getElementById('replay-cutoff');
+  const slider = document.getElementById('cutoff-slider');
+  const cutoffDate = document.getElementById('cutoff-date');
+  const canvas = document.getElementById('replay-chart');
+  const inspector = document.getElementById('series-window');
+  const expand = document.getElementById('replay-expand');
+  const modelsButton = document.getElementById('replay-models');
+  const modelsWindow = document.getElementById('models-window');
+  const modelInput = document.getElementById('model-preview-input');
+  const modelReset = document.getElementById('model-preview-reset');
+  const previewNote = document.getElementById('replay-preview-note');
+  const detailWindow = document.getElementById('model-detail-window');
+  const adjustWindow = document.getElementById('model-adjust-window');
+  const adjustButton = document.getElementById('model-adjust');
+  const parameterChoice = document.getElementById('parameter-choice');
+  const parameterSlider = document.getElementById('parameter-slider');
+  const parameterValue = document.getElementById('parameter-value');
+  const number = new Intl.NumberFormat('pt-BR', {maximumFractionDigits: 2});
+  const percent = new Intl.NumberFormat('pt-BR', {style: 'percent', maximumFractionDigits: 1});
+  const months = 'jan fev mar abr mai jun jul ago set out nov dez'.split(' ');
+  const date = stamp => months[Number(stamp.slice(5, 7)) - 1] + '/' + stamp.slice(2, 4);
+  const fmt = value => value === null ? '—' : number.format(value);
+  const snapshotByCut = new Map(graphs.map(graph => [JSON.stringify([graph.policy, graph.cutoff]), graph]));
+  const nodeLabel = node => ['forecast', 'known'].includes(node.kind) ? 'Entrada' : 'Saída';
+  const graphSeries = new Set(graphs.flatMap(graph => graph.nodes.filter(node => node.series !== null)
+    .map(node => JSON.stringify([graph.policy, nodeLabel(node), node.series]))));
+  let inspectedOperation = null;
+  let inspection, preview, previewModel, inspectionKey;
+  const menu = document.getElementById('board-menu');
+  const openSeries = replayWindow('series-window', () => drawing(currentRows));
+  replayWindow('models-window', drawModelPicker);
+  const openModelDetail = replayWindow('model-detail-window', showModelDetail);
+  replayWindow('model-adjust-window', loadParameterChoices);
+  adjustWindow?.querySelector('[data-window-close]').addEventListener('click', () => drawing(currentRows));
+  adjustWindow?.addEventListener('keydown', event => {
+    if (event.key === 'Escape') drawing(currentRows);
+  });
+  const updateMetrics = createReplayMetrics(groups, selections, fmt, graphs);
+  const graph = createReplayGraph(node => {
+    const index = groups.findIndex(item => item.policy === policy.value && item.name === node.series && item.label === nodeLabel(node));
+    inspectedOperation = index < 0 ? node.id : null;
+    if (index >= 0) series.value = index;
+    loadCuts();
+    openSeries();
+  });
+
+  function classify(rows, crps = []) {
+    return rows.map(([cut, target, horizon, actual, mean, lower, upper], index) => ({
+      cut, target, horizon, actual, mean, lower, upper, crps: crps[index] ?? null,
+      covered: actual === null || mean === null ? null : lower <= actual && actual <= upper,
+    }));
+  }
+
+  function count(rows) {
+    return rows.reduce((result, row) => {
+      if (row.covered !== null) result.n += 1;
+      if (row.covered) result.inside += 1;
+      return result;
+    }, {n: 0, inside: 0});
+  }
+
+  function drawing(rows) {
+    const size = canvas.getBoundingClientRect();
+    const width = size.width, height = size.height;
+    if (!width || !height) return;
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(ratio, ratio);
+    const history = expand?.getAttribute('aria-pressed') === 'true' ? (preview || inspection)?.history || [] : [];
+    const values = rows.flatMap(row => [row.lower, row.upper, row.actual])
+      .concat(history.flatMap(row => row.slice(1))).filter(Number.isFinite);
+    ctx.font = '12px system-ui, sans-serif';
+    if (!values.length) {
+      ctx.fillStyle = '#486368';
+      ctx.fillText('Sem previsão ou realizado neste corte.', 16, height / 2);
+      return;
+    }
+    let min = Math.min(...values), max = Math.max(...values);
+    const pad = (max - min) * .09 || Math.max(Math.abs(max) * .02, 1);
+    min -= pad;
+    max += pad;
+    const top = 16, bottom = height - 42;
+    const ticks = Array.from({length: 5}, (_, i) => min + (max - min) * i / 4);
+    const left = Math.min(width / 3, Math.max(...ticks.map(v => ctx.measureText(fmt(v)).width)) + 18);
+    const plotWidth = width - left - 17;
+    const temporal = stamp => Number(stamp.slice(0, 4)) * 12 + Number(stamp.slice(5, 7));
+    const cutoffMonth = temporal(cutoff.value);
+    const start = history.length ? Math.min(cutoffMonth, temporal(history[0][0])) : cutoffMonth;
+    const end = rows.length ? temporal(rows.at(-1).target) : cutoffMonth + 1;
+    const x = stamp => left + plotWidth * (temporal(stamp) - start) / Math.max(1, end - start);
+    const y = value => bottom - (value - min) / (max - min) * (bottom - top);
+    const path = (points, color, fill = false) => {
+      if (points.length === 0) return;
+      ctx.beginPath();
+      ctx.moveTo(...points[0]);
+      points.slice(1).forEach(point => ctx.lineTo(...point));
+      if (fill) {
+        ctx.fillStyle = color;
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = color;
+        ctx.stroke();
+      }
+    };
+    ctx.textAlign = 'right';
+    for (const value of ticks) {
+      path([[left, y(value)], [width - 17, y(value)]], '#dce6e5');
+      ctx.fillStyle = '#486368';
+      ctx.fillText(fmt(value), left - 8, y(value) + 4);
+    }
+    ctx.setLineDash([3, 4]);
+    const split = x(cutoff.value);
+    path([[split, top], [split, bottom]], '#486368');
+    ctx.setLineDash([]);
+    const forecast = rows.filter(row => row.mean !== null);
+    path([
+      ...forecast.map(row => [x(row.target), y(row.lower)]),
+      ...forecast.slice().reverse().map(row => [x(row.target), y(row.upper)]),
+    ], '#d5efea', true);
+    ctx.lineWidth = 2.5;
+    path(forecast.map(row => [x(row.target), y(row.mean)]), '#006b60');
+    function historicalLine(column, color) {
+      let segment = [], previous = null;
+      for (const row of history) {
+        const month = temporal(row[0]);
+        if (!Number.isFinite(row[column]) || (previous !== null && month !== previous + 1)) {
+          path(segment, color);
+          segment = [];
+        }
+        if (Number.isFinite(row[column])) segment.push([x(row[0]), y(row[column])]);
+        previous = month;
+      }
+      if (segment.length === 1) {
+        const [[left, top]] = segment;
+        ctx.fillStyle = color;
+        ctx.fillRect(left - 2, top - 2, 4, 4);
+      }
+      path(segment, color);
+    }
+    historicalLine(1, '#547185');
+    ctx.setLineDash([5, 4]);
+    historicalLine(2, '#86518c');
+    ctx.setLineDash([]);
+    ctx.lineWidth = 1.5;
+    for (const row of rows) {
+      if (row.actual === null) continue;
+      const cx = x(row.target), cy = y(row.actual);
+      ctx.beginPath();
+      if (row.covered === null) {
+        ctx.rect(cx - 3, cy - 3, 6, 6);
+        ctx.fillStyle = '#486368';
+        ctx.fill();
+      } else {
+        ctx.arc(cx, cy, 4.3, 0, 2 * Math.PI);
+        ctx.fillStyle = row.covered ? '#ba5217' : '#fff';
+        ctx.strokeStyle = row.covered ? '#fff' : '#7e1906';
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+    ctx.fillStyle = '#486368';
+    ctx.textAlign = 'left';
+    ctx.fillText('Corte · ' + date(cutoff.value), Math.min(split, width - 98), bottom + 18);
+    if (history.length && start < cutoffMonth) ctx.fillText(date(history[0][0]), left, bottom + 34);
+    const stride = Math.max(1, Math.ceil(rows.length / (width < 520 ? 3 : 6)));
+    ctx.textAlign = 'right';
+    rows.forEach((row, index) => {
+      if ((row.horizon % stride === 0 && row.horizon < rows.length - stride / 2)
+          || index === rows.length - 1) {
+        ctx.fillText(date(row.target), x(row.target), bottom + 34);
+      }
+    });
+  }
+
+  let currentRows = [];
+  const fullNumber = new Intl.NumberFormat('pt-BR', {maximumSignificantDigits: 7});
+  const parameterFormat = value => typeof value === 'number' ? (
+    value && Math.abs(value) < .0001 ? value.toExponential(4) : fullNumber.format(value)
+  ) : Array.isArray(value) ? value.map(parameterFormat).join(' · ') : String(value);
+
+  function showModelDetail() {
+    if (!previewModel) return;
+    const detail = previewModel.detail;
+    document.getElementById('model-detail-title').textContent = detail.title;
+    document.getElementById('model-detail-context').textContent =
+      [previewModel.input, cutoffDate.textContent, detail.scale, detail.log ? 'escala log' : null].filter(Boolean).join(' · ');
+    document.getElementById('model-detail-explanation').textContent = detail.explanation;
+    const equations = document.getElementById('model-detail-equations');
+    const codeLine = equation => {
+      const code = document.createElement('code');
+      code.textContent = equation;
+      return code;
+    };
+    equations.replaceChildren(...detail.equations.map(codeLine));
+    for (const component of detail.components || []) {
+      const title = document.createElement('h3'), explanation = document.createElement('p');
+      title.textContent = component.title;
+      explanation.textContent = component.explanation;
+      equations.append(title, explanation, ...component.equations.map(codeLine));
+      const parameters = document.createElement('p');
+      parameters.textContent = component.parameters.map(item => item.label + ' = ' + parameterFormat(item.value)).join(' · ');
+      if (parameters.textContent) equations.append(parameters);
+    }
+    const values = document.getElementById('model-detail-values');
+    values.replaceChildren();
+    for (const [name, value] of [...detail.parameters.map(p => [p.label, p.value]), ...Object.entries(detail.states)]) {
+      const label = document.createElement('dt'), result = document.createElement('dd');
+      label.textContent = name;
+      result.textContent = parameterFormat(value);
+      values.append(label, result);
+    }
+    adjustButton.hidden = !Object.keys(previewModel.sliders || {}).length;
+  }
+
+  function loadParameterChoices() {
+    const detail = previewModel?.detail;
+    const cases = previewModel?.sliders;
+    const parameters = detail?.parameters.filter(parameter => Object.hasOwn(cases || {}, parameter.key)) || [];
+    parameterChoice.replaceChildren(...parameters.map(parameter => new Option(parameter.label, parameter.key)));
+    document.getElementById('model-adjust-context').textContent =
+      [detail?.title, previewModel?.input, cutoffDate.textContent].filter(Boolean).join(' · ');
+    selectParameter();
+  }
+
+  function selectParameter() {
+    const cases = previewModel?.sliders?.[parameterChoice.value] || [];
+    parameterSlider.max = Math.max(0, cases.length - 1);
+    parameterSlider.value = Math.max(0, cases.findIndex(item => item.reference));
+    applyParameter();
+  }
+
+  function applyParameter() {
+    const choice = previewModel?.sliders?.[parameterChoice.value]?.[Number(parameterSlider.value)];
+    if (!choice) return;
+    const name = parameterChoice.selectedOptions[0].textContent;
+    parameterValue.textContent = parameterFormat(choice.value);
+    parameterSlider.setAttribute('aria-valuetext', parameterValue.textContent);
+    preview = choice.reference ? (previewModel.published ? null : previewModel) :
+      {...previewModel, ...choice, adjustment: name + ' = ' + parameterValue.textContent};
+    drawCutoff();
+    const pairs = currentRows.filter(row => row.actual !== null && row.mean !== null);
+    const scores = pairs.filter(row => Number.isFinite(row.crps));
+    const average = (data, metric) => data.length ? data.reduce((sum, row) => sum + metric(row), 0) / data.length : null;
+    const mae = average(pairs, row => Math.abs(row.actual - row.mean));
+    const coverage = average(pairs, row => Number(row.covered));
+    const crps = average(scores, row => row.crps);
+    document.getElementById('parameter-metrics').textContent = pairs.length
+      ? ['MAE ' + fmt(mae), 'CRPS ' + fmt(crps), 'Cobertura ' + percent.format(coverage),
+        pairs.length + ' pares neste corte'].join(' · ')
+      : 'Sem realizados comparáveis neste corte.';
+    drawing(currentRows);
+  }
+
+  function resetInspectionWindows() {
+    for (const windowElement of [detailWindow, adjustWindow]) {
+      if (windowElement && !windowElement.hidden) windowElement.dispatchEvent(new Event('replay:close'));
+    }
+  }
+  function setExpanded(value) {
+    if (!expand) return;
+    inspector.classList.toggle('expanded', value);
+    expand.setAttribute('aria-pressed', String(value));
+    const label = value ? 'Recolher gráfico e ocultar treino' : 'Ampliar gráfico e mostrar treino';
+    expand.setAttribute('aria-label', label);
+    expand.title = label;
+    document.querySelectorAll('[data-training]').forEach(item => { item.hidden = !value; });
+  }
+
+  function drawModelPicker() {
+    if (!modelsWindow || modelsWindow.hidden) return;
+    const models = inspection?.models || [];
+    const names = [...new Set(models.map(model => model.input).filter(Boolean))];
+    const old = modelInput.value;
+    if (!names.includes(old) || modelInput.options.length !== names.length ||
+        names.some((name, index) => modelInput.options[index].value !== name)) {
+      modelInput.replaceChildren(...names.map(name => new Option(name, name)));
+      if (names.includes(old)) modelInput.value = old;
+    }
+    document.getElementById('model-preview-input-label').hidden = names.length < 2;
+    const context = document.getElementById('model-preview-context');
+    context.textContent = document.getElementById('replay-title').textContent + ' · ' + cutoffDate.textContent;
+    const status = document.getElementById('model-preview-status');
+    status.textContent = models.length
+      ? 'Métricas da seleção por entrada. As prévias são locais e temporárias.'
+      : 'Sem modelos disponíveis para esta série neste corte.';
+    modelReset.disabled = !preview && !previewModel;
+    const body = document.getElementById('model-preview-rows');
+    body.replaceChildren();
+    for (const model of models) {
+      if (names.length && model.input !== modelInput.value) continue;
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'window-icon';
+      button.textContent = (model.detail?.title || model.family) + (model.published ? ' · Emitido' : '');
+      button.title = model.specification;
+      button.disabled = !model.future && !model.published;
+      button.setAttribute('aria-pressed', String(previewModel === model || (!previewModel && model.published)));
+      button.addEventListener('click', () => {
+        previewModel = model;
+        preview = model.published ? null : model;
+        resetInspectionWindows();
+        drawCutoff();
+        if (inspector.hidden) openSeries();
+        drawing(currentRows);
+        [...body.querySelectorAll('button')].find(item => item.title === model.specification)?.focus({preventScroll: true});
+        if (model.detail) openModelDetail();
+      });
+      td.append(button);
+      const spec = document.createElement('span');
+      spec.className = 'model-spec';
+      spec.textContent = model.specification;
+      td.append(spec);
+      if (model.reason) {
+        const reason = document.createElement('p');
+        reason.textContent = model.reason;
+        td.append(reason);
+      }
+      tr.append(td);
+      for (const value of [fmt(model.mae ?? null), fmt(model.crps ?? null),
+        model.coverage == null ? '—' : percent.format(model.coverage), model.origins ?? '—']) {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        tr.append(cell);
+      }
+      body.append(tr);
+    }
+  }
+
+  function showNode(node) {
+    currentRows = [];
+    document.getElementById('replay-title').textContent = node.name;
+    document.getElementById('replay-context').textContent = 'Valor no corte · ' + fmt(node.value);
+    document.getElementById('replay-detail').hidden = true;
+    document.getElementById('replay-coverage').replaceChildren();
+  }
+
+  function drawCutoff({reveal = false} = {}) {
+    const selected = groups[Number(series.value)];
+    const snapshot = snapshotByCut.get(JSON.stringify([policy.value, cutoff.value]));
+    const operation = snapshot?.nodes.find(node => node.id === inspectedOperation);
+    const node = snapshot?.nodes.find(node => node.series === selected.name && nodeLabel(node) === selected.label);
+    slider.value = cutoff.selectedIndex;
+    cutoffDate.textContent = date(cutoff.value);
+    slider.setAttribute('aria-valuetext', cutoffDate.textContent);
+    graph?.show(snapshot, node?.id, {reveal});
+    updateMetrics(snapshot, policy.value, selected);
+    const key = JSON.stringify([policy.value, cutoff.value, selected.label, selected.name, inspectedOperation]);
+    if (key !== inspectionKey) {
+      preview = previewModel = null;
+      resetInspectionWindows();
+      inspectionKey = key;
+    }
+    const scope = snapshot?.inspection?.[selected.label];
+    inspection = !operation && scope && Object.hasOwn(scope, selected.name) ? scope[selected.name] : null;
+    if (expand) {
+      expand.hidden = !inspection?.history.length;
+      modelsButton.hidden = !inspection?.models.length;
+      if (expand.hidden) setExpanded(false);
+    }
+    previewNote.hidden = !preview;
+    previewNote.textContent = preview
+      ? 'Prévia temporária · ' + [preview.input, preview.specification, preview.adjustment].filter(Boolean).join(' · ') : '';
+    if (operation) {
+      showNode(operation);
+      drawModelPicker();
+      return;
+    }
+    const rows = classify(selected.rows, selected.crps);
+    currentRows = rows.filter(row => row.cut === cutoff.value);
+    document.getElementById('replay-title').textContent = selected.name;
+    document.getElementById('replay-detail').hidden = !currentRows.length;
+    document.getElementById('replay-context').textContent = node
+      ? 'Valor no corte · ' + fmt(node.value) + ' · ' + selected.label
+      : selected.label + ' · Corte ' + cutoffDate.textContent;
+    if (!currentRows.length) {
+      drawModelPicker();
+      return;
+    }
+    if (preview) currentRows = currentRows.map(row => {
+      const [mean, lower, upper, crps] = preview.future[row.horizon - 1];
+      return {...row, mean, lower, upper, crps: crps ?? null,
+        covered: row.actual === null ? null : lower <= row.actual && row.actual <= upper};
+    });
+    const {inside, n} = count(currentRows);
+    const missing = currentRows.filter(row => row.actual === null).length;
+    const unissued = currentRows.filter(row => row.actual !== null && row.mean === null).length;
+    const rate = n ? inside + ' de ' + n + ' dentro da faixa · ' + percent.format(inside / n) : 'Sem pares avaliáveis';
+    const coverage = document.getElementById('cutoff-coverage');
+    coverage.replaceChildren();
+    const label = document.createElement('small');
+    label.textContent = preview ? 'Cobertura da prévia neste corte' : 'Cobertura deste corte';
+    const headline = document.createElement('b');
+    headline.textContent = rate;
+    coverage.append(label, headline, ' · ' + missing + ' sem realizado');
+    if (unissued) coverage.append(' · ' + unissued + ' realizados sem previsão');
+    canvas.setAttribute('aria-label', selected.name + ', corte em ' + date(cutoff.value) + '. ' + rate);
+    const note = document.getElementById('cutoff-note');
+    note.textContent = selected.mode === 'known'
+      ? 'Entrada conhecida. A faixa pontual compara o valor planejado no corte com o realizado.'
+      : 'Um ponto fora da faixa conta uma vez, qualquer que seja a distância ao limite.';
+
+    document.getElementById('replay-values').replaceChildren(...currentRows.map(row => {
+      const tr = document.createElement('tr');
+      const status = row.covered === null ? '—' : (row.covered ? 'Dentro' : 'Fora');
+      const cells = [date(row.target), 'H' + row.horizon, fmt(row.mean), fmt(row.lower),
+                     fmt(row.upper), fmt(row.actual), status];
+      for (const value of cells) {
+        const td = document.createElement('td');
+        td.textContent = value;
+        tr.append(td);
+      }
+      return tr;
+    }));
+    const horizons = [...new Set(rows.map(row => row.horizon))].sort((a, b) => a - b);
+    document.getElementById('replay-coverage').replaceChildren(...horizons.map(h => {
+      const pairs = count(rows.filter(row => row.horizon === h));
+      const cell = document.createElement('div');
+      cell.className = pairs.n ? 'sample' : 'empty';
+      const title = document.createElement('b');
+      title.textContent = 'H' + h;
+      const value = document.createElement('strong');
+      value.textContent = pairs.n ? percent.format(pairs.inside / pairs.n) : '—';
+      const sample = document.createElement('span');
+      sample.textContent = pairs.inside + '/' + pairs.n;
+      cell.append(title, value, sample);
+      return cell;
+    }));
+    drawing(currentRows);
+    drawModelPicker();
+  }
+
+  function loadCuts({reveal = false} = {}) {
+    const options = classify(groups[Number(series.value)].rows);
+    const cuts = [...new Set(options.map(row => row.cut).concat(
+      graphs.filter(item => item.policy === policy.value).map(item => item.cutoff),
+    ))].sort();
+    const old = cutoff.value;
+    const sizes = new Map();
+    for (const row of options) {
+      if (row.covered !== null) sizes.set(row.cut, (sizes.get(row.cut) || 0) + 1);
+    }
+    const mostScored = cuts.reduce((best, cut) => (sizes.get(cut) || 0) >= (sizes.get(best) || 0) ? cut : best);
+    cutoff.replaceChildren(...cuts.map(value => new Option(date(value), value)));
+    slider.max = Math.max(0, cuts.length - 1);
+    cutoff.value = cuts.includes(old) ? old : mostScored;
+    drawCutoff({reveal});
+  }
+
+  function loadSeries() {
+    const old = series.value === '' ? null : groups[Number(series.value)];
+    const options = groups.map((group, index) => ({group, index})).filter(({group}) =>
+      group.policy === policy.value && (!graph || graphSeries.has(JSON.stringify([group.policy, group.label, group.name]))));
+    const root = graphs.find(graph => graph.policy === policy.value)?.aggregate.output;
+    series.replaceChildren(...options.map(({group, index}) => new Option(
+      group.label + ' · ' + group.name + (group.mode === 'known' ? ' (conhecida)' : ''), index,
+    )));
+    const same = old && options.find(({group}) => group.name === old.name && group.label === old.label);
+    const rootOption = options.find(({group}) => group.name === root && group.label === 'Saída');
+    if (same || rootOption) series.value = (same || rootOption).index;
+    loadCuts({reveal: true});
+  }
+
+  if (!groups.length) {
+    document.getElementById('cutoff-coverage').textContent = 'Sem séries no backtest.';
+    return;
+  }
+  policy.replaceChildren(...[...new Set(groups.map(group => group.policy))].map(name => new Option(name, name)));
+  policy.addEventListener('change', () => { inspectedOperation = null; loadSeries(); });
+  series.addEventListener('change', () => {
+    inspectedOperation = null;
+    loadCuts({reveal: true});
+    openSeries();
+    if (menu) menu.open = false;
+  });
+  if (menu) {
+    document.addEventListener('pointerdown', event => {
+      if (menu.open && !menu.contains(event.target)) menu.open = false;
+    });
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && menu.open) {
+        menu.open = false;
+        menu.querySelector('summary').focus();
+      }
+    });
+    document.getElementById('open-series').addEventListener('click', () => { menu.open = false; });
+  }
+  cutoff.addEventListener('change', drawCutoff);
+  expand?.addEventListener('click', () => {
+    setExpanded(expand.getAttribute('aria-pressed') !== 'true');
+    replayWindows.fitContent(inspector);
+    drawing(currentRows);
+  });
+  modelInput?.addEventListener('change', drawModelPicker);
+  modelReset?.addEventListener('click', () => { preview = previewModel = null; resetInspectionWindows(); drawCutoff(); });
+  parameterChoice?.addEventListener('change', selectParameter);
+  parameterSlider?.addEventListener('input', applyParameter);
+  document.getElementById('parameter-reset')?.addEventListener('click', selectParameter);
+  slider.addEventListener('input', () => {
+    cutoff.selectedIndex = Number(slider.value);
+    drawCutoff();
+  });
+  new ResizeObserver(() => drawing(currentRows)).observe(canvas);
+  loadSeries();
+})();

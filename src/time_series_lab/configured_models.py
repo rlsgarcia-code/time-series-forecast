@@ -73,6 +73,15 @@ class ConfiguredAdapter:
         _check_support(paths, spec.support)
         return paths
 
+    def update_state(self, series, run):
+        spec = run.spec
+        update = getattr(self.adapter, "update_state", None)
+        if update is None or spec.outlier_mad is not None:
+            return None
+        prepared, _ = prepare_history(series, spec)
+        self.validate_fit(prepared, spec.model)
+        return update(prepared, replace(run, spec=spec.model))
+
     def forecast(self, run, horizon, *, seed):
         spec = run.spec
         distribution = self.adapter.forecast(replace(run, spec=spec.model), horizon, seed=seed)

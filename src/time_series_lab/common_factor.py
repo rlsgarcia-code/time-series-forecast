@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .adapters import adapter_for, balanced_sample
+from .refit import update_fitted_state
 from .backtesting import sample_crps
 from .contracts import (
     AR1Spec, ARIMASpec, EmpiricalDistribution, EmpiricalLevelSpec, IneligibleModelError, LocalLevelSpec,
@@ -369,6 +370,54 @@ def observed_factor(state, current, previous):
         scores.append(z if weights is None else z * weights[name])
     raw = np.median(scores) if weights is None else sum(scores)
     return float((raw - projection["offset"]) / projection["std"])
+
+
+def advance_common_factor(engine, histories, cutoff, previous):
+    """Project observed changes using the fitted basis, loadings and dynamics."""
+    projection = previous["projection"]
+    state = {**previous, "cutoff": cutoff,
+             "parameter_cutoff": previous.get("parameter_cutoff", previous["cutoff"])}
+    changes = {}
+    for name in set(projection["center"]) | previous["loadings"].keys():
+        series = histories[name]
+        values = series.values
+        if name in previous["policy"].get("log_inputs", ()):
+            if np.any(values <= 0):
+                return None
+            values = np.log(values)
+        changes[name] = pd.Series(np.diff(values), index=series.timestamps[1:])
+    columns = list(projection["center"])
+    standardized = (pd.DataFrame({n: changes[n] for n in columns}) - pd.Series(projection["center"]))
+    standardized /= pd.Series(projection["scale"])
+    if projection["weights"] is None:
+        raw = standardized.median(axis=1).where(standardized.count(axis=1) >= 2).dropna()
+    else:
+        raw = standardized.dropna() @ pd.Series(projection["weights"])
+    factor = ((raw - projection["offset"]) / projection["std"]).loc[:cutoff]
+    if factor.empty or factor.index[-1] != cutoff or not np.isfinite(factor).all():
+        return None
+    state.update(factor_index=factor.index, factor_values=factor.to_numpy())
+    if "temporal_fit" in previous:
+        prior = ModelRun(**previous["temporal_fit"])
+        try:
+            series = TimeSeries(prior.series_id, factor.index, factor.to_numpy(), "ME")
+            fit = update_fitted_state(engine, series, prior)
+        except (IneligibleModelError, ValidationError):
+            return None
+        if fit is None:
+            return None
+        state["temporal_fit"] = {key: value for key, value in vars(fit).items() if key != "created_at"}
+    training = dict(histories)
+    for name, loading in state["loadings"].items():
+        pair = pd.concat((changes[name].rename("delta"), factor.rename("factor")), axis=1, join="inner")
+        gaps = np.flatnonzero(np.diff(_month_numbers(pair.index)) != 1)
+        if len(gaps):
+            pair = pair.iloc[gaps[-1] + 1:]
+        if len(pair) < state["policy"]["min_overlap"] or pair.index[-1] != cutoff:
+            return None
+        training[name] = replace(histories[name], timestamps=pair.index,
+                                 values=(pair.delta - loading * pair.factor).to_numpy())
+    return training, state
 
 
 def _temporal_fit(engine, state, family):

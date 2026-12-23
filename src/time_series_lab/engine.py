@@ -337,21 +337,27 @@ class ForecastEngine:
         if not isinstance(spec, ConfiguredSpec):
             validate_fit(series, spec)
         state, diagnostics = adapter.fit(series, spec)
+        return self._run_from_state(series, spec, adapter.version, state, diagnostics)
+
+    @staticmethod
+    def _run_from_state(series, spec, version, state, diagnostics) -> ModelRun:
         payload = {
             "series_id": series.series_id,
             "series_revision": series.revision,
             "cutoff": series.cutoff,
             "spec": spec,
-            "adapter_version": adapter.version,
+            "adapter_version": version,
             "state": state,
         }
+        if "parameter_source" in diagnostics:
+            payload["parameter_source"] = diagnostics["parameter_source"]
         return ModelRun(
             model_run_id=content_id("model", payload),
             series_id=series.series_id,
             series_revision=series.revision,
             cutoff=series.cutoff,
             spec=spec,
-            adapter_version=adapter.version,
+            adapter_version=version,
             state=state,
             diagnostics=diagnostics,
         )

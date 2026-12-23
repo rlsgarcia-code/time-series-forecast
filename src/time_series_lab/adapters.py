@@ -51,7 +51,7 @@ from .regime_switching import (
     hamilton_filter_gaussian,
 )
 from .state_space import kalman_filter_local_level
-from .volatility import fit_garch11
+from .volatility import fit_garch11, garch_variance
 
 
 def balanced_sample(distribution, n_paths, seed):
@@ -191,6 +191,10 @@ class EmpiricalLevelAdapter:
             raise ValidationError("EmpiricalLevelAdapter exige EmpiricalLevelSpec")
         return {"values": series.values}, {"nobs": len(series.values), "n_nonzero": int(np.count_nonzero(series.values))}
 
+    def update_state(self, series, run):
+        # The empirical distribution has no dynamic state.
+        return run.state
+
     def forecast(self, run, horizon, *, seed):
         _validate_horizon_paths(horizon, 1)
         values = run.state["values"]
@@ -218,6 +222,9 @@ class ConstantAdapter:
 
     def forecast(self, run, horizon, *, seed):
         return EmpiricalDistribution(self.simulate(run, horizon, 2, scenario=BaselineScenario(), seed=seed))
+
+    def update_state(self, series, run):
+        return {"level": float(series.values[-1])}
 
     def simulate(self, run, horizon, n_paths, *, scenario, seed):
         _validate_horizon_paths(horizon, n_paths)
@@ -265,6 +272,10 @@ class MedianAdapter(ResidualBootstrapAdapter):
         median = np.median(values)
         return self._state(spec, median, 0.0, 0.0, values - median), {"nobs": len(values)}
 
+    def update_state(self, series, run):
+        # The historical median and residual sample are both estimated quantities.
+        return run.state
+
 
 class DampedTrendAdapter(ResidualBootstrapAdapter):
     family = "damped_trend"
@@ -289,6 +300,9 @@ class DampedTrendAdapter(ResidualBootstrapAdapter):
         return self._state(spec, level, slope, spec.damping, residuals), {
             "nobs": len(values), "robust_slope": float(slope), "seasonal_period": period,
         }
+
+    def update_state(self, series, run):
+        return {**run.state, "level": float(series.values[-1])}
 
 
 class AR1Adapter:
@@ -330,6 +344,9 @@ class AR1Adapter:
             "stationary": bool(abs(phi) < 1),
         }
         return state, diagnostics
+
+    def update_state(self, series, run):
+        return {**run.state, "last_value": float(series.values[-1])}
 
     def forecast(
         self, run: ModelRun, horizon: int, *, seed: int
@@ -448,6 +465,10 @@ class ARIMAAdapter:
         }
         return state, diagnostics
 
+    def update_state(self, series, run):
+        # forecast() filters this history with the archived ARIMA coefficients.
+        return {**run.state, "history": tuple(float(value) for value in series.values)}
+
     def forecast(
         self, run: ModelRun, horizon: int, *, seed: int
     ) -> PredictiveDistribution:
@@ -514,24 +535,29 @@ class LocalLevelAdapter:
         )
         observation_variance = max(-gamma1, 1e-8)
         state_variance = max(gamma0 - 2 * observation_variance, 1e-8)
-        filtered = kalman_filter_local_level(
-            series.values,
-            initial_mean=float(series.values[0]),
-            initial_variance=spec.initial_variance,
-            state_variance=state_variance,
-            observation_variance=observation_variance,
-        )
-        state = {
-            "filtered_mean": float(filtered.filtered_mean[-1]),
-            "filtered_variance": float(filtered.filtered_variance[-1]),
-            "state_variance": state_variance,
-            "observation_variance": observation_variance,
-        }
+        state, filtered = self._filter(series, spec, state_variance, observation_variance)
         diagnostics = {
             "loglikelihood": filtered.loglikelihood,
             "nobs": int(series.values.size),
         }
         return state, diagnostics
+
+    @staticmethod
+    def _filter(series, spec, state_variance, observation_variance):
+        filtered = kalman_filter_local_level(
+            series.values, initial_mean=float(series.values[0]), initial_variance=spec.initial_variance,
+            state_variance=state_variance, observation_variance=observation_variance,
+        )
+        return {
+            "filtered_mean": float(filtered.filtered_mean[-1]),
+            "filtered_variance": float(filtered.filtered_variance[-1]),
+            "state_variance": state_variance,
+            "observation_variance": observation_variance,
+        }, filtered
+
+    def update_state(self, series, run):
+        return self._filter(series, run.spec, run.state["state_variance"],
+                            run.state["observation_variance"])[0]
 
     def forecast(
         self, run: ModelRun, horizon: int, *, seed: int
@@ -621,6 +647,10 @@ class LocalLinearTrendAdapter:
         covariance += spec.observation_variance * np.eye(horizon)
         return GaussianDistribution(design @ run.state["location"], covariance)
 
+    def update_state(self, series, run):
+        # All variances are specified. fit() only runs the Kalman filter.
+        return self.fit(series, run.spec)[0]
+
     def simulate(self, run, horizon, n_paths, *, scenario, seed):
         paths = self.forecast(run, horizon, seed=seed).sample(n_paths, seed=seed)
         return _post_process_scenario(paths, scenario)
@@ -685,6 +715,21 @@ class EnsembleAdapter:
         paths = self.simulate(run, horizon, run.spec.simulation_paths, scenario=BaselineScenario(), seed=seed)
         return EmpiricalDistribution(paths)
 
+    def update_state(self, series, run):
+        states = []
+        for model, state in zip(run.spec.models, run.state["states"], strict=True):
+            adapter = self._component(model)
+            validate_fit(series, model)
+            component = replace(run, spec=model, state=state)
+            update = getattr(adapter, "update_state", None)
+            if update is None:
+                return None
+            updated = update(series, component)
+            if updated is None:
+                return None
+            states.append(updated)
+        return {**run.state, "states": tuple(states)}
+
     def simulate(self, run, horizon, n_paths, *, scenario, seed):
         _validate_horizon_paths(horizon, n_paths)
         rng = np.random.default_rng(seed)
@@ -732,6 +777,12 @@ class GARCH11Adapter:
             "unconditional_variance": fit.omega / (1 - fit.alpha - fit.beta),
         }
         return state, diagnostics
+
+    def update_state(self, series, run):
+        state = run.state
+        centered = series.values - state["mean"]
+        variance = garch_variance(centered, state["omega"], state["alpha"], state["beta"])
+        return {**state, "last_return": float(centered[-1]), "last_variance": float(variance[-1])}
 
     def _paths(
         self,
@@ -853,6 +904,17 @@ class TwoRegimeGaussianAdapter:
             "message": str(result.message),
         }
         return state, diagnostics
+
+    def update_state(self, series, run):
+        state = run.state
+        try:
+            filtered = hamilton_filter_gaussian(
+                series.values, transition=state["transition"], means=state["means"],
+                standard_deviations=state["scales"],
+            )
+        except FloatingPointError as exc:
+            raise IneligibleModelError("estado de regimes não finito") from exc
+        return {**state, "last_probabilities": filtered.filtered_probabilities[-1].tolist()}
 
     def forecast(
         self, run: ModelRun, horizon: int, *, seed: int

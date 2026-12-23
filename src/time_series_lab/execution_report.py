@@ -167,40 +167,58 @@ class ExecutionReport:
         return self.workflow.analyze_month(self.workflow_id, output=output, period=period,
                                            forecast_id=self.forecast_id, **options)
 
-    def realized(self):
-        """First reported outcomes available now, evaluated with the original tree."""
+    @cached_property
+    def _subsequent_closings(self):
+        self._require_forecast()
+        return tuple(self.workflow.get_closing(self.workflow_id, target) for target in self.forecast.targets)
+
+    def _realized(self, *, inputs):
         self._require_forecast()
         fc = self.forecast
-        outputs = self.workflow._archived_outputs(self._state, fc)
+        outputs = None if inputs else self.workflow._archived_outputs(self._state, fc)
         rows = []
-        paths = fc.paths
-        for h, target in enumerate(fc.targets):
-            closing = self.workflow.get_closing(self.workflow_id, target)
+        paths = fc.input_paths if inputs else fc.paths
+        for h, (target, closing) in enumerate(zip(fc.targets, self._subsequent_closings, strict=True)):
             if closing is None:
                 continue
-            actual = self.workflow._realized_outputs(outputs, fc, closing["actuals"] | closing["known_actuals"])
+            actual = closing["actuals"] | closing["known_actuals"]
+            if not inputs:
+                actual = self.workflow._realized_outputs(outputs, fc, actual)
             signals = {}
-            if closing.get("previous_forecast_id") == self.forecast_id:
+            if not inputs and closing.get("previous_forecast_id") == self.forecast_id:
                 signals = {r["output_name"]: r for r in closing["scores"]}
-            for name, value in actual.items():
+            for name in paths:
+                if name not in actual:
+                    continue
+                value = actual[name]
                 draws = paths[name][:, h]
                 lo, hi = np.quantile(draws, [.025, .975])
-                mean = float(draws.mean())
+                mean = float(draws[0] if draws.min() == draws.max() else draws.mean())
                 # Exact empirical CRPS, using order statistics instead of all pairs.
                 n = len(draws)
                 spread = np.dot(2 * np.arange(n) - n + 1, np.sort(draws)) / n**2
                 score = signals.get(name, {})
-                rows.append(dict(output=name, target=target, horizon=h+1, actual=value, mean=mean,
+                key = {"input" if inputs else "output": name}
+                rows.append(dict(**key, target=target, horizon=h+1, actual=value, mean=mean,
                                  lower=lo, upper=hi, covered=lo <= value <= hi, error=value-mean,
                                  crps=np.abs(draws - value).mean() - spread,
                                  **{k: score.get(k) for k in ("z", "signals", "cusum", "ewma")}))
         return pd.DataFrame(rows)
+
+    def realized(self):
+        """First reported outcomes available now, evaluated with the original tree."""
+        return self._realized(inputs=False)
+
+    def input_realized(self):
+        """First reported input outcomes against the archived forecast paths."""
+        return self._realized(inputs=True)
 
     def to_frames(self, *, detail="summary", horizon=1, include_realized=False):
         from .execution_export import frames
         tables = frames(self, detail, horizon)
         if include_realized and self.forecast:
             tables["realized"] = self.realized()
+            tables["input_realized"] = self.input_realized()
         return tables
 
     def to_json(self, path=None, **options):
@@ -272,6 +290,10 @@ class VariableReport:
         self.report._require_forecast()
         fc = self.report.forecast
         return distribution_frame(fc.targets, fc.input_paths[self.name])
+
+    def realized(self):
+        rows = self.report.input_realized()
+        return rows.loc[rows["input"] == self.name].reset_index(drop=True) if not rows.empty else rows
 
     def decomposition(self):
         self.report._require_forecast()

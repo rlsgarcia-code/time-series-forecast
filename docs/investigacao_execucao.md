@@ -305,5 +305,119 @@ de origem, pois a versão completa inclui históricos e pode conter realizados.
    `horizon` da exportação escolhe o mês da comparação de correlações. Mudar
    o mês no gráfico só muda a leitura da previsão. Nenhuma interação refaz o ajuste.
 
+### Inspecione uma variável ao longo do backtest
+
+O HTML da execução mostra a previsão arquivada de um único corte. Com
+`include_realized=True`, o seletor de série também mostra, para cada entrada,
+os primeiros realizados dos fechamentos posteriores e a contagem dentro da
+faixa de 95%. O denominador inclui somente meses com realizado.
+
+Para navegar pelos cortes de um backtest, exporte o resultado do replay.
+
+```python
+backtest = app.run_monthly_backtest(workflow_id)
+backtest.to_html("backtest.html")
+```
+
+Para navegar pela estrutura de cálculo em tela cheia, capture o grafo ao executar
+o backtest.
+
+```python
+backtest = app.run_monthly_backtest(workflow_id, include_graph=True)
+backtest.to_html("backtest-grafo.html")
+```
+
+O controle flutuante **Corte** muda a data de todo o painel. O menu **Backtest**
+reúne política, série, seleção direta do corte e opções para recolher ou expandir
+grupos. A seleção em **Série** destaca o nó correspondente e expande seu grupo
+quando necessário. Clicar em uma entrada ou saída no grafo também atualiza a
+seleção em **Série**. Os nós mostram os valores disponíveis naquele corte,
+incluindo entradas previstas, entradas dadas,
+constantes, operações e resultados. As setas indicam a operação. Na subtração,
+divisão e potência, os números indicam a ordem dos operandos. Clique em uma
+entrada prevista para abrir a janela flutuante de projeção e realizados.
+No desktop, arraste a janela pela barra de título ou redimensione pelo canto
+inferior direito. O controle **Organizar janelas**, ao lado do zoom, distribui
+os painéis abertos sem sobreposição. O zoom atua no grafo. Em telas estreitas,
+alterne entre os painéis na barra **Janelas abertas**. O gráfico continua visível durante
+o ajuste de parâmetros. Feche uma janela com o botão × ou a tecla Esc.
+Uma entrada dada mostra o valor observado no nó e o calendário planejado no
+gráfico. Uma operação intermediária ou constante abre seu valor no corte e
+mantém a série selecionada para a projeção acumulada.
+
+Arraste o fundo do canvas para navegar e use a roda do mouse ou os botões
+para ampliar. Os nós usam posições fixas e encaixam em posições livres
+durante o arraste. **Enquadrar** restaura o layout inicial. Grupos e subtotais
+da árvore têm controles de expansão. Os grupos começam recolhidos quando
+o grafo tem mais de 28 nós. Uma entrada compartilhada continua visível enquanto
+houver um caminho visível que a use.
+
+O botão **Acumulado** mostra a série selecionada no grafo ou no menu **Backtest**,
+com o total da árvore como seleção inicial. A janela usa o intervalo inclusivo entre
+**De** e **Até**. Se o intervalo atravessa o corte, soma os valores já disponíveis
+no diário até o corte à projeção dos meses seguintes. Para calcular a faixa de
+95%, soma os meses em cada trajetória e só depois calcula os quantis.
+Um mês histórico ausente ou um horizonte sem previsão deixa o acumulado em aberto.
+
+No **Acumulado**, o ícone de barras abre a comparação por corte para a mesma
+série, janela de calendário e política selecionada. A barra de projeção usa
+o realizado disponível no corte para a parte histórica e a previsão emitida
+para os meses seguintes. A barra de realizado usa esse mesmo histórico e os
+primeiros realizados posteriores do replay. O erro é o realizado menos a
+projeção e tem escala própria no mesmo gráfico. Janelas totalmente históricas
+mostram apenas o realizado. Janelas incompletas ficam sem erro, e **Valores por
+corte** mostra os números exatos de cada barra.
+
+O botão **MAE** abre o resumo em H1 por nível, ponderado pela quantidade de
+pares avaliáveis de cada saída. Na mesma janela, escolha o horizonte e consulte
+o MAE de cada saída do replay. A segunda tabela
+mostra o MAE dos candidatos por entrada e das combinações por saída e nível,
+com a evidência interna da seleção associada ao corte. Com uma política de
+um vencedor por entrada, a seleção ainda testa vários candidatos individuais
+e normalmente avalia uma única combinação na árvore. Os MAEs da seleção
+usam as origens internas. Os MAEs do replay usam as emissões do experimento.
+
+O grafo é opcional porque a exportação revela a estrutura das fórmulas e os
+valores dos nós, o treino e os cenários calculados. O código das funções privadas fica na aplicação. Trate o HTML
+como dado da mesma sensibilidade que os históricos. Um valor indisponível no
+corte aparece como um traço.
+
+Na inspeção de uma entrada prevista ou folha derivada, o ícone **Ampliar gráfico
+e mostrar treino** inclui o realizado dentro da janela de ajuste e os valores
+ajustados até o corte. O ajuste de uma folha composta aplica a fórmula aos
+ajustes das entradas nos meses em comum e aos valores conhecidos na época.
+Nas entradas com fator comum, o ajuste recompõe o nível a partir da diferença
+própria e do fator daquele mês.
+
+O ícone **Comparar modelos** abre os candidatos da seleção associada ao corte.
+Em folhas com várias entradas, escolha a variável a substituir. O MAE, CRPS,
+cobertura e número de origens da tabela referem-se à seleção interna
+da entrada. Clique em um candidato para ver a prévia e sua ficha com as
+equações, os parâmetros e o estado no corte. A prévia de uma folha substitui
+uma entrada por vez e mantém os demais caminhos da emissão. Quando a
+especificação não está disponível ou o candidato perde elegibilidade no corte,
+a tabela informa o motivo.
+
+Em **Ajustar parâmetros**, cada slider percorre valores discretos calculados
+pelo motor para o HTML offline. Cada cenário varia um parâmetro por vez.
+O gráfico usa a trajetória média e a faixa de 95% do cenário. MAE, CRPS e
+cobertura usam apenas os pares com realizado naquele corte. Nenhuma escolha
+ou ajuste é gravado. **Voltar à emissão** restaura a previsão publicada.
+
+Selecione **Política**, **Série** e **Data de corte**. O gráfico marca o corte
+na régua de datas e mostra os meses projetados, a média, a faixa central de
+95% e os realizados disponíveis. Abra **Valores de cada mês** para ver os limites
+e saber se o valor ficou dentro da faixa.
+
+**Cobertura deste corte** divide o número de realizados dentro da faixa pelo
+número de meses com previsão e realizado naquele corte. **Cobertura por horizonte**
+usa vários cortes da mesma política. H1 reúne todas as previsões de um mês à
+frente. H2 reúne as de dois meses à frente. Um denominador zero aparece como
+um traço. As contagens usam os pares disponíveis em cada política. Para comparar
+somente pares comuns às políticas, use `by_horizon` para as saídas e
+`input_comparison` para as entradas. Para uma entrada conhecida, a faixa pontual
+mostra o valor planejado no corte e a cobertura indica se o realizado coincidiu
+com esse valor.
+
 Execute `uv run python -m pytest tests/test_execution_report.py` para conferir recarga,
 identidade da emissão, causalidade, lacunas, alternativas, configuração manual e exportações.

@@ -19,11 +19,12 @@ class OperationalFitError(IneligibleModelError):
         super().__init__(" | ".join(f"{r['input']} ({r['family']}): {r['reason']}" for r in rejections))
 
 
-def fit_for_issue(engine, series, name, spec, seed, fits, factor=None):
+def fit_for_issue(engine, series, name, spec, seed, fits, factor=None, fit_builder=None):
     key = (name, _spec_id(spec))
     if key not in fits:
         try:
-            fit = engine._make_run(series, spec)
+            fit = (fit_builder(name, series, spec) if fit_builder is not None
+                   else engine._make_run(series, spec))
             # Match composition's seed and horizon for eligibility checks on stochastic adapters.
             adapter_for(engine.models, spec).forecast(fit, 24, seed=_origin_seed(seed, series.cutoff, "publication", name))
         except IneligibleModelError as error:
@@ -36,9 +37,10 @@ def fit_for_issue(engine, series, name, spec, seed, fits, factor=None):
     return result
 
 
-def resolve_fit(engine, series, name, preferred, seed, fits, rejections, declaration=None, factor=None):
+def resolve_fit(engine, series, name, preferred, seed, fits, rejections, declaration=None, factor=None,
+                fit_builder=None):
     try:
-        return fit_for_issue(engine, series, name, preferred, seed, fits, factor)
+        return fit_for_issue(engine, series, name, preferred, seed, fits, factor, fit_builder)
     except IneligibleModelError as error:
         fallback = effective_fallback(engine, series, preferred)
         entry = {"input": name, "series_id": series.series_id, "cutoff": series.cutoff,
@@ -53,7 +55,7 @@ def resolve_fit(engine, series, name, preferred, seed, fits, rejections, declara
             if spec == preferred or spec.family not in engine.models.families:
                 continue
             try:
-                replacement = fit_for_issue(engine, series, name, spec, seed, fits, factor)
+                replacement = fit_for_issue(engine, series, name, spec, seed, fits, factor, fit_builder)
             except IneligibleModelError as failure:
                 entry.setdefault("fallback_rejections", []).append({"family": spec.family, "reason": str(failure)})
             else:

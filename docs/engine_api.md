@@ -463,8 +463,12 @@ A [seleção conjunta](selecao_conjunta.md) é opcional em
 `CompositionPolicy(joint_search=JointSearchPolicy(objective=...))`. Em
 `engine.backtest_expression`, passe também `publication_policy` e
 `publication_sample=(n_paths, seed)` para verificar o contrato no corte atual.
-`workflow.replay(..., reference="local", budgets=orcamentos)` recebe a chave de uma
+`workflow.run_monthly_backtest(..., reference="local", budgets=orcamentos)` recebe a chave de uma
 política de comparação e um DataFrame opcional de orçamentos por folha e versão.
+Passe `data=MonthlyData(...)` e `hierarchy=arvore` para avaliar diretamente um
+conjunto de séries e seu calendário de disponibilidade. O mesmo objeto pode ser
+passado como terceiro argumento de `start_workflow()` e a `close_months()`.
+[Carregamento direto e registro mensal](publicacao_e_replay.md#a-partir-de-uma-tabela-de-realizados).
 `ReplayReport` expõe `input_levels`, `input_comparison`, `factor_performance`,
 `factor_contributions` e `economic_comparison`.
 [Exemplo de integração e interpretação](fator_comum.md#replay-para-a-aplicação-consumidora)

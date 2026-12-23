@@ -52,7 +52,7 @@ def main():
                 (item["target"].date().isoformat(), item["horizon"], round(item["mean"], 3))
                 for item in decision["violations"]
             ])
-        report = app.replay(
+        report = app.run_monthly_backtest(
             "demo", start="2025-02-28", end="2025-10-31", output="total", cumulative_window=(1, 3),
             policies={"block": ReplayPolicy(BLOCK), "alternative": ReplayPolicy(ALTERNATIVE)},
         )

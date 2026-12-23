@@ -3,12 +3,254 @@
 Laboratório e motor Python, em português, para caracterização de séries temporais, comparação de
 modelos, forecasting probabilístico, simulação, avaliação de risco e monitoramento sequencial.
 
+## Comece aqui com um modelo por entrada e backtest mensal da árvore
+
+Para uma folha como $Y=A\cdot B\cdot C+D$, o Lab ajusta e pontua cada candidato
+elegível de $A$, $C$ e $D$ separadamente em cortes históricos. Se $B$ é conhecido,
+ele entra com o valor disponível em cada corte. A política automática propõe os
+candidatos conforme o histórico de cada entrada. Com `preselect_top_k=1` e
+`max_combinations=1`, segue apenas o vencedor de cada entrada pelo CRPS individual.
+Se uma entrada é compartilhada por várias folhas, todas usam o mesmo modelo.
+
+Em cada emissão, o Lab simula as entradas, aplica as fórmulas das folhas em cada
+trajetória e soma as saídas até o total. O backtest mede MAE, CRPS e cobertura nas
+folhas e nos agregados. Essas métricas mostram como os vencedores individuais se
+saíram na árvore.
+
+### Instale no ambiente da aplicação
+
+Instale com `pip` o wheel que inclui `MonthlyData` e `sync_workflow`.
+
+```bash
+python -m pip install /caminho/para/time_series_lab-0.5.0-py3-none-any.whl
+```
+
+### Rode com seus dados, sua árvore e suas fórmulas
+
+Crie um script na sua aplicação. Aqui a origem é um CSV em formato longo,
+com uma linha por mês e entrada, nas colunas `mes,entrada,valor`. Use datas
+como `2025-12-31` e valores numéricos como `123.45`. Ao ler Excel, SQL ou
+DataFrames existentes, adapte apenas a leitura e o mapeamento das colunas
+para esse contrato. O SQLite abaixo é a base de trabalho do Lab.
+
+```python
+from pathlib import Path
+
+import pandas as pd
+from time_series_lab import (
+    AR1Spec, ARIMASpec, BacktestConfig, CompositionPolicy, ConstantSpec,
+    DampedTrendSpec, EmpiricalLevelSpec, HierarchyNode, HierarchyVersion,
+    InputCandidatePolicy, LocalLevelSpec, MedianSpec, MonthlyData,
+    MonthlyWorkflow, ReplayPolicy, open_engine,
+)
+
+def adaptar_csv(caminho, corte):
+    tabela = pd.read_csv(caminho)
+    tabela["mes"] = pd.to_datetime(tabela["mes"], format="%Y-%m-%d", utc=True)
+    realizados = tabela.pivot(index="mes", columns="entrada", values="valor").sort_index()
+    return MonthlyData(realizados, initial_cutoff=corte)
+
+
+# Use no CSV os nomes de entrada que aparecem nas suas fórmulas.
+dados = adaptar_csv("realizados.csv", corte="2025-12-31")
+arvore = HierarchyVersion((
+    HierarchyNode("raiz", None, "total", "total"),
+    HierarchyNode("grupo", "raiz", "group", "grupo_a"),
+    HierarchyNode("a", "grupo", "leaf", "folha_a", "formula_a", "1"),
+    HierarchyNode("b", "raiz", "leaf", "folha_b", "formula_b", "1"),
+))
+formulas = {
+    ("formula_a", "1"): lambda v: v["volume_a"] * v["taxa"] + v["ajuste"],
+    ("formula_b", "1"): lambda v: v["volume_b"] * v["taxa"],
+}
+
+# Cada especificação declarada entra na avaliação da sua variável.
+candidatos = InputCandidatePolicy((
+    EmpiricalLevelSpec(), DampedTrendSpec(), ARIMASpec(order=(1, 1, 0)),
+    LocalLevelSpec(), AR1Spec(), MedianSpec(lookback=12), ConstantSpec(),
+))
+por_entrada = {
+    nome: candidatos for nome in ("volume_a", "volume_b", "taxa", "ajuste")
+}
+treino = BacktestConfig(initial_train_size=24, horizon=24, step=1)
+top1 = CompositionPolicy(preselect_top_k=1, max_combinations=1, coverage_range=None)
+
+# Caminhos da aplicação. A instalação do pacote pode estar em outro diretório.
+destino = Path("saida_lab")
+destino.mkdir(exist_ok=True)
+workflow_id = "minha-arvore"
+with open_engine(str(destino / "forecast.sqlite3")) as engine:
+    app = MonthlyWorkflow(engine, formulas=formulas)
+    recibos = app.sync_workflow(
+        workflow_id, arvore, dados,
+        backtest=treino, input_policies=por_entrada, composition_policy=top1,
+    )
+    relatorio = app.run_monthly_backtest(
+        workflow_id,
+        policies={"top1": ReplayPolicy(composition_policy=top1, review_every=0)},
+        include_graph=True,
+    )
+    relatorio.to_html(destino / "backtest.html")
+
+h1 = relatorio.by_horizon.query("kind == 'point' and horizon == 1")
+print(h1[["output", "n", "mae", "crps", "coverage"]].to_string(index=False))
+```
+
+```bash
+python meu_backtest.py
+open saida_lab/backtest.html  # macOS
+```
+
+1. **Adapte a origem.** Entregue ao `MonthlyData` uma tabela com um índice
+   mensal de fim de mês e uma coluna por entrada. A chave `mes,entrada` é única,
+   e cada série precisa estar presente no corte inicial e em todos os meses
+   seguintes. Séries podem começar em meses diferentes. Escolha um corte com
+   mais meses de histórico do que `initial_train_size` e reserve meses
+   posteriores para avaliar as emissões. Os períodos sem realizado ficam sem
+   erro calculável.
+2. **Monte o grafo.** Dê um ID e um pai a cada nó e ligue cada folha ao par
+   `(id_da_formula, versão)`. As funções recebem um dicionário de variáveis do
+   Lab. Grupos e total somam seus filhos por trajetória. Aqui as duas folhas
+   compartilham `taxa`. Se uma entrada for dada, passe seu nome em `known` e
+   sua tabela em `vintages` ao `MonthlyData`. Use `input_name,target,as_of,value`,
+   com fuso explícito e os valores conhecidos em cada corte para os 24 alvos.
+3. **Selecione um modelo por entrada.** `InputCandidatePolicy` testa os
+   candidatos declarados em cortes internos e registra os motivos de
+   inelegibilidade. O menor CRPS entre os candidatos elegíveis orienta a
+   escolha por variável. Com `preselect_top_k=1` e orçamento de uma combinação, o motor
+   avalia apenas a árvore formada por esses vencedores. `coverage_range=None`
+   mantém a cobertura no relatório, sem usá-la como filtro. O ciclo mensal
+   incorpora novos realizados e pode recorrer às alternativas operacionais
+   para recuperar uma emissão quando necessário.
+4. **Explore o HTML.** Use o slider de corte e clique em uma variável ou folha.
+   A janela mostra previsão, realizado e cobertura. Os ícones abrem o ajuste
+   histórico e os candidatos do backtest. Use **Acumulado** para escolher a
+   janela de meses, **MAE** para comparar níveis e **Organizar janelas** para
+   distribuir as inspeções abertas. O HTML é autocontido e carrega valores e
+   estrutura do grafo.
+
+[Adaptador Excel](docs/adaptador_excel.md) · [Guia do painel](docs/investigacao_execucao.md#inspecione-uma-variável-ao-longo-do-backtest).
+
+`sync_workflow()` cria o workflow se o ID ainda estiver livre nessa base. Por
+padrão, seleciona um vencedor por entrada pelo CRPS no corte inicial. Nas
+execuções seguintes, use a mesma base, ID e corte inicial. O método confere
+os dados já registrados e devolve recibos só para os fechamentos novos.
+Consulte `recibo["publication"]` para saber se houve emissão.
+
+**Reajuste mensal.** Cada fechamento incorpora o novo realizado. Por padrão,
+também reestima os parâmetros dos modelos vigentes com o histórico atualizado e a
+janela aprovada. Veja a política trimestral abaixo para reestimar com menor frequência.
+
+**Nova busca.** O recibo recomenda revisão no fim do trimestre, quando o
+monitoramento sinaliza um desvio persistente, quando a publicação falha ou
+quando há substituições em dois fechamentos consecutivos. Consulte
+`recibo["review_recommended"]` para decidir quando chamar `app.review_models()`.
+Uma troca pelo resultado da revisão exige aprovação e
+vale para a próxima emissão. Após uma correção retroativa, o recibo de
+`reload_history()` também pode recomendar revisão. Nesse caso, a avaliação
+com o histórico revisado é exploratória.
+[Gatilhos e aprovação](docs/sqlite_e_fechamento_mensal.md#revisar-e-aprovar-a-seleção).
+
+`run_monthly_backtest()` usa o diário desse ID e avalia a política inicial
+registrada em uma base isolada. O backtest reajusta os modelos elegíveis a cada
+fechamento. A coluna `n` conta as previsões com realizado no horizonte de um mês.
+
+O mesmo fluxo aceita outras fórmulas, grupos e entradas. Se todas as entradas
+forem previstas, omita `known` e `vintages`. Para declarar exatamente as famílias
+que devem competir ou mudar a janela de ajuste, veja a
+[seleção de candidatos por entrada](docs/selecao_mensal_configuravel.md).
+
+Ao receber novos meses, atualize `MonthlyData` e execute `sync_workflow()` novamente.
+Cada fechamento novo avalia a previsão vigente, atualiza o monitoramento e tenta
+emitir os próximos 24 meses. Para corrigir valores já registrados, use
+`reload_history()`. Para alterar a estrutura, use `activate_hierarchy()`.
+[Operação mensal e recarga de histórico](docs/sqlite_e_fechamento_mensal.md).
+
+### Reestime os parâmetros a cada trimestre
+
+O Lab continua incorporando os realizados e emitindo previsões todo mês. Com
+`RefitPolicy(every_months=3)`, as reestimativas programadas acontecem nos
+fechamentos de março, junho, setembro e dezembro.
+
+```python
+from time_series_lab import RefitPolicy, ReplayPolicy
+
+trimestral = RefitPolicy(every_months=3)
+
+# Na criação, passe a política a sync_workflow.
+recibos = app.sync_workflow(workflow_id, arvore, dados, refit_policy=trimestral)
+
+# Para configurar um workflow existente a partir da próxima emissão.
+app.set_refit_policy(workflow_id, trimestral)
+
+# Compare as duas frequências no mesmo diário.
+relatorio = app.run_monthly_backtest(workflow_id, policies={
+    "mensal": ReplayPolicy(refit_policy=RefitPolicy()),
+    "trimestral": ReplayPolicy(refit_policy=trimestral),
+})
+h1 = relatorio.by_horizon.query("kind == 'point' and horizon == 1")
+print(h1[["policy", "output", "n", "mae", "bias", "crps", "coverage"]])
+```
+
+Use o trecho com o motor aberto. Se o workflow tem um contrato de publicação,
+passe o mesmo contrato em `publication_policy` nas duas instâncias de `ReplayPolicy`.
+Esse backtest reexecuta a seleção inicial com a mesma configuração nas duas
+políticas. Reestimação de parâmetros e revisão da seleção são operações separadas.
+
+- **Entre reestimativas**, AR(1) usa o último realizado, ARIMA refiltra o
+  histórico com os coeficientes fixos, nível local atualiza o estado com as
+  variâncias fixas e tendência amortecida ancora a previsão no nível observado,
+  preservando a inclinação, o amortecimento e a distribuição dos resíduos.
+  Mediana e nível empírico mantêm a distribuição estimada até o reajuste,
+  pois essas famílias não têm estado dinâmico. No fator comum, a base e as
+  sensibilidades ficam fixas enquanto o Lab atualiza o fator observado.
+- **Desvio persistente** nos sinais do fechamento antecipa a reestimação das
+  entradas previstas usadas na saída sinalizada. Configure
+  `on_persistent_drift=False` para desativar esse gatilho.
+- **Revisão material** via `reload_history()` antecipa a reestimação de uma entrada
+  quando `|novo − anterior| > tolerância_absoluta + tolerância_relativa × |anterior|`.
+  Os padrões são 0 e 5%. Uma competência histórica adicionada também dispara
+  o gatilho. Use `revision_relative_tolerance=None` para desativá-lo.
+- **Uma especificação nova ou sem atualização de estado compatível** recebe
+  um novo ajuste. Essa alternativa também se aplica a adaptadores sem suporte
+  à atualização de estado e ao tratamento de outliers por MAD, que depende do
+  histórico de treino.
+
+O campo `recibo["publication"]["refit"]` mostra a ação, o motivo e a data-base
+dos parâmetros por entrada. No backtest, consulte `relatorio.events`. A avaliação
+usa o realizado registrado em cada corte, incluindo a versão da base que estava
+disponível naquele fechamento.
+
+O exemplo sintético [replay_refit.py](examples/replay_refit.py) avalia os mesmos
+12 meses em duas folhas e no total. Para reproduzir no ambiente de desenvolvimento,
+execute `uv run python -m examples.replay_refit`.
+
+| Reajuste | Reestimativas após a emissão inicial | MAE H1 do total | CRPS H1 do total | Cobertura H1 do total |
+|---|---:|---:|---:|---:|
+| Mensal | 36 | 2,930 | 2,024 | 12/12 |
+| Trimestral | 12 | 3,341 | 2,337 | 10/12 |
+
+Nesse cenário, a menor frequência reduziu as reestimativas e elevou o erro.
+Use os mesmos cortes e a mesma configuração de seleção para comparar com suas séries.
+
 ## Investigação de uma execução mensal
 
 Use `workflow.inspect_execution(workflow_id, base_date="2026-10-31")` para consultar a decisão
 do corte, inclusive quando nenhuma previsão foi publicada. O [guia de integração](docs/investigacao_execucao.md)
 mostra como ligar os logs, investigar modelos e fator comum, conferir a árvore e exportar JSON e HTML.
 O [Notebook 18](notebooks/18_investigacao_execucao.ipynb) reproduz o fluxo até o primeiro realizado.
+Para inspecionar o backtest por variável, exporte `relatorio.to_html("backtest.html")`
+após `run_monthly_backtest()`. O HTML permite escolher política, série e corte para
+ver a projeção, os realizados e a cobertura por horizonte.
+Para abrir o grafo interativo em tela cheia, use
+`app.run_monthly_backtest(workflow_id, include_graph=True)` antes de exportar.
+O grafo mostra as operações e os valores no corte. Clique em um nó para
+abrir sua projeção. A barra flutuante muda o corte de todo o painel.
+Abra **Acumulado** para escolher o intervalo da série selecionada e **MAE** para
+comparar as saídas do replay por nível e os modelos testados na seleção.
+Na janela da folha, use os ícones para ampliar o gráfico com treino e ajuste
+ou comparar modelos, consultar as equações e experimentar parâmetros temporários.
+[Grafo, acumulado e cobertura por variável](docs/investigacao_execucao.md#inspecione-uma-variável-ao-longo-do-backtest).
 Para automatizar a exportação após cada fechamento, siga o [roteiro para o agente da aplicação consumidora](docs/agente_relatorio_mensal.md).
 
 ## Publicação e replay mensal na versão 0.5.0
@@ -25,6 +267,10 @@ Se a projeção falhar, o motor pode tentar uma combinação qualificada e regis
 o fechamento sem emissão quando as tentativas se esgotarem. Consulte
 `resultado["publication"]` antes de exibir uma previsão como atual.
 
+Use `workflow.run_monthly_backtest()` para executar o backtest dos fechamentos mensais.
+Se você parte de um DataFrame ou de um dicionário de séries, use
+[`MonthlyData`](docs/publicacao_e_replay.md#a-partir-de-uma-tabela-de-realizados)
+para separar o histórico inicial, as entradas conhecidas e os fechamentos.
 Execute `uv run python examples/replay_monthly.py` para comparar duas políticas
 sobre os mesmos dados sintéticos. O relatório separa continuidade, MAE, viés, CRPS,
 PIT e calibração de intervalos mensais e acumulados. O guia também mostra como
@@ -68,7 +314,7 @@ fechamentos e decisões de seleção entre reinícios.
 | Implantação | `start_workflow()` | Valida históricos e calendário, faz o backtest das combinações e publica os próximos **24 meses** para folhas, grupos e total. |
 | A cada mês fechado | `close_month()` | Compara os realizados com a **previsão de um mês à frente já publicada**, atualiza PIT, CUSUM e EWMA e emite mais 24 meses. Reajusta as especificações elegíveis e atualiza o baseline de entradas que mudaram de estado. |
 | Contrato opcional | `set_publication_policy()`, `get_publication()` | Declara limites de média e recupera o resultado do corte, as violações e a última emissão válida. |
-| Comparar políticas | `replay()` | Reprocessa o diário em bases isoladas, com revisões de dados e decisões de seleção simuladas. |
+| Comparar políticas | `run_monthly_backtest()` | Processa um `MonthlyData` ou reexecuta o diário em bases isoladas. |
 | Consulta e auditoria | `get_latest_forecast()`, `get_closing()`, `get_hierarchy()` | Recupera distribuições, sinais e a versão da árvore usada no fechamento. O mesmo lote reenviado retorna o resultado gravado. |
 | Impacto por variável | `explain_projection()`, `analyze_month()` | Usa Shapley para explicar a projeção e o erro assinado quando há realizado. O fechamento guarda as duas atribuições, e a consulta aceita uma data-base histórica. [Exemplo mensal](docs/sqlite_e_fechamento_mensal.md#explicar-o-erro-no-fechamento-e-a-partir-de-uma-data-base) |
 | Fim do trimestre ou desvio persistente | `review_models()` | Compara a combinação vigente e as alternativas nas mesmas origens e vintages. Retorna CRPS, cobertura e número de avaliações por horizonte. A aplicação decide quando disparar a revisão. |
@@ -723,7 +969,7 @@ sistema e seus limites estão em [`docs/system_vision.md`](docs/system_vision.md
 Cada notebook possui plano em `docs/plano_notebook_XX.md`, funções matemáticas explícitas,
 exercícios, gabarito e testes rápidos.
 
-## 5. Instalação local no macOS
+## 5. Ambiente de desenvolvimento e notebooks no macOS
 
 Instale as ferramentas de linha de comando da Apple e o `uv`:
 

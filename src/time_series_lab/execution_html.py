@@ -49,11 +49,13 @@ def _range(row):
     return _num(row["lower"]) + " a " + _num(row["upper"])
 
 
-def _band(rows, actual, *, compact=False):
+def _band(rows, actual, *, compact=False, cutoff=None, anchor=None):
     """One x position per month. Never interpolate or impute missing outcomes."""
     width, height, left, right, top, bottom = 840, 220 if compact else 330, 108, 47, 16, 40
     values = [r[k] for r in rows for k in ("lower", "upper", "mean")]
     values.extend(r["actual"] for r in actual.values())
+    if anchor is not None:
+        values.append(anchor)
     low, high = min(values), max(values)
     pad = (high - low) * .08 or max(abs(low) * .02, 1.)
     low, high = low - pad, high + pad
@@ -62,8 +64,9 @@ def _band(rows, actual, *, compact=False):
         label = _num(v, places)
         return label if len(label) <= 8 else f"{v:.2g}".replace(".", ",")
     n = len(rows)
-    dx = (width - left - right) / max(1, n-1)
-    x = lambda i: left + dx * i
+    offset = int(cutoff is not None)
+    dx = (width - left - right) / max(1, n-1 + offset)
+    x = lambda i: left + dx * (i + offset)
     y = lambda v: top + (high-v) / (high-low) * (height-bottom-top)
     def points(key):
         return [f'{x(i):.2f},{y(r[key]):.2f}' for i, r in enumerate(rows)]
@@ -75,13 +78,23 @@ def _band(rows, actual, *, compact=False):
                      f'<text x="{left-12}" y="{y(v)+5}" text-anchor="end">{tick(v)}</text>')
     if low < 0 < high:
         graph.append(f'<path class="zero" d="M{left} {y(0)}H{width-right}"/>')
+    if cutoff:
+        graph.append(f'<path class="cutoff" d="M{left} {top}V{height-bottom}"/>'
+                     f'<text class="cutoff-label" x="{left}" y="{height-9}">Corte · {_month(cutoff)}</text>')
+    if anchor is not None:
+        graph.append(f'<circle class="anchor" cx="{left}" cy="{y(anchor)}" r="5">'
+                     f'<title>Último realizado no corte · {_num(anchor)}</title></circle>')
     for lower, upper, style in [("lower", "upper", "outer"), ("q25", "q75", "inner")]:
         if lower in rows[0]:
             polygon = " ".join(points(lower) + points(upper)[::-1])
             graph.append(f'<polygon class="{style}" points="{polygon}"/>')
     graph.append(f'<polyline class="mean" points="{" ".join(points("mean"))}"/>')
-    for i in sorted({round(j*(n-1)/5) for j in range(6)}):
-        graph.append(f'<text x="{x(i)}" y="{height-9}" text-anchor="middle">{_month(rows[i]["target"])}</text>')
+    labels = {round(j*(n-1)/5) for j in range(6)}
+    if cutoff and n > 4:
+        labels.discard(0)
+    for label_index, i in enumerate(sorted(labels)):
+        graph.append(f'<text class="date-tick tick-{label_index}" x="{x(i)}" y="{height-9}" '
+                     f'text-anchor="middle">{_month(rows[i]["target"])}</text>')
     if not compact:
         graph.append(f'<g class="cursor" transform="translate({x(0)},0)">'
                      f'<path d="M0 {top}V{height-bottom}"/><circle cy="{y(rows[0]["mean"])}" r="5"/></g>')
@@ -89,7 +102,9 @@ def _band(rows, actual, *, compact=False):
         obs = actual.get(r["horizon"])
         if obs:
             cls = "observed" if obs["covered"] else "outside"
-            graph.append(f'<circle class="{cls}" cx="{x(i)}" cy="{y(obs["actual"])}" r="6"/>')
+            description = "Dentro da faixa" if obs["covered"] else "Fora da faixa"
+            graph.append(f'<circle class="{cls}" cx="{x(i)}" cy="{y(obs["actual"])}" r="6">'
+                         f'<title>{_month(r["target"])} · {_num(obs["actual"])} · {description}</title></circle>')
         if not compact:
             graph.append(f'<rect class="hit" x="{x(i)-dx/2}" width="{dx}" y="{top}" height="{height-top-bottom}" '
                          f'data-x="{x(i)}" data-y="{y(r["mean"])}" data-index="{i}"/>')
@@ -106,12 +121,11 @@ def _reading(r, obs, metric, part, *, hidden):
         note = ("Dentro" if obs["covered"] else "Fora") + " da faixa de 95%."
         if obs.get("z") is not None:
             note += f' Surpresa z = {_num(obs["z"])}.'
-    elif part:
-        pairs += [("Último nível", _num(part["last"])), ("Efeito comum", _num(part["factor"], 3)),
-                  ("Parte própria", _num(part["own"], 3))]
-        note = "O último nível somado aos dois efeitos acumulados resulta na média."
     else:
         note = "Sem realizado nesta consulta."
+    if part:
+        pairs += [("Último nível", _num(part["last"])), ("Efeito comum", _num(part["factor"], 3)),
+                  ("Parte própria", _num(part["own"], 3))]
     if r["negative_probability"] > 0:
         note += f' {_pct(r["negative_probability"])} das simulações ficaram abaixo de zero.'
     if metric is not None:
@@ -132,8 +146,11 @@ def _explorer(data):
     for key in ("outputs", "inputs"):
         for r in data.get(key, []):
             groups[key, r["name"]].append(r)
-    for r in data.get("realized", []):
-        actuals[r["output"]][r["horizon"]] = r
+    for key, name_field, group in (("realized", "output", "outputs"), ("input_realized", "input", "inputs")):
+        for r in data.get(key, []):
+            actuals[group, r[name_field]][r["horizon"]] = r
+    cutoff = data["summary"][0]["cutoff"]
+    anchors = {r["input"]: r["value"] for r in data.get("history", []) if r["date"] == cutoff}
     for r in data.get("decomposition", []):
         parts[r["input"]][r["target"]] = r
     metrics = {r["output"]: r["by_horizon"] for r in data.get("backtest_metrics", [])}
@@ -142,7 +159,7 @@ def _explorer(data):
     for index, (key, name) in enumerate(ordered):
         output = key == "outputs"
         rows = groups[key, name]
-        actual = actuals[name] if output else {}
+        actual = actuals[key, name]
         by_h = metrics.get(name, {}) if output else {}
         label = ("Saída" if output else "Entrada") + " · " + escape(name)
         choices.append(f'<option value="{index}">{label}</option>')
@@ -155,20 +172,25 @@ def _explorer(data):
             legend += '<span class="half">50% central</span>'
         legend += '<span class="wide">95% central</span>'
         if actual:
-            legend += '<span class="dot">Realizado</span>'
+            legend += '<span class="dot">Realizado dentro</span><span class="dot-outside">Realizado fora</span>'
         note = f'A largura da faixa de 95% passa de <b>{_num(rows[0]["width"])}</b> em H1 para ' \
                f'<b>{_num(rows[-1]["width"])}</b> em H{len(rows)}.'
         if all(r["std"] == 0 for r in rows):
             note = "Todos os caminhos coincidem em cada mês. A previsão é determinística nesta emissão."
+        coverage = ("Sem realizados disponíveis para este corte." if
+                    ("realized" if output else "input_realized") in data else "Realizados não incluídos nesta exportação.")
         if actual:
             count = sum(o["covered"] for o in actual.values())
+            coverage = f'<b>{count} de {len(actual)}</b> dentro da faixa de 95% · <b>{_pct(count / len(actual))}</b>'
             if len(actual) == 1:
                 position = "dentro" if count else "fora"
                 note += f" O único realizado disponível ficou <b>{position}</b> da faixa de 95%."
             else:
                 note += f" Os realizados ficaram dentro da faixa de 95% em <b>{count} de {len(actual)}</b> meses."
         panels.append(f"""<div class="panel" {'' if not index else 'hidden'}>
-<div class="plot"><div class="legend">{legend}</div>{_band(rows, actual)}<p>{note}</p></div>
+<div class="plot"><p class="coverage-note"><small>Cobertura deste corte</small> {coverage}</p>
+<div class="legend">{legend}</div>{_band(rows, actual, cutoff=cutoff, anchor=anchors.get(name) if not output else None)}
+<p>{note}</p></div>
 <aside aria-live="polite">{''.join(readings)}</aside></div>""")
     dates = "".join(f'<option value="{i}">H{i+1} · {_month(r["target"])}</option>'
                     for i, r in enumerate(groups[ordered[0]]))

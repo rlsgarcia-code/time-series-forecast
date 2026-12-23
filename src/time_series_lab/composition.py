@@ -1329,6 +1329,13 @@ def train_expression(
                          **(_aggregate_univariate(samples) if samples else {})})
         ranking[name] = tuple(sorted(rows, key=lambda r: (r.get("crps", float("inf")), r["candidate_id"])))
     search_diagnostics["marginal_candidates"] = ranking
+    from ._sqlite_codec import supports_model_spec
+
+    search_diagnostics["marginal_candidate_specs"] = {
+        name: {_spec_id(spec): spec for spec in dict.fromkeys((*marginal_specs[name], *preselected[name]))
+               if supports_model_spec(spec)}
+        for name in names
+    }
     search_diagnostics["backtest_config"] = asdict(backtest)
     event("candidates.scored", inputs=len(ranking), candidates=sum(map(len, ranking.values())),
           combinations=len(combinations), rejections=len(rejections))

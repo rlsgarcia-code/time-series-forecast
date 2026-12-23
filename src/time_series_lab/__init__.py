@@ -2,10 +2,12 @@
 
 from .engine import ForecastEngine
 from .publication import PublicationPolicy, PublicationError
+from .refit import RefitPolicy
 from .calibration import calibrate_intervals, interval_adjustment
-from .replay import ReplayPolicy, ReplayReport
+from .replay import ReplayPolicy, ReplayReport, run_monthly_backtest
 from .attribution import ProjectionAttribution, ProjectionErrorAttribution
 from .monthly_workflow import HierarchyNode, HierarchyVersion, KnownVintage, MonthlyWorkflow
+from .monthly_data import MonthlyData
 from .sqlite_repository import SQLiteRepository, open_engine
 from .common_factor import CommonFactorPolicy
 from .factor_search import FactorSearchPolicy
@@ -171,9 +173,12 @@ __all__ = [
     "HierarchyNode",
     "HierarchyVersion",
     "KnownVintage",
+    "MonthlyData",
     "MonthlyWorkflow",
     "PublicationPolicy", "PublicationError",
+    "RefitPolicy",
     "ReplayPolicy", "ReplayReport",
+    "run_monthly_backtest",
     "calibrate_intervals", "interval_adjustment",
     "SQLiteRepository",
     "open_engine",

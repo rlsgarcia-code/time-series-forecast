@@ -35,6 +35,17 @@ _TYPES = {
 }
 
 
+def supports_model_spec(spec):
+    cls = type(spec)
+    if _TYPES.get(cls.__name__) is not cls:
+        return False
+    if isinstance(spec, ConfiguredSpec):
+        return supports_model_spec(spec.model)
+    if isinstance(spec, EnsembleSpec):
+        return all(supports_model_spec(model) for model in spec.models)
+    return True
+
+
 def pack(value):
     """Store JSON structure and numeric NPY arrays in one SQLite BLOB."""
     output = BytesIO()

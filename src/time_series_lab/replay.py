@@ -1,6 +1,6 @@
 """Isolated, journal-driven monthly policy evaluation."""
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Mapping
 
 import numpy as np
@@ -11,12 +11,14 @@ from .candidate_policy import CandidatePolicy
 from .composition import CompositionPolicy
 from .common_factor import CommonFactorPolicy, observed_factor
 from .factor_reports import contribution_rows, economic_comparison, input_comparison
-from .contracts import BacktestConfig, IneligibleModelError, TimeSeries, ValidationError
+from .contracts import BacktestConfig, IneligibleModelError, TimeSeries, ValidationError, content_id
 from .engine import ForecastEngine
-from .monthly_workflow import KnownVintage, MonthlyWorkflow, _is_month_end
+from .monthly_data import MonthlyData
+from .monthly_workflow import HierarchyVersion, KnownVintage, MonthlyWorkflow, _is_month_end
 from .publication import PublicationPolicy
+from .refit import RefitPolicy
 from .selection_config import InputCandidatePolicy, MonthlySelectionObjective
-from .sqlite_repository import SQLiteRepository
+from .sqlite_repository import SQLiteRepository, _timestamp_key
 
 
 @dataclass(frozen=True)
@@ -35,12 +37,14 @@ class ReplayPolicy:
     apply_model_config_changes: bool = False
     common_factor: CommonFactorPolicy | None = None
     disable_common_factor: bool = False
+    refit_policy: RefitPolicy | None = None
 
     def __post_init__(self):
         if (type(self.review_every) is not int or self.review_every < 0
                 or type(self.approve_if_qualified) is not bool or type(self.review_on_signal) is not bool
                 or type(self.apply_model_config_changes) is not bool
                 or type(self.disable_common_factor) is not bool
+                or (self.refit_policy is not None and not isinstance(self.refit_policy, RefitPolicy))
                 or (self.common_factor is not None and (
                     self.disable_common_factor or not isinstance(self.common_factor, CommonFactorPolicy)
                 ))):
@@ -61,6 +65,15 @@ class ReplayReport:
     factor_performance: pd.DataFrame | None = None
     factor_contributions: pd.DataFrame | None = None
     economic_comparison: pd.DataFrame | None = None
+    graphs: tuple[dict, ...] = ()
+    graph_selections: Mapping[str, dict] | None = None
+    graph_points: pd.DataFrame | None = None
+
+    def to_html(self, path=None):
+        """Export the offline explorer of forecast origins for inputs and outputs."""
+        from .replay_html import export_replay_html
+        return export_replay_html(self, path)
+
 
     @property
     def by_publication_status(self):
@@ -102,6 +115,31 @@ class ReplayReport:
         return rows.sort_values(["eligible", "publication_rate", "mae_h1", "mae_cumulative", "policy"],
                                 ascending=[False, False, True, True, True]).reset_index(drop=True)
 
+
+
+def run_monthly_backtest(
+    data: MonthlyData,
+    hierarchy: HierarchyVersion,
+    *,
+    formulas,
+    policies: Mapping[str, ReplayPolicy] | None = None,
+    **backtest_options,
+) -> ReplayReport:
+    """Run a snapshot in memory with one marginal winner per input by default.
+
+    Options such as start, end, output and n_paths are forwarded to
+    `MonthlyWorkflow.run_monthly_backtest`. Provide a workflow for custom engine
+    settings or for replaying a persisted journal.
+    """
+    if policies is None:
+        policies = {"top1": ReplayPolicy(composition_policy=CompositionPolicy(
+            preselect_top_k=1, max_combinations=1, coverage_range=None,
+        ))}
+    with SQLiteRepository(":memory:") as repository:
+        app = MonthlyWorkflow(ForecastEngine(repository=repository), formulas=formulas)
+        return app.run_monthly_backtest(
+            "monthly", data=data, hierarchy=hierarchy, policies=policies, **backtest_options,
+        )
 
 
 def _date(value, default):
@@ -156,6 +194,46 @@ def _journal(source, wid):
     return state, batches, trees, metadata
 
 
+def _snapshot_journal(source, wid, data, hierarchy, seed, n_paths):
+    """Build the same ingestion sequence directly from the snapshot."""
+    if (not isinstance(data, MonthlyData) or not isinstance(hierarchy, HierarchyVersion)
+            or not isinstance(wid, str) or not wid.strip()):
+        raise ValidationError("informe workflow_id, MonthlyData e HierarchyVersion para simular a partir dos dados")
+    seed = 42 if seed is None else seed
+    n_paths = 5_000 if n_paths is None else n_paths
+    initial = data.initial_inputs()
+    hierarchy_id = content_id("hierarchy", (wid, tuple(asdict(node) for node in hierarchy.nodes)))
+    series_ids = {name: f"{wid}/{name}" for name in initial["histories"]}
+    state = {
+        "series": series_ids,
+        "known": tuple(initial["known_actuals"]),
+        "pit_clip": source.engine.config.pit_clip,
+        "backtest": asdict(BacktestConfig(30, horizon=24, seed=seed)),
+        "candidate_policy": asdict(CandidatePolicy()),
+        "composition_policy": asdict(CompositionPolicy(coverage_range=None)),
+        "seed": seed,
+        "n_paths": n_paths,
+    }
+    cutoff = data.initial_cutoff
+    batches = [{
+        "kind": "initial", "cutoff": cutoff, "available_at": cutoff.tz_convert("UTC"),
+        "batch_id": "__initial__", "hierarchy_id": hierarchy_id,
+        "initial_vintages": tuple(asdict(v) for v in initial["vintages"]),
+        "rows": [(name, month, value) for name, series in
+                 (initial["histories"] | initial["known_actuals"]).items() for month, value in series.items()],
+    }]
+    for closing in data.iter_closings():
+        month = closing["month"]
+        values = closing["actuals"] | closing["known_actuals"]
+        batches.append({
+            "kind": "close_month", "cutoff": month, "available_at": month.tz_convert("UTC"),
+            "batch_id": f"__close__:{_timestamp_key(month)}", "hierarchy_id": hierarchy_id,
+            "new_vintages": tuple(asdict(v) for v in closing["vintages"]),
+            "rows": [(name, month, value) for name, value in values.items()],
+        })
+    return state, batches, {hierarchy_id: hierarchy}, {sid: {} for sid in series_ids.values()}
+
+
 def _review(app, wid, policy):
     try:
         result = app.review_models(wid, objective=policy.objective)
@@ -199,6 +277,7 @@ def _start(app, wid, tree, snapshot, state, initial, metadata, policy):
         composition_policy=composition,
         input_policies=(config.get("input_policies") if policy.input_policies is None else policy.input_policies),
         publication_policy=policy.publication_policy,
+        refit_policy=policy.refit_policy or RefitPolicy(**(config.get("refit_policy") or {})),
     )
 
 
@@ -285,8 +364,10 @@ def _evaluate(draws, actual):
 
 
 def _cells(app, wid, events, observations, trees, output, window, fiscal_end, factor_inputs, factor_rows,
-           levels, performance):
+           levels, performance, batches, graphs, graph_selections, start):
     state = app._state(wid)
+    history = {name: {} for name in (*state["series"], *state["known"])}
+    next_batch = 0
     for event in events:
         cutoff = event["cutoff"]
         tree = trees[event["hierarchy_id"]]
@@ -294,6 +375,8 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
                  if output is None or node.output_name == output or node.kind == "leaf"]
         if output is not None and output not in names:
             raise ValidationError("saída de replay ausente na hierarquia")
+        if graphs is not None:
+            names = [node.output_name for node in tree.nodes]
         forecast = None
         targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=24, freq="ME")
         if event["forecast_id"]:
@@ -305,9 +388,30 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
             variables = {n: app.engine.variable(n, sid) for n, sid in state["series"].items()}
             variables.update({n: app.engine.variable(n, 0., mode="known") for n in state["known"]})
             graph = app._build_graph(tree, variables)
-        _level_rows(forecast, event, observations, targets, state["series"], levels, performance)
         actuals = {t: app._realized_outputs(graph, forecast, observations[t][1])
                    for t in targets if t in observations}
+        if graphs is not None and cutoff >= start:
+            from .replay_graph import graph_snapshot, history_and_windows, selection_metrics, series_accumulations
+            from .replay_inspection import inspect_models
+            while next_batch <= event["sequence"]:
+                for name, month, value in batches[next_batch]["rows"]:
+                    history[name][month] = value
+                next_batch += 1
+            observed = {name: values[cutoff] for name, values in history.items() if cutoff in values}
+            selection_id = event["selection_run_id"]
+            selection = app.engine.get_composition_run(selection_id)
+            if selection_id not in graph_selections:
+                graph_selections[selection_id] = selection_metrics(selection)
+            root = tree.root.output_name
+            graphs.append({"policy": event["policy"], "cutoff": cutoff,
+                           "selection_id": selection_id,
+                           "aggregate": history_and_windows(graph[root], history, forecast, root),
+                           "accumulations": series_accumulations(graph, history, forecast, root),
+                           "inspection": inspect_models(app.engine, tree, graph, history, forecast, selection, event,
+                                                        observations, actuals),
+                           **graph_snapshot(tree, graph, observed)})
+        modes = dict.fromkeys(state["series"], "forecast") | dict.fromkeys(state["known"], "known")
+        _level_rows(forecast, event, observations, targets, modes, levels, performance)
         spans = [("point", h, h) for h in range(1, 25)]
         if fiscal_end is None:
             spans.append(("cumulative", *window))
@@ -315,6 +419,8 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
             remaining = (fiscal_end - cutoff.month) % 12
             if remaining:
                 spans.append(("cumulative", 1, remaining))
+        depth_by_output = {node["series"]: node["depth"] for node in graphs[-1]["nodes"]
+                           if "depth" in node} if graphs is not None and cutoff >= start else {}
         for name in names:
             for kind, first, last in spans:
                 if output is not None and name != output and kind != "point":
@@ -327,6 +433,7 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
                        "observed_sequence": observations[span[-1]][0] if complete else np.nan,
                        "hierarchy_id": event["hierarchy_id"], "available_at": event["available_at"],
                        "output": name, "kind": kind, "first_horizon": first, "horizon": last,
+                       **({"depth": depth_by_output[name]} if name in depth_by_output else {}),
                        "target": span[-1], "actual": actual, "publication_status": event["status"],
                        "forecast_id": event["forecast_id"], **_evaluate(draws, actual)}
 
@@ -341,12 +448,12 @@ def _level_rows(forecast, event, observations, targets, inputs, levels, performa
     for h, target in enumerate(targets):
         current = observations.get(target, (None, {}))[1]
         key = dict(policy=event["policy"], cutoff=event["cutoff"], target=target, horizon=h + 1)
-        for name in inputs:
+        for name, mode in inputs.items():
             actual = current.get(name, np.nan)
-            draws = forecast.input_paths[name][:, h] if forecast else None
+            draws = forecast.input_paths[name][:, h] if forecast and name in forecast.input_paths else None
             contribution = parts.get(name)
             levels.append({
-                **key, "input": name, "actual": actual, "publication_status": event["status"],
+                **key, "input": name, "mode": mode, "actual": actual, "publication_status": event["status"],
                 "factor_active": contribution is not None, "loading": factor.get("loadings", {}).get(name),
                 "ols_loading": factor.get("ols_loadings", {}).get(name),
                 "sensitivity_multiplier": (
@@ -463,22 +570,32 @@ def _summaries(publications, cells):
 
 def replay(source, wid, *, policies, start, end, output, cumulative_window, min_calibration,
            fiscal_year_end_month=None, evaluation_end=None, calibration_lookback=None,
-           calibration_allow_shrink=False, reference=None, budgets=None):
-    if (not policies or any(not isinstance(name, str) or not name.strip() or not isinstance(p, ReplayPolicy)
-                            for name, p in policies.items()) or len(cumulative_window) != 2
-            or not all(type(h) is int for h in cumulative_window)
+           calibration_allow_shrink=False, reference=None, budgets=None,
+           data=None, hierarchy=None, seed=None, n_paths=None, include_graph=False):
+    if (len(cumulative_window) != 2 or not all(type(h) is int for h in cumulative_window)
             or not 1 <= cumulative_window[0] <= cumulative_window[1] <= 24):
-        raise ValidationError("informe políticas nomeadas e uma janela inclusiva entre H1 e H24")
+        raise ValidationError("informe uma janela inclusiva entre H1 e H24")
     if fiscal_year_end_month is not None and (type(fiscal_year_end_month) is not int
                                               or not 1 <= fiscal_year_end_month <= 12):
         raise ValidationError("fim do exercício deve ser um mês entre 1 e 12")
+    if data is None and any(value is not None for value in (hierarchy, seed, n_paths)):
+        raise ValidationError("hierarchy, seed e n_paths exigem data no backtest a partir de dados")
+    journal = (_journal(source, wid) if data is None
+               else _snapshot_journal(source, wid, data, hierarchy, seed, n_paths))
+    state, batches, trees, _ = journal
+    if policies is None:
+        contract = batches[0].get("initial_config", state).get("publication_policy")
+        policies = {"baseline": ReplayPolicy(
+            publication_policy=PublicationPolicy(**contract) if contract is not None else None,
+        )}
+    if not policies or any(not isinstance(name, str) or not name.strip() or not isinstance(p, ReplayPolicy)
+                           for name, p in policies.items()):
+        raise ValidationError("informe políticas nomeadas")
     if reference is None:
         reference = next((name for name, policy in policies.items() if policy.disable_common_factor),
                          next(iter(policies)))
     if reference not in policies:
         raise ValidationError("referência de replay desconhecida")
-    journal = _journal(source, wid)
-    state, batches, trees, _ = journal
     first, last = batches[0]["cutoff"], batches[-1]["cutoff"]
     start, end = _date(start, first), _date(end, last)
     if not first <= start <= end <= last:
@@ -497,6 +614,7 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
             future_actuals[target] = (sequence, values)
     events, reviews, cells, factor_rows = [], [], [], []
     levels, performance = [], []
+    graphs, graph_selections = ([], {}) if include_graph else (None, None)
     initial_composition = CompositionPolicy(**batches[0].get("initial_config", state)["composition_policy"])
     factor_policies = [initial_composition.common_factor] + [
         p.common_factor or (p.composition_policy.common_factor if p.composition_policy else None)
@@ -515,7 +633,7 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
             editions = {event["cutoff"]: event for event in log}
             cells.extend(_cells(app, wid, editions.values(), observations | future_actuals, trees, output,
                                 cumulative_window, fiscal_year_end_month, factor_inputs, factor_rows,
-                                levels, performance))
+                                levels, performance, batches, graphs, graph_selections, start))
     events = pd.DataFrame([event for event in events if event["cutoff"] >= start])
     publications = events.drop_duplicates(["policy", "cutoff"], keep="last").reset_index(drop=True)
     columns = ["policy", "cutoff", "review_id", "incumbent", "challenger", "decision", "reason"]
@@ -524,6 +642,8 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
     reviews = pd.DataFrame([review for review in reviews if review["cutoff"] >= start], columns=columns)
     cells = pd.DataFrame(cells)
     economics = economic_comparison(cells[cells.cutoff >= start], trees, reference, budgets)
+    graph_points = (cells.loc[(cells.cutoff >= start) & (cells.kind == "point")].copy()
+                    if include_graph and output is not None else None)
     if output is not None:
         cells = cells[cells.output == output].reset_index(drop=True)
     cells = calibrate_intervals(cells, min_samples=min_calibration,
@@ -543,5 +663,6 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
         publications, events, reviews, cells, summary, horizons, diagnostics,
         input_levels=levels, input_comparison=input_comparison(levels, reference),
         factor_performance=performance, factor_contributions=contribution_rows(publications, levels),
-        economic_comparison=economics,
+        economic_comparison=economics, graphs=tuple(graphs or ()), graph_selections=graph_selections,
+        graph_points=graph_points,
     )

@@ -54,7 +54,7 @@ with open_engine(":memory:") as engine:
         else:
             print("Sem nova emissão. Última válida", decisao["last_valid_forecast_id"])
 
-    relatorio = app.replay(
+    relatorio = app.run_monthly_backtest(
         "demo", start="2025-02-28", end="2025-10-31", output="total",
         cumulative_window=(1, 3),
         policies={"bloqueio": ReplayPolicy(bloquear), "alternativa": ReplayPolicy(substituir)},
@@ -62,6 +62,84 @@ with open_engine(":memory:") as engine:
     print(relatorio.summary)
     print(relatorio.by_horizon.query("horizon == 1 or kind == 'cumulative'"))
 ```
+
+`run_monthly_backtest()` executa os fechamentos históricos em uma base isolada e
+retorna um `ReplayReport`. `replay()` continua disponível como alias, com os mesmos argumentos.
+
+### A partir de uma tabela de realizados
+
+`MonthlyData` recebe um DataFrame mensal ou um dicionário de `pd.Series`. Cada
+coluna é uma entrada da árvore. Declare os nomes das entradas conhecidas em
+`known`. As demais colunas serão previstas. O corte inicial inclui o último mês
+disponível para a primeira seleção. Os meses seguintes tornam-se fechamentos.
+A árvore e as fórmulas continuam declaradas no workflow. Você pode reutilizar o
+objeto com qualquer árvore e fórmula que aceite as entradas fornecidas.
+
+Para persistir os dados, abra `open_engine("forecast.sqlite3")`, construa o
+`MonthlyWorkflow` com suas fórmulas e chame `app.sync_workflow(workflow_id, arvore, dados)`.
+O método cria o workflow ou acrescenta os fechamentos novos ao mesmo ID. Opções
+de inicialização valem na criação. Passe o mesmo corte inicial nas atualizações.
+O método aponta alterações nos dados anteriores para `reload_history()` e
+alterações na árvore para `activate_hierarchy()`.
+
+`app.run_monthly_backtest(workflow_id)` avalia a configuração inicial registrada
+em uma base isolada, incluindo o contrato de publicação inicial. Para comparar
+outras políticas ou simular revisões de modelos, passe `policies` explicitamente.
+
+Para uma avaliação avulsa, `from time_series_lab import run_monthly_backtest`
+permite chamar `run_monthly_backtest(dados, arvore, formulas=formulas)`. A função
+usa uma base temporária e, por padrão, seleciona um vencedor por entrada.
+Passe `policies` para escolher outras configurações.
+
+```python
+from time_series_lab import CompositionPolicy, MonthlyData, ReplayPolicy
+
+# realizados tem uma linha por mês e uma coluna por entrada.
+# calendario é um DataFrame com input_name, target, as_of e value.
+dados = MonthlyData(
+    realizados,
+    initial_cutoff="2025-12-31",
+    known=("b1", "b2"),
+    vintages=calendario,
+)
+top1 = CompositionPolicy(preselect_top_k=1, max_combinations=1, coverage_range=None)
+
+# app já foi construído com o registro de fórmulas da árvore.
+relatorio = app.run_monthly_backtest(
+    "duas-folhas", data=dados, hierarchy=arvore,
+    policies={"top1": ReplayPolicy(composition_policy=top1)},
+)
+print(relatorio.by_horizon.query("kind == 'point' and horizon == 1"))
+```
+
+Use `known=()` e omita `vintages` quando todas as entradas forem previstas. Aceitam-se
+entradas com início tardio, desde que tenham histórico no corte inicial e os dados
+sejam contínuos do primeiro ao último valor. Os índices representam fins de mês.
+Sem timezone no índice dos realizados, o Lab usa UTC. Os alvos dos vintages usam
+o mesmo fuso e `as_of` exige timezone explícito. A tabela de vintages representa
+o calendário planejado. Os valores conhecidos na tabela de realizados representam
+o que de fato ocorreu.
+
+O Lab entrega cada versão ao primeiro fechamento em que `as_of` já passou ou
+coincide com o corte. A seleção interna também respeita `as_of` em cada origem.
+Forneça o calendário conhecido em cada corte para os próximos 24 meses.
+Para preservar um diário de revisões retroativas, use `reload_history()` e
+execute o backtest a partir do workflow registrado.
+
+Para registrar os mesmos dados na base do workflow, use as duas operações abaixo.
+
+```python
+app.start_workflow("duas-folhas", arvore, dados, composition_policy=top1)
+recibos = app.close_months("duas-folhas", dados)
+```
+
+Cada fechamento confirma sua própria transação. Se o lote for interrompido,
+um reenvio idêntico reutiliza os recibos das competências já registradas.
+O backtest direto usa bases isoladas, inclusive quando já existe um workflow
+com o mesmo ID na base da aplicação. Use `ReplayPolicy` para especificar
+candidatos, regras de publicação e outras opções da simulação.
+
+### Configurar e consultar a publicação
 
 Para um workflow existente, use `app.set_publication_policy("demo", substituir)` antes
 da próxima emissão. Passe `None` para desativar. A alteração preserva as edições anteriores.

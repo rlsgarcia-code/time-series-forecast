@@ -111,14 +111,15 @@ def test_direct_api_checks_all_horizons_before_persistence():
         assert engine.repository._sql("SELECT count(*) FROM composed_forecasts").fetchone() == (0,)
 
 
-def test_replay_is_isolated_paired_includes_gaps_and_replays_review():
+@pytest.mark.parametrize("entrypoint", ["run_monthly_backtest", "replay"])
+def test_replay_is_isolated_paired_includes_gaps_and_replays_review(entrypoint):
     with open_engine(":memory:") as engine:
         app = initialize(engine)
         for i in range(50, 58):
             close(app, i)
         before = app.get_latest_forecast("demo").forecast_id
         changes = engine.repository._connection.total_changes
-        report = app.replay("demo", output="total", cumulative_window=(1, 3), policies={
+        report = getattr(app, entrypoint)("demo", output="total", cumulative_window=(1, 3), policies={
             "block": ReplayPolicy(BLOCK), "candidate": ReplayPolicy(ALTERNATIVE, review_every=3,
                                                                    approve_if_qualified=True),
         })

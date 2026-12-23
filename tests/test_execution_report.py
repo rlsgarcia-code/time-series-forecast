@@ -165,11 +165,20 @@ def test_gap_and_realized_are_different_decisions(tmp_path, caplog):
         assert outcome.error == pytest.approx(previous.analyze("total", 1)["error"].error)
         assert outcome.crps >= 0 and np.isfinite(outcome.z)
         assert "realized" not in previous.to_frames()
-        assert len(previous.to_frames(include_realized=True)["realized"]) == 3
+        assert previous.to_frames()["inputs"]["name"].unique().tolist() == ["x"]
+        assert "input_realized" not in previous.to_frames()
+        frames = previous.to_frames(include_realized=True)
+        assert len(frames["realized"]) == 3
+        observed_input = previous.variable("x").realized().iloc[0]
+        bounds = previous.variable("x").forecast().iloc[0]
+        assert observed_input.actual == series.loc[t]
+        assert observed_input.lower == bounds.lower and observed_input.upper == bounds.upper
+        assert observed_input.covered == (bounds.lower <= observed_input.actual <= bounds.upper)
         assert "O único realizado" not in previous.to_html()
         observed = previous.to_html(include_realized=True)
         assert "O único realizado" in observed and "Surpresa z" in observed
         assert '<circle class="observed"' in observed or '<circle class="outside"' in observed
+        assert "Entrada · x" in observed and "Cobertura deste corte" in observed
         assert previous.factor().history().empty and previous.optimization().iterations().empty
         assert previous.simulation().compare_correlations().empty
         with pytest.raises(ValidationError):

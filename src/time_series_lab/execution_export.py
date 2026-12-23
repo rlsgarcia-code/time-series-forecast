@@ -35,7 +35,8 @@ def frames(report, detail, horizon):
     if report.forecast:
         sim = report.simulation()
         dep = report.forecast.dependency
-        result.update(outputs=sim.distributions(), coherence=sim.coherence_checks(),
+        result.update(outputs=sim.distributions(), inputs=sim.distributions(scope="input"),
+                      coherence=sim.coherence_checks(),
                       dependency=pd.DataFrame([dict(paired_errors=dep.paired_errors, reason=dep.reason,
                                                     fallback=dep.fallback, shrinkage=dep.shrinkage)]),
                       factor_forecast=factor.forecast())
@@ -76,7 +77,7 @@ def frames(report, detail, horizon):
                              observed=residuals.observed, fitted=residuals.fitted_values,
                              residual=residuals.residuals, standardized=residuals.standardized_residuals)), input=name)
     if report.forecast:
-        result.update(inputs=sim.distributions(scope="input"), correlations=sim.compare_correlations(horizon=horizon))
+        result["correlations"] = sim.compare_correlations(horizon=horizon)
         root = report.tree.root.output_name
         metrics = report.metrics(root)
         run = report.workflow.engine.get_composition_run(metrics["metrics_run_id"])
@@ -123,6 +124,7 @@ _TITLES = {
     "backtest_metrics": "Métricas internas", "candidates": "Ranking marginal", "decisions": "Regras aplicadas",
     "history": "Dados no corte", "profiles": "Caracterização", "decomposition": "Decomposição em nível",
     "residual_tests": "Testes residuais", "residuals": "Resíduos", "realized": "Realizados posteriores",
+    "input_realized": "Realizados posteriores por entrada",
 }
 
 
