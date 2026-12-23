@@ -780,14 +780,16 @@ def _univariate_records(
             try:
                 distribution = predict(spec)
             except IneligibleModelError as exc:
-                if not allow_fallback or pit_only:
+                if pit_only:
                     continue
-                effective = (effective_fallback(engine, train, spec) if validate_full_horizon
-                             else operational_spec(engine, train, EmpiricalLevelSpec()))
                 rejection = {"input": name, "candidate_id": candidate_id, "family": spec.family,
                              "series_id": series.series_id, "origin": origin, "cutoff": cutoff,
                              "reason": str(exc), "fallback": None}
                 rejections.append(rejection)
+                if not allow_fallback:
+                    continue
+                effective = (effective_fallback(engine, train, spec) if validate_full_horizon
+                             else operational_spec(engine, train, EmpiricalLevelSpec()))
                 if effective == spec or effective.family not in engine.models.families:
                     continue
                 try:
@@ -971,7 +973,9 @@ def train_expression(
     origins = range(backtest.initial_train_size, len(calendar), backtest.step)
     names = tuple(item.name for item in forecast_leaves)
     input_policies = dict(input_policies or {})
-    configured = bool(input_policies) or objective is not None
+    configured = bool(input_policies) or objective is not None or (
+        candidate_policy.exhaustive and fixed_specs is None
+    )
     unknown_inputs = set(input_policies) - set(names)
     if unknown_inputs:
         raise ValidationError(f"políticas exigem nomes de entradas forecast: {sorted(unknown_inputs)}")
@@ -1055,12 +1059,19 @@ def train_expression(
             own, _, _, _ = factor_origins[leaf_origins[0]](leaf.name)
             initial = own if own is not None else initial
         fit_series = training[leaf.name]
+        catalog = candidate_policy.exhaustive and fixed_specs is None and leaf.name not in input_policies
         if fixed_specs is not None:
             specs = (fixed_specs[leaf.name],)
             if compare_specs is not None:
                 specs = tuple(dict.fromkeys((*specs, compare_specs[leaf.name])))
         elif leaf.name in input_policies:
             specs = input_policies[leaf.name].specifications()
+        elif catalog:
+            plan = candidate_policy.catalog_plan(
+                series.series_id, engine.models.families, series_kind=str(series.metadata.get("series_kind", "level")),
+            )
+            specs = plan.candidates
+            decisions[leaf.name] = tuple(plan.to_frame().to_dict("records"))
         else:
             plan = candidate_policy.propose(
                 characterize_series(initial), series_kind=str(series.metadata.get("series_kind", "level")),
@@ -1068,7 +1079,7 @@ def train_expression(
             )
             specs = plan.candidates
             decisions[leaf.name] = tuple(plan.to_frame().to_dict("records"))
-        automatic = fixed_specs is None and leaf.name not in input_policies
+        automatic = fixed_specs is None and leaf.name not in input_policies and not catalog
         if automatic and specs in ((ConstantSpec(),), (EmpiricalLevelSpec(),)):
             # Fixed challengers become estimable as the series gains observations.
             specs = tuple(dict.fromkeys((*specs, *(spec for spec in (EmpiricalLevelSpec(), AR1Spec(), LocalLevelSpec())
@@ -1079,8 +1090,8 @@ def train_expression(
             specs = (*specs, incumbent[leaf.name])
         if automatic and "constant" in engine.models.families and np.all(fit_series.values == fit_series.values[0]):
             specs = tuple(dict.fromkeys((*specs, ConstantSpec())))
-        declared = (frozenset(input_policies[leaf.name].specifications())
-                    if leaf.name in input_policies else None)
+        declared = (frozenset(input_policies[leaf.name].specifications()) if leaf.name in input_policies
+                    else frozenset(specs) if catalog else None)
         marginal_specs[leaf.name] = specs
         if configured:
             fits, declared = _admit_operational_specs(
@@ -1091,7 +1102,7 @@ def train_expression(
         leaf_records, leaf_cache = _univariate_records(
             engine,
             series,
-            specs,
+            tuple(dict.fromkeys((*marginal_specs[leaf.name], *specs))) if catalog else specs,
             backtest,
             calendar=calendar,
             origins=leaf_origins,
@@ -1099,7 +1110,8 @@ def train_expression(
             rejections=rejections,
             name=leaf.name,
             validate_full_horizon=validate_full_horizon,
-            allow_fallback=compare_specs is None, factor_origins=factor_origins,
+            allow_fallback=compare_specs is None and not catalog,
+            factor_origins=factor_origins,
         )
         records[leaf.name] = leaf_records
         caches[leaf.name] = leaf_cache
@@ -1123,7 +1135,7 @@ def train_expression(
         else:
             scored.sort(key=lambda item: item[1]["crps"])
         selected = tuple(item[0] for item in scored[: policy.preselect_top_k])
-        if automatic and np.all(fit_series.values == fit_series.values[0]) and "constant" in engine.models.families:
+        if (automatic or catalog) and np.all(fit_series.values == fit_series.values[0]) and ConstantSpec() in specs:
             selected = (ConstantSpec(),)
         if not selected:
             if configured:
@@ -1329,6 +1341,8 @@ def train_expression(
                          **(_aggregate_univariate(samples) if samples else {})})
         ranking[name] = tuple(sorted(rows, key=lambda r: (r.get("crps", float("inf")), r["candidate_id"])))
     search_diagnostics["marginal_candidates"] = ranking
+    if candidate_policy.exhaustive:
+        search_diagnostics["candidate_policy"] = asdict(candidate_policy)
     from ._sqlite_codec import supports_model_spec
 
     search_diagnostics["marginal_candidate_specs"] = {

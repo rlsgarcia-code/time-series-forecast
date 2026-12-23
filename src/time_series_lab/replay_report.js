@@ -64,10 +64,9 @@
   }
 
   function drawing(rows) {
-    const size = canvas.getBoundingClientRect();
-    const width = size.width, height = size.height;
+    const width = canvas.clientWidth, height = canvas.clientHeight;
     if (!width || !height) return;
-    const ratio = window.devicePixelRatio || 1;
+    const ratio = (window.devicePixelRatio || 1) * canvas.getBoundingClientRect().width / width;
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
     const ctx = canvas.getContext('2d');
@@ -508,5 +507,6 @@
     drawCutoff();
   });
   new ResizeObserver(() => drawing(currentRows)).observe(canvas);
+  document.addEventListener('replay:zoom', () => drawing(currentRows));
   loadSeries();
 })();

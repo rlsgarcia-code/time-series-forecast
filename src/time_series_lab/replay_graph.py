@@ -127,10 +127,14 @@ def series_accumulations(graph, history, forecast, root):
 
 def selection_metrics(run):
     """Retain comparable MAE rows. No formulas, paths, or model states."""
+    candidates = run.search_diagnostics.get("marginal_candidates", {})
+    rejected = {(row["input"], row["candidate_id"]): row["reason"]
+                for row in run.rejections if "input" in row and "candidate_id" in row}
     marginal = [
         {**{key: row.get(key) for key in ("candidate_id", "family", "specification", "mae", "origins", "fallback_origins")},
+         "reason": rejected.get((name, row["candidate_id"])) if not row.get("origins") else None,
          "input": name}
-        for name, rows in run.search_diagnostics.get("marginal_candidates", {}).items()
+        for name, rows in candidates.items()
         for row in rows
     ]
     composed = [{

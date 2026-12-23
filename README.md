@@ -7,9 +7,10 @@ modelos, forecasting probabilístico, simulação, avaliação de risco e monito
 
 Para uma folha como $Y=A\cdot B\cdot C+D$, o Lab ajusta e pontua cada candidato
 elegível de $A$, $C$ e $D$ separadamente em cortes históricos. Se $B$ é conhecido,
-ele entra com o valor disponível em cada corte. A política automática propõe os
-candidatos conforme o histórico de cada entrada. Com `preselect_top_k=1` e
-`max_combinations=1`, segue apenas o vencedor de cada entrada pelo CRPS individual.
+ele entra com o valor disponível em cada corte. O fluxo básico considera todas
+as famílias nativas para cada entrada prevista, sem teto de candidatos. A cada
+variável, segue o vencedor elegível pelo CRPS individual e avalia uma única
+composição na árvore.
 Se uma entrada é compartilhada por várias folhas, todas usam o mesmo modelo.
 
 Em cada emissão, o Lab simula as entradas, aplica as fórmulas das folhas em cada
@@ -37,12 +38,7 @@ para esse contrato. O SQLite abaixo é a base de trabalho do Lab.
 from pathlib import Path
 
 import pandas as pd
-from time_series_lab import (
-    AR1Spec, ARIMASpec, BacktestConfig, CompositionPolicy, ConstantSpec,
-    DampedTrendSpec, EmpiricalLevelSpec, HierarchyNode, HierarchyVersion,
-    InputCandidatePolicy, LocalLevelSpec, MedianSpec, MonthlyData,
-    MonthlyWorkflow, ReplayPolicy, open_engine,
-)
+from time_series_lab import HierarchyNode, HierarchyVersion, MonthlyData, MonthlyWorkflow, open_engine
 
 def adaptar_csv(caminho, corte):
     tabela = pd.read_csv(caminho)
@@ -64,32 +60,14 @@ formulas = {
     ("formula_b", "1"): lambda v: v["volume_b"] * v["taxa"],
 }
 
-# Cada especificação declarada entra na avaliação da sua variável.
-candidatos = InputCandidatePolicy((
-    EmpiricalLevelSpec(), DampedTrendSpec(), ARIMASpec(order=(1, 1, 0)),
-    LocalLevelSpec(), AR1Spec(), MedianSpec(lookback=12), ConstantSpec(),
-))
-por_entrada = {
-    nome: candidatos for nome in ("volume_a", "volume_b", "taxa", "ajuste")
-}
-treino = BacktestConfig(initial_train_size=24, horizon=24, step=1)
-top1 = CompositionPolicy(preselect_top_k=1, max_combinations=1, coverage_range=None)
-
 # Caminhos da aplicação. A instalação do pacote pode estar em outro diretório.
 destino = Path("saida_lab")
 destino.mkdir(exist_ok=True)
 workflow_id = "minha-arvore"
 with open_engine(str(destino / "forecast.sqlite3")) as engine:
     app = MonthlyWorkflow(engine, formulas=formulas)
-    recibos = app.sync_workflow(
-        workflow_id, arvore, dados,
-        backtest=treino, input_policies=por_entrada, composition_policy=top1,
-    )
-    relatorio = app.run_monthly_backtest(
-        workflow_id,
-        policies={"top1": ReplayPolicy(composition_policy=top1, review_every=0)},
-        include_graph=True,
-    )
+    recibos = app.sync_workflow(workflow_id, arvore, dados)
+    relatorio = app.run_monthly_backtest(workflow_id, include_graph=True)
     relatorio.to_html(destino / "backtest.html")
 
 h1 = relatorio.by_horizon.query("kind == 'point' and horizon == 1")
@@ -105,7 +83,7 @@ open saida_lab/backtest.html  # macOS
    mensal de fim de mês e uma coluna por entrada. A chave `mes,entrada` é única,
    e cada série precisa estar presente no corte inicial e em todos os meses
    seguintes. Séries podem começar em meses diferentes. Escolha um corte com
-   mais meses de histórico do que `initial_train_size` e reserve meses
+   mais de 30 meses de histórico para a seleção padrão e reserve meses
    posteriores para avaliar as emissões. Os períodos sem realizado ficam sem
    erro calculável.
 2. **Monte o grafo.** Dê um ID e um pai a cada nó e ligue cada folha ao par
@@ -114,25 +92,30 @@ open saida_lab/backtest.html  # macOS
    compartilham `taxa`. Se uma entrada for dada, passe seu nome em `known` e
    sua tabela em `vintages` ao `MonthlyData`. Use `input_name,target,as_of,value`,
    com fuso explícito e os valores conhecidos em cada corte para os 24 alvos.
-3. **Selecione um modelo por entrada.** `InputCandidatePolicy` testa os
-   candidatos declarados em cortes internos e registra os motivos de
-   inelegibilidade. O menor CRPS entre os candidatos elegíveis orienta a
-   escolha por variável. Com `preselect_top_k=1` e orçamento de uma combinação, o motor
-   avalia apenas a árvore formada por esses vencedores. `coverage_range=None`
-   mantém a cobertura no relatório, sem usá-la como filtro. O ciclo mensal
-   incorpora novos realizados e pode recorrer às alternativas operacionais
-   para recuperar uma emissão quando necessário.
+3. **Selecione um modelo por entrada.** O catálogo inclui constante, nível
+   empírico, mediana, tendência amortecida com e sem STL, AR(1), ARIMA,
+   nível local, tendência linear local, GARCH, dois regimes e uma mistura de
+   nível empírico com nível local. Para ARIMA, o Lab testa `d` de 0 a 1, com
+   `p` e `q` de 0 a 2 e `p+q ≤ 3`. Cada candidato precisa passar pelas regras de
+   elegibilidade. Compare o CRPS e o número de origens na seleção. Para
+   interpretar H24, confira o número de pares disponíveis nesse horizonte.
+   O orçamento
+   de uma combinação vale para a árvore dos vencedores. Adaptadores externos
+   podem declarar suas especificações via `input_policies`.
 4. **Explore o HTML.** Use o slider de corte e clique em uma variável ou folha.
    A janela mostra previsão, realizado e cobertura. Os ícones abrem o ajuste
    histórico e os candidatos do backtest. Use **Acumulado** para escolher a
    janela de meses, **MAE** para comparar níveis e **Organizar janelas** para
-   distribuir as inspeções abertas. O HTML é autocontido e carrega valores e
+   distribuir as inspeções abertas. No desktop, o zoom reduz também os painéis
+   flutuantes. O HTML é autocontido e carrega valores e
    estrutura do grafo.
 
 [Adaptador Excel](docs/adaptador_excel.md) · [Guia do painel](docs/investigacao_execucao.md#inspecione-uma-variável-ao-longo-do-backtest).
 
 `sync_workflow()` cria o workflow se o ID ainda estiver livre nessa base. Por
-padrão, seleciona um vencedor por entrada pelo CRPS no corte inicial. Nas
+padrão, seleciona um vencedor por entrada pelo CRPS no corte inicial. Para
+experimentar esse padrão a partir de dados de um workflow já criado com outra
+política, use um novo ID. Nas
 execuções seguintes, use a mesma base, ID e corte inicial. O método confere
 os dados já registrados e devolve recibos só para os fechamentos novos.
 Consulte `recibo["publication"]` para saber se houve emissão.
@@ -145,6 +128,9 @@ janela aprovada. Veja a política trimestral abaixo para reestimar com menor fre
 monitoramento sinaliza um desvio persistente, quando a publicação falha ou
 quando há substituições em dois fechamentos consecutivos. Consulte
 `recibo["review_recommended"]` para decidir quando chamar `app.review_models()`.
+A revisão explícita requer uma política de composição com espaço para a
+configuração vigente e uma alternativa. A emissão básica usa um orçamento
+de uma composição.
 Uma troca pelo resultado da revisão exige aprovação e
 vale para a próxima emissão. Após uma correção retroativa, o recibo de
 `reload_history()` também pode recomendar revisão. Nesse caso, a avaliação

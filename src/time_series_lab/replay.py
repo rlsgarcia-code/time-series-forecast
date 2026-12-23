@@ -209,8 +209,10 @@ def _snapshot_journal(source, wid, data, hierarchy, seed, n_paths):
         "known": tuple(initial["known_actuals"]),
         "pit_clip": source.engine.config.pit_clip,
         "backtest": asdict(BacktestConfig(30, horizon=24, seed=seed)),
-        "candidate_policy": asdict(CandidatePolicy()),
-        "composition_policy": asdict(CompositionPolicy(coverage_range=None)),
+        "candidate_policy": asdict(CandidatePolicy.full_catalog()),
+        "composition_policy": asdict(CompositionPolicy(
+            preselect_top_k=1, max_combinations=1, coverage_range=None,
+        )),
         "seed": seed,
         "n_paths": n_paths,
     }

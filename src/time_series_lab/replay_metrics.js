@@ -241,10 +241,10 @@ function createReplayMetrics(groups, selections, fmt, graphs) {
       basis.textContent = rows.length
         ? 'Backtest interno da seleção associada ao corte. Veja as origens de cada especificação e quantas usaram alternativa.'
         : 'Sem MAE marginal arquivado para a seleção deste corte.';
-      heading.replaceChildren(row(['Entrada', 'Modelo', 'MAE', 'Origens', 'Alternativa'], true));
+      heading.replaceChildren(row(['Entrada', 'Modelo', 'MAE', 'Origens', 'Alternativa', 'Motivo'], true));
       body.replaceChildren(...rows.map(candidate => row([
         candidate.input, candidate.family, fmt(candidate.mae),
-        candidate.origins ?? '—', candidate.fallback_origins ?? '—',
+        candidate.origins ?? '—', candidate.fallback_origins ?? '—', candidate.reason ?? '—',
       ], false, candidate.specification)));
     } else {
       const rows = evidence?.combinations || [];

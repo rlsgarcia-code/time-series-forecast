@@ -221,9 +221,13 @@ text-align:left;background:transparent;padding:3px 7px;color:var(--ink);font:inh
 .graph-toggle{position:absolute;right:3px;top:3px;width:22px;padding:0;line-height:19px}
 .graph-workspace #replay-chart{height:clamp(255px,29vw,400px)}
 @media(min-width:760px){
-#origem.graph-workspace .floating-window{left:var(--window-left,auto);top:var(--window-top,calc(var(--board-gap) + 52px));
+#origem.graph-workspace .floating-window{zoom:var(--window-scale,1);
+left:calc(var(--window-left,0px) / var(--window-scale,1));
+top:calc(var(--window-top,calc(var(--board-gap) + 52px)) / var(--window-scale,1));
 width:var(--window-width,var(--window-default-width));height:var(--window-height,auto);
-max-width:calc(100vw - 2 * var(--board-gap))}
+max-width:calc((100vw - 2 * var(--board-gap)) / var(--window-scale,1));
+max-height:calc((100dvh - 2 * var(--board-gap) - 52px) / var(--window-scale,1))}
+#origem.graph-workspace .floating-window:not([style*="--window-left"]){left:auto}
 .floating-window{--window-default-width:620px}
 .aggregate-window{--window-default-width:360px}
 .aggregate-chart-window{--window-default-width:840px}

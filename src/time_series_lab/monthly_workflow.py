@@ -1416,6 +1416,8 @@ class MonthlyWorkflow:
                 policy = composition_policy or CompositionPolicy(
                     preselect_top_k=1, max_combinations=1, coverage_range=None,
                 )
+                if initial_options.get("candidate_policy") is None:
+                    initial_options["candidate_policy"] = CandidatePolicy.full_catalog()
                 self.start_workflow(workflow_id, hierarchy, data, composition_policy=policy, **initial_options)
                 cutoff = data.initial_cutoff
             else:

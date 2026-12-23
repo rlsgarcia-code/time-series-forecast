@@ -119,6 +119,10 @@ def local_substitutes(engine, history, base, declarations, candidate_policy, alt
         series = history[name]
         if name in declarations:
             proposals = declarations[name].specifications()
+        elif candidate_policy.exhaustive:
+            proposals = candidate_policy.catalog_plan(
+                series.series_id, engine.models.families, series_kind=str(series.metadata.get("series_kind", "level")),
+            ).candidates
         else:
             proposals = candidate_policy.propose(
                 characterize_series(series), series_kind=str(series.metadata.get("series_kind", "level")),

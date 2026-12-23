@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from itertools import product
 from statistics import NormalDist
 from typing import Any, Literal, Mapping, Sequence
 
@@ -13,9 +14,13 @@ from .contracts import (
     AR1Spec,
     ARIMASpec,
     ConstantSpec,
+    DampedTrendSpec,
     EmpiricalLevelSpec,
+    EnsembleSpec,
     GARCH11Spec,
     LocalLevelSpec,
+    LocalLinearTrendSpec,
+    MedianSpec,
     ModelSpec,
     SeriesProfile,
     TwoRegimeGaussianSpec,
@@ -108,7 +113,7 @@ class CandidatePolicy:
     max_ar_order: int = 2
     max_ma_order: int = 2
     max_total_order: int = 3
-    max_candidates: int = 14
+    max_candidates: int | None = 14
     differencing: DifferencingMode = "auto"
     garch: CandidateMode = "auto"
     markov_switching: CandidateMode = "auto"
@@ -118,13 +123,19 @@ class CandidatePolicy:
     minimum_markov_observations: int = 36
     change_ratio_threshold: float = 0.15
     simulation_paths: int = 300
+    exhaustive: bool = False
+
+    @classmethod
+    def full_catalog(cls):
+        """Monthly quickstart defaults, without a candidate budget."""
+        return cls(max_candidates=None, exhaustive=True)
 
     def __post_init__(self) -> None:
         if not 0 < self.significance_level < 0.5:
             raise ValidationError("significance_level deve estar entre 0 e 0.5")
         if self.max_ar_order < 1 or self.max_ma_order < 1:
             raise ValidationError("ordens AR/MA máximas devem ser positivas")
-        if self.max_total_order < 1 or self.max_candidates < 4:
+        if self.max_total_order < 1 or (self.max_candidates is not None and self.max_candidates < 4):
             raise ValidationError("limites da política de candidatos são inválidos")
         if self.differencing not in {"auto", "compare", "never"}:
             raise ValidationError("differencing deve ser auto, compare ou never")
@@ -145,18 +156,16 @@ class CandidatePolicy:
         *,
         series_kind: str = "level",
         available_families: Sequence[str] = (
-            "constant", "empirical_level",
-            "ar1",
-            "arima",
-            "local_level",
-            "garch11",
-            "markov_switching",
+            "constant", "empirical_level", "median", "damped_trend", "ar1", "arima",
+            "local_level", "local_linear_trend", "ensemble", "garch11", "markov_switching",
         ),
     ) -> CandidatePlan:
         if series_kind not in {"level", "returns"}:
             raise ValidationError("series_kind deve ser level ou returns")
 
         available = set(available_families)
+        if self.exhaustive:
+            return self.catalog_plan(profile.series_id, available, series_kind=series_kind)
         if profile.suggested_models in (("constant",), ("empirical_level",)):
             spec = ConstantSpec() if profile.suggested_models == ("constant",) else EmpiricalLevelSpec()
             if spec.family not in available:
@@ -217,7 +226,7 @@ class CandidatePolicy:
                     )
                 )
                 return
-            if len(candidates) >= self.max_candidates:
+            if self.max_candidates is not None and len(candidates) >= self.max_candidates:
                 decisions.append(
                     CandidateDecision(
                         "excluded",
@@ -396,6 +405,42 @@ class CandidatePolicy:
             summary=summary,
             policy=policy_snapshot,
         )
+
+    def catalog_plan(self, series_id, available_families, *, series_kind="level"):
+        available = set(available_families)
+        paths = self.simulation_paths
+        empirical, local = EmpiricalLevelSpec(), LocalLevelSpec()
+        specs = (
+            ConstantSpec(), empirical, MedianSpec(simulation_paths=paths),
+            DampedTrendSpec(simulation_paths=paths),
+            DampedTrendSpec(seasonal_period=12, simulation_paths=paths),
+            AR1Spec(), local, LocalLinearTrendSpec(),
+            GARCH11Spec(mean="constant", simulation_paths=paths), TwoRegimeGaussianSpec(),
+            *(ARIMASpec(order=(p, d, q), simulation_paths=paths)
+              for d, p, q in product(range(2), range(self.max_ar_order + 1), range(self.max_ma_order + 1))
+              if p + q <= self.max_total_order),
+        )
+        if {"empirical_level", "local_level"} <= available:
+            specs += (EnsembleSpec((empirical, local), simulation_paths=paths),)
+        candidates = tuple(spec for spec in specs if spec.family in available)
+        decisions = [
+            CandidateDecision("included" if spec.family in available else "excluded", "full_catalog",
+                              spec.family, spec, "candidato do catálogo completo" if spec.family in available
+                              else "adaptador não registrado no motor", {})
+            for spec in specs
+        ]
+        families = {spec.family for spec in specs} | {"ensemble"}
+        decisions.extend(CandidateDecision("excluded", "no_default_spec", family, None,
+                                           "adaptador externo exige uma especificação explícita", {})
+                         for family in sorted(available - families))
+        if "ensemble" in available and not {"empirical_level", "local_level"} <= available:
+            decisions.append(CandidateDecision("excluded", "adapter_unavailable", "ensemble", None,
+                                               "mistura padrão exige nível empírico e nível local", {}))
+        if not candidates:
+            raise ValidationError("catálogo sem especificações registradas; declare os modelos por entrada")
+        summary = {"series_kind": series_kind, "candidate_count": len(candidates), "candidate_budget": None}
+        return CandidatePlan(content_id("candidate_plan", (series_id, candidates, self)), series_id,
+                             candidates, tuple(decisions), summary, asdict(self))
 
     def _stationarity_assessment(self, profile: SeriesProfile) -> str:
         if not (

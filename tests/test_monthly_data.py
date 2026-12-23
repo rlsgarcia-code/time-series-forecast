@@ -175,10 +175,18 @@ def test_run_monthly_backtest_defaults_to_top1(tmp_path, monkeypatch):
     data = MonthlyData(pd.DataFrame({"x": np.ones(len(months))}, index=months), initial_cutoff=months[31])
     tree = HierarchyVersion((HierarchyNode("root", None, "leaf", "y", "formula", "1"),))
     report = run_monthly_backtest(data, tree, formulas={("formula", "1"): lambda v: 2 * v["x"]},
-                                  n_paths=100, end=months[32], evaluation_end=months[33])
+                                  n_paths=100, end=months[32], evaluation_end=months[33], include_graph=True)
     assert set(report.publications["policy"]) == {"top1"}
     h1 = report.by_horizon.query("kind == 'point' and horizon == 1").iloc[0]
     assert h1["n"] == 2 and h1["mae"] == 0
+    evidence = report.graph_selections[report.graphs[0]["selection_id"]]
+    assert {row["family"] for row in evidence["inputs"]} == {
+        "constant", "empirical_level", "median", "damped_trend", "ar1", "arima",
+        "local_level", "local_linear_trend", "ensemble", "garch11", "markov_switching",
+    }
+    assert len(evidence["inputs"]) > 14
+    assert len(evidence["combinations"]) == 1
+    assert next(row for row in evidence["inputs"] if row["family"] == "ar1")["origins"] == 0
     assert not list(tmp_path.iterdir())
 
 
@@ -198,6 +206,7 @@ def test_sync_workflow_creates_and_resumes_in_the_same_database(tmp_path):
         original = app.get_publication("demo")
         assert original["cutoff"] == months[38]
         assert len(app.inspect_execution("demo").combinations()) == 1
+        assert app._state("demo")["candidate_policy"]["exhaustive"]
 
     with open_engine(database) as engine:
         app = MonthlyWorkflow(engine, formulas=formulas)

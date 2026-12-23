@@ -1,10 +1,12 @@
 const replayWindows = (() => {
   const open = [];
   const narrow = matchMedia('(max-width: 759px)');
+  const workspace = document.querySelector('.graph-workspace');
   const gap = 12;
   const clamp = (value, lower, upper) => Math.max(lower, Math.min(value, upper));
   const rect = element => element.getBoundingClientRect();
   let pendingResize;
+  let scale = 1;
   const registry = new Map();
 
   function area() {
@@ -14,7 +16,8 @@ const replayWindows = (() => {
 
   function place(element, left, top, width, height) {
     for (const [key, value] of Object.entries({left, top, width, height})) {
-      element.style.setProperty('--window-' + key, value + 'px');
+      const logical = key === 'width' || key === 'height' ? value / scale : value;
+      element.style.setProperty('--window-' + key, logical + 'px');
     }
   }
 
@@ -150,8 +153,8 @@ const replayWindows = (() => {
     if (narrow.matches) return;
     const box = rect(element), bounds = area();
     const maxWidth = bounds.right - box.left, maxHeight = bounds.bottom - box.top;
-    const w = clamp(width, Math.min(268, maxWidth), maxWidth);
-    const h = clamp(height, Math.min(165, maxHeight), maxHeight);
+    const w = clamp(width, Math.min(268 * scale, maxWidth), maxWidth);
+    const h = clamp(height, Math.min(165 * scale, maxHeight), maxHeight);
     place(element, box.left, box.top, w, h);
   }
 
@@ -172,12 +175,33 @@ const replayWindows = (() => {
     if (!findFree(element, area(), before)) arrange();
   }
 
+  function setZoom(value) {
+    if (!workspace) return;
+    const previous = scale;
+    scale = clamp(value, .4, 1.12);
+    if (scale === previous) return;
+    const positions = open.map(element => [element, rect(element)]);
+    workspace.style.setProperty('--window-scale', scale);
+    if (narrow.matches) return;
+    const bounds = area();
+    for (const [element, old] of positions) {
+      const box = rect(element);
+      const width = Math.min(box.width, bounds.right - bounds.left);
+      const height = Math.min(box.height, bounds.bottom - bounds.top);
+      place(element, clamp(old.left, bounds.left, bounds.right - width),
+            clamp(old.top, bounds.top, bounds.bottom - height), width, height);
+    }
+    if (scale > previous && open.some((element, i) =>
+      open.slice(i + 1).some(other => overlaps(rect(element), rect(other))))) arrange();
+    document.dispatchEvent(new Event('replay:zoom'));
+  }
+
   document.getElementById('arrange-windows')?.addEventListener('click', arrange);
   window.addEventListener('resize', () => {
     cancelAnimationFrame(pendingResize);
     pendingResize = requestAnimationFrame(arrange);
   });
-  return {opened, closed, focus, move, resize, fitContent, register};
+  return {opened, closed, focus, move, resize, fitContent, register, setZoom};
 })();
 
 function replayWindow(id, onOpen = () => {}) {
@@ -224,7 +248,8 @@ function replayWindow(id, onOpen = () => {}) {
     const direction = {ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20]}[event.key];
     if (!direction) return;
     event.preventDefault();
-    replayWindows.resize(element, element.offsetWidth + direction[0], element.offsetHeight + direction[1]);
+    const {width, height} = element.getBoundingClientRect();
+    replayWindows.resize(element, width + direction[0], height + direction[1]);
   });
   element.addEventListener('pointerdown', () => replayWindows.focus(element));
   close.addEventListener('click', () => dismiss());

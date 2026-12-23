@@ -761,7 +761,12 @@ class GARCH11Adapter:
             raise ValidationError("GARCH11Adapter exige GARCH11Spec")
         mean = float(np.mean(series.values)) if spec.mean == "constant" else 0.0
         centered = series.values - mean
-        fit = fit_garch11(centered)
+        try:
+            fit = fit_garch11(centered)
+        except (ValueError, FloatingPointError) as error:
+            raise IneligibleModelError("ajuste GARCH produziu variância inválida") from error
+        if not np.isfinite(fit.variance).all():
+            raise IneligibleModelError("ajuste GARCH produziu variância não finita")
         state = {
             "omega": fit.omega,
             "alpha": fit.alpha,
@@ -871,13 +876,14 @@ class TwoRegimeGaussianAdapter:
         )
 
         def objective(raw: np.ndarray) -> float:
-            transition, means, scales = _unpack_markov(raw)
-            return -hamilton_filter_gaussian(
-                values,
-                transition=transition,
-                means=means,
-                standard_deviations=scales,
-            ).loglikelihood
+            try:
+                with np.errstate(over="raise", invalid="raise", divide="raise"):
+                    transition, means, scales = _unpack_markov(raw)
+                    return -hamilton_filter_gaussian(
+                        values, transition=transition, means=means, standard_deviations=scales,
+                    ).loglikelihood
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                return 1e100
 
         result = minimize(
             objective,
@@ -885,13 +891,14 @@ class TwoRegimeGaussianAdapter:
             method="L-BFGS-B",
             options={"maxiter": spec.max_iterations},
         )
-        transition, means, scales = _unpack_markov(result.x)
-        filtered = hamilton_filter_gaussian(
-            values,
-            transition=transition,
-            means=means,
-            standard_deviations=scales,
-        )
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                transition, means, scales = _unpack_markov(result.x)
+                filtered = hamilton_filter_gaussian(
+                    values, transition=transition, means=means, standard_deviations=scales,
+                )
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
+            raise IneligibleModelError("ajuste de dois regimes produziu densidade inválida") from error
         state = {
             "transition": transition.tolist(),
             "means": means.tolist(),

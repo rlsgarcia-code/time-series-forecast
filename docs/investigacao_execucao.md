@@ -338,7 +338,8 @@ divisão e potência, os números indicam a ordem dos operandos. Clique em uma
 entrada prevista para abrir a janela flutuante de projeção e realizados.
 No desktop, arraste a janela pela barra de título ou redimensione pelo canto
 inferior direito. O controle **Organizar janelas**, ao lado do zoom, distribui
-os painéis abertos sem sobreposição. O zoom atua no grafo. Em telas estreitas,
+os painéis abertos sem sobreposição. No desktop, reduzir o zoom também reduz os
+painéis e libera espaço no canvas. Em telas estreitas,
 alterne entre os painéis na barra **Janelas abertas**. O gráfico continua visível durante
 o ajuste de parâmetros. Feche uma janela com o botão × ou a tecla Esc.
 Uma entrada dada mostra o valor observado no nó e o calendário planejado no

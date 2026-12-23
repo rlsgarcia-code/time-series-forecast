@@ -153,6 +153,7 @@ function createReplayGraph(onSelect) {
     x = atX - (atX - x) * next / zoom;
     y = atY - (atY - y) * next / zoom;
     zoom = next;
+    replayWindows.setZoom(next);
     movedView = true;
     paint();
   }
@@ -282,6 +283,7 @@ function createReplayGraph(onSelect) {
     manual.clear();
     render();
     fit({overview: true});
+    replayWindows.setZoom(zoom);
   });
   window.addEventListener('resize', () => {
     if (movedView) paint();

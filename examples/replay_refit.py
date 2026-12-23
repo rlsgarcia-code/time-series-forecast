@@ -4,14 +4,13 @@ import numpy as np
 import pandas as pd
 
 from time_series_lab import (
-    AR1Spec, BacktestConfig, CompositionPolicy, DampedTrendSpec, EmpiricalLevelSpec,
-    HierarchyNode, HierarchyVersion, InputCandidatePolicy, LocalLevelSpec, MonthlyData,
+    CompositionPolicy, HierarchyNode, HierarchyVersion, MonthlyData,
     MonthlyWorkflow, RefitPolicy, ReplayPolicy, open_engine,
 )
 
 
 def main(html_path=None):
-    months = pd.date_range("2022-01-31", periods=60, freq="ME", tz="UTC")
+    months = pd.date_range("2020-01-31", periods=72, freq="ME", tz="UTC")
     rng = np.random.default_rng(41)
     t = np.arange(len(months))
     frame = pd.DataFrame({
@@ -30,20 +29,17 @@ def main(html_path=None):
         ("a", "1"): lambda v: 1.2 * v["volume_a"] + v["ajuste"],
         ("b", "1"): lambda v: v["volume_b"] * (1 + v["ajuste"] / 100),
     }
-    candidates = {
-        name: InputCandidatePolicy((AR1Spec(), LocalLevelSpec(), EmpiricalLevelSpec(), DampedTrendSpec()))
-        for name in frame.columns
-    }
     with open_engine(":memory:") as engine:
         app = MonthlyWorkflow(engine, formulas=formulas)
         app.sync_workflow(
-            "duas-folhas", tree, data, input_policies=candidates, n_paths=1000,
-            backtest=BacktestConfig(36, horizon=24),
+            "duas-folhas", tree, data, n_paths=1000,
             composition_policy=CompositionPolicy(
                 preselect_top_k=1, max_combinations=1, coverage_range=None, n_backtest_paths=300,
             ),
         )
-        report = app.run_monthly_backtest("duas-folhas", include_graph=html_path is not None, policies={
+        # Keep the interactive export compact, retaining all later realizations for scoring.
+        html_options = {"end": months[53], "evaluation_end": months[-1], "include_graph": True} if html_path else {}
+        report = app.run_monthly_backtest("duas-folhas", **html_options, policies={
             "mensal": ReplayPolicy(refit_policy=RefitPolicy(every_months=1)),
             "trimestral": ReplayPolicy(refit_policy=RefitPolicy(every_months=3)),
         })
