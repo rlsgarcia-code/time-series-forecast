@@ -16,6 +16,9 @@ A execução padrão usa um processo. Para distribuir o backtest dos candidatos
 entre variáveis, passe `n_cpus=4` a `open_engine`. Para acompanhar o início,
 o avanço e a conclusão enquanto o job roda, configure o logger descrito no
 [guia de investigação](docs/investigacao_execucao.md#4-logging-e-custo).
+Passe `calendar_window=("2026-01", "2026-12")` ao replay para incluir o
+MAE e o MAPE do acumulado desse período na linha de conclusão de cada variável
+e no resumo do total da árvore.
 
 ### Instale no ambiente da aplicação
 

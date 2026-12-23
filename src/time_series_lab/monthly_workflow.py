@@ -604,16 +604,16 @@ class MonthlyWorkflow:
         cumulative_window=(1, 6), fiscal_year_end_month=None, min_calibration=20,
         evaluation_end=None, calibration_lookback=None, calibration_allow_shrink=False,
         reference=None, budgets=None, data=None, hierarchy=None, seed=None, n_paths=None,
-        include_graph=False,
+        include_graph=False, calendar_window=None,
     ):
-        """Run a monthly backtest. By default, use the workflow's initial policy."""
+        """Run a monthly backtest, optionally logging errors for an inclusive YYYY-MM window."""
         from .replay import replay
         return replay(self, workflow_id, policies=policies, start=start, end=end, output=output,
                       cumulative_window=cumulative_window, fiscal_year_end_month=fiscal_year_end_month,
                       min_calibration=min_calibration, evaluation_end=evaluation_end,
                       calibration_lookback=calibration_lookback, calibration_allow_shrink=calibration_allow_shrink,
                       reference=reference, budgets=budgets, data=data, hierarchy=hierarchy,
-                      seed=seed, n_paths=n_paths, include_graph=include_graph)
+                      seed=seed, n_paths=n_paths, include_graph=include_graph, calendar_window=calendar_window)
 
     replay = run_monthly_backtest
 
@@ -668,7 +668,8 @@ class MonthlyWorkflow:
             raise ValidationError("as fórmulas carregadas diferem da seleção aprovada")
         if policy:
             policy.validate_names(set(state["series"]) | set(state["known"]), outputs)
-        event("selection.applied", selection_run_id=champion.composition_run_id, inputs=len(champion.selected_specs))
+        event("selection.applied", selection_run_id=champion.composition_run_id, inputs=len(champion.selected_specs),
+              selected_models={name: repr(spec) for name, spec in champion.selected_specs.items()})
         attempts = []
         root = self.get_hierarchy(state["workflow_id"], state["hierarchy_id"]).root.output_name
         alternatives = tuple(policy.alternatives(champion, root)) if policy else ()

@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from .calibration import calibrate_intervals
+from .calendar_metrics import calendar_slice, cumulative_errors, normalize_calendar_window
 from .candidate_policy import CandidatePolicy
 from .composition import CompositionPolicy
 from .common_factor import CommonFactorPolicy, observed_factor
@@ -373,7 +374,7 @@ def _evaluate(draws, actual):
 
 
 def _cells(app, wid, events, observations, trees, output, window, fiscal_end, factor_inputs, factor_rows,
-           levels, performance, batches, graphs, graph_selections, start):
+           levels, performance, batches, graphs, graph_selections, start, calendar_window, root_errors):
     state = app._state(wid)
     history = {name: {} for name in (*state["series"], *state["known"])}
     next_batch = 0
@@ -400,6 +401,14 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
             graph = app._build_graph(tree, variables)
         actuals = {t: app._realized_outputs(graph, forecast, observations[t][1])
                    for t in targets if t in observations}
+        if calendar_window is not None and cutoff >= start:
+            root = tree.root.output_name
+            pairs = root_errors.setdefault(root, [])
+            span = calendar_slice(targets, calendar_window)
+            if forecast is not None and span is not None and all(target in actuals for target in targets[span]):
+                actual = sum(actuals[target][root] for target in targets[span])
+                mean = forecast.distributions[root].paths[:, span].sum(axis=1).mean()
+                pairs.append((actual, mean))
         if graphs is not None and cutoff >= start:
             from .replay_graph import (
                 graph_snapshot, history_and_windows, screening_snapshot, selection_metrics, series_accumulations,
@@ -585,7 +594,8 @@ def _summaries(publications, cells):
 def replay(source, wid, *, policies, start, end, output, cumulative_window, min_calibration,
            fiscal_year_end_month=None, evaluation_end=None, calibration_lookback=None,
            calibration_allow_shrink=False, reference=None, budgets=None,
-           data=None, hierarchy=None, seed=None, n_paths=None, include_graph=False):
+           data=None, hierarchy=None, seed=None, n_paths=None, include_graph=False, calendar_window=None):
+    calendar_window = normalize_calendar_window(calendar_window)
     if (len(cumulative_window) != 2 or not all(type(h) is int for h in cumulative_window)
             or not 1 <= cumulative_window[0] <= cumulative_window[1] <= 24):
         raise ValidationError("informe uma janela inclusiva entre H1 e H24")
@@ -622,7 +632,7 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
                 initial_cutoff=first, start=start, end=end, evaluation_end=evaluation_end,
                 policies=list(policies), batches_per_policy=len(simulated_batches), n_cpus=source.engine.n_cpus,
                 inputs=len(state["series"]), known=len(state["known"]), horizon=24,
-                cumulative_window=cumulative_window, include_graph=include_graph)
+                cumulative_window=cumulative_window, calendar_window=calendar_window, include_graph=include_graph)
     if data is not None:
         trace_event("replay.input", **data.manifest())
     # Read later first realizations for scoring only. None of them reaches the simulated engine.
@@ -643,8 +653,9 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
         for p in policies.values()
     ]
     factor_inputs = {name for p in factor_policies if p for name in p.inputs}
+    calendar_scores = {}
     for index, (name, policy) in enumerate(policies.items(), 1):
-        with execution_fields(replay_policy=name), SQLiteRepository(":memory:") as scratch:
+        with execution_fields(replay_policy=name, calendar_window=calendar_window), SQLiteRepository(":memory:") as scratch:
             trace_event("replay.policy.started", index=index, total=len(policies))
             config = replace(source.engine.config, pit_clip=journal[0]["pit_clip"])
             engine = ForecastEngine(repository=scratch, config=config, models=source.engine.models,
@@ -656,9 +667,13 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
             editions = {event["cutoff"]: event for event in log}
             trace_event("replay.scoring.started", cuts=len(editions), include_graph=include_graph)
             before = len(cells)
+            root_errors = {}
             cells.extend(_cells(app, wid, tuple(editions.values()), observations | future_actuals, trees, output,
                                 cumulative_window, fiscal_year_end_month, factor_inputs, factor_rows,
-                                levels, performance, batches, graphs, graph_selections, start))
+                                levels, performance, batches, graphs, graph_selections, start,
+                                calendar_window, root_errors))
+            if calendar_window is not None:
+                calendar_scores[name] = {root: cumulative_errors(pairs) for root, pairs in root_errors.items()}
             trace_event("replay.scoring.completed", cuts=len(editions), cells=len(cells) - before)
             trace_event("replay.policy.completed", completed=index, total=len(policies), reviews=len(decisions))
     events = pd.DataFrame([event for event in events if event["cutoff"] >= start])
@@ -687,7 +702,9 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
         "mean", "lower", "upper", "pit", "crps", "error",
     ])
     trace_event("replay.completed", issues=int(publications.forecast_id.notna().sum()),
-                gaps=int(publications.forecast_id.isna().sum()), cells=len(cells))
+                gaps=int(publications.forecast_id.isna().sum()), cells=len(cells),
+                **({"calendar_window": calendar_window, "calendar_scores": calendar_scores}
+                   if calendar_window is not None else {}))
     return ReplayReport(
         publications, events, reviews, cells, summary, horizons, diagnostics,
         input_levels=levels, input_comparison=input_comparison(levels, reference),

@@ -254,6 +254,43 @@ Use `run_id` para reunir as linhas da mesma execução. `execution_id` identific
 operação dentro dela. `replay_policy` identifica o cenário em comparações de políticas.
 O log de progresso traz metadados sobre as entradas, como nomes, datas e contagens.
 
+### Acompanhar o erro acumulado de uma janela fixa
+
+Escolha os limites inclusivos no calendário com `calendar_window` no replay.
+O parâmetro também está disponível na função `run_monthly_backtest(dados, arvore, ...)`.
+
+```python
+relatorio = app.run_monthly_backtest(
+    workflow_id,
+    calendar_window=("2026-01", "2026-12"),
+)
+```
+
+Cada linha `marginal.input.completed` traz `preselected_model`. Com a janela
+informada, a mesma linha traz `calendar_window`, `mae_cumulative`,
+`mape_cumulative_pct`, `n_cuts` e `n_pct_cuts`. Essas métricas usam os cortes
+internos da seleção marginal. Quando há busca de combinações, confira os
+modelos da composição selecionada em `selection.applied`. O evento
+`replay.completed` traz as métricas das
+emissões avaliadas para a raiz, em `calendar_scores[politica][saida]`. A janela
+é diagnóstica e o critério de seleção continua o mesmo.
+
+Por exemplo, o acumulado de janeiro a dezembro corresponde a H1–H12 para
+um corte no dezembro anterior e a H2–H13 para um corte em novembro. Para
+cada corte com todos os meses previstos e realizados, some cada lado da
+comparação antes de calcular a diferença absoluta. A média dessas diferenças
+é o MAE do acumulado. O MAPE é a média de
+`100 * abs(realizado_acumulado - previsto_acumulado) / abs(realizado_acumulado)`.
+Cortes com realizado acumulado zero entram no MAE e ficam fora do MAPE.
+Campos sem cortes válidos aparecem como `null`. Com um único corte, o log
+também traz `absolute_cumulative_error`.
+
+Use `evaluation_end` para incluir realizados posteriores ao último corte
+simulado quando o diário já os contém. Por exemplo, `end="2025-12-31"` e
+`evaluation_end="2026-12-31"` avaliam as emissões até dezembro de 2025 com
+os realizados de 2026. Esses realizados posteriores entram na avaliação
+das emissões. Os modelos de cada corte usam o histórico disponível na época.
+
 ### Ativar o paralelismo por variável
 
 No script do README, mantenha a chamada a `main()` protegida por

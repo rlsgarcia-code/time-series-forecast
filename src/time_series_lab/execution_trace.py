@@ -32,8 +32,9 @@ def operation(function):
         context["run_id"] = inherited.get("run_id", context["execution_id"])
         if parent:
             context["parent_execution_id"] = inherited["execution_id"]
-        if "replay_policy" in inherited:
-            context["replay_policy"] = inherited["replay_policy"]
+        for name in ("replay_policy", "calendar_window"):
+            if name in inherited:
+                context[name] = inherited[name]
         token = _current.set(dict(context=context, detail=self.trace_level, rows=[], start=perf_counter()))
         try:
             event("execution.started")
@@ -59,6 +60,11 @@ def execution_fields(**fields):
         yield
     finally:
         _current.reset(token)
+
+
+def execution_field(name):
+    trace = _current.get()
+    return trace["context"].get(name) if trace is not None and trace["detail"] != "off" else None
 
 
 def set_cutoff(cutoff):

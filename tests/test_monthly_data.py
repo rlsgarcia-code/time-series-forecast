@@ -318,7 +318,8 @@ def test_parallel_marginals_match_sequential_replay_and_report_progress(caplog):
         input_policies=inputs,
     )
     options = dict(formulas=formulas, policies={"top1": policy}, n_paths=100)
-    serial = run_monthly_backtest(data, tree, **options)
+    window = ("2025-03", "2025-04")
+    serial = run_monthly_backtest(data, tree, **options, calendar_window=window)
 
     caplog.set_level(logging.INFO, logger="time_series_lab.execution")
     with open_engine(":memory:", n_cpus=2) as engine:
@@ -331,7 +332,7 @@ def test_parallel_marginals_match_sequential_replay_and_report_progress(caplog):
         assert app.get_latest_forecast("monthly").forecast_id == serial.publications.forecast_id.iloc[-1]
         sync_events = [record.lab for record in caplog.records]
         caplog.clear()
-        parallel = app.run_monthly_backtest("monthly", policies={"top1": policy})
+        parallel = app.run_monthly_backtest("monthly", policies={"top1": policy}, calendar_window=window)
 
     pd.testing.assert_frame_equal(serial.cells, parallel.cells)
     pd.testing.assert_frame_equal(serial.by_horizon, parallel.by_horizon)
@@ -352,8 +353,51 @@ def test_parallel_marginals_match_sequential_replay_and_report_progress(caplog):
     assert {row["input"] for row in completed} == {"volume", "offset"}
     assert [row["completed"] for row in completed] == [1, 2]
     assert all(row["worker_pid"] != getpid() for row in completed)
+    assert all("EmpiricalLevelSpec(" in row["preselected_model"] for row in completed)
+    assert all(row["calendar_window"] == window for row in completed)
+    assert all(row["n_cuts"] == 0 and row["mae_cumulative"] is None and row["mape_cumulative_pct"] is None
+               for row in completed)
+    chosen = next(row["selected_models"] for row in events if row["event"] == "selection.applied")
+    assert {row["input"]: row["preselected_model"] for row in completed} == chosen
     assert [row["completed"] for row in events if row["event"] == "replay.batch.completed"] == [1, 2, 3]
     assert any(row["event"] == "replay.scoring.completed" for row in events)
+    replay_done = next(row for row in events if row["event"] == "replay.completed")
+    root_score = replay_done["calendar_scores"]["top1"]["y"]
+    points = parallel.cells.query("kind == 'point' and cutoff == @months[37] and horizon <= 2")
+    actual = points.actual.sum()
+    error = abs(actual - points["mean"].sum())
+    assert replay_done["calendar_window"] == window
+    assert root_score == pytest.approx(dict(n_cuts=1, n_pct_cuts=1, mae_cumulative=error,
+                                            absolute_cumulative_error=error,
+                                            mape_cumulative_pct=100 * error / abs(actual)))
+
+
+def test_calendar_log_sums_errors_before_scoring_and_counts_zero_denominators(caplog):
+    months = pd.date_range("2022-01-31", periods=10, freq="ME", tz="UTC")
+    realized = pd.DataFrame({"x": [10.] * 5 + [0., 20., 30., -30., 20.]}, index=months)
+    data = MonthlyData(realized, initial_cutoff=months[8])
+    tree = HierarchyVersion((HierarchyNode("root", None, "leaf", "y", "linear", "1"),))
+    policy = ReplayPolicy(
+        backtest=BacktestConfig(4, horizon=24),
+        composition_policy=CompositionPolicy(1, 1, n_backtest_paths=100, coverage_range=None),
+        input_policies={"x": InputCandidatePolicy((EmpiricalLevelSpec(),))},
+    )
+    options = dict(formulas={("linear", "1"): lambda v: v["x"]}, policies={"top1": policy}, n_paths=100)
+    caplog.set_level(logging.INFO, logger="time_series_lab.execution")
+    run_monthly_backtest(data, tree, **options, calendar_window=("2022-06", "2022-07"))
+    selection = next(record.lab for record in caplog.records if record.lab["event"] == "marginal.input.completed")
+    assert selection["n_cuts"] == selection["n_pct_cuts"] == 2
+    assert selection["mae_cumulative"] == selection["mape_cumulative_pct"] == 0
+    caplog.clear()
+    run_monthly_backtest(data, tree, **options, calendar_window=("2022-08", "2022-09"))
+    selection = next(record.lab for record in caplog.records if record.lab["event"] == "marginal.input.completed")
+    assert selection["n_cuts"] == 4
+    assert selection["mae_cumulative"] > 0
+    assert selection["n_pct_cuts"] == 0
+    assert selection["mape_cumulative_pct"] is None
+
+    with pytest.raises(ValidationError, match="calendar_window"):
+        run_monthly_backtest(data, tree, **options, calendar_window=("2022-09", "2022-08"))
 
 
 @pytest.mark.parametrize("n_cpus", [0, -1, 2.5, True])

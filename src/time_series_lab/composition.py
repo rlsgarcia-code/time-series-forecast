@@ -29,7 +29,8 @@ from .common_factor import (
     CommonFactorPolicy, factor_distribution, factor_mean, factor_paths, fit_common_factor, mark_factor_fit, reconstruct_levels, validate_factor_specs,
 )
 from .configured_models import effective_fallback
-from .execution_trace import event, timed
+from .calendar_metrics import calendar_slice, cumulative_errors
+from .execution_trace import event, execution_field, timed
 from .selection_config import JointSearchPolicy, ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
 from .candidate_policy import CandidatePolicy
 from .contracts import (
@@ -917,20 +918,11 @@ def _run_marginals(engine, tasks):
         event("marginal.input.dispatched", input=task.name, completed=completed, total=len(tasks),
               candidates=len(task.specs), origins=len(task.options["origins"]))
 
-    def complete(task, result, completed):
-        eligible, _, _, records, _, rejected, (pid, duration) = result
-        event("marginal.input.completed", input=task.name, completed=completed, total=len(tasks),
-              worker_pid=pid, duration_ms=round(duration, 3), eligible=len(eligible),
-              scored=len(records), rejections=len(rejected))
-
     if workers <= 1:
-        results = []
         for index, task in enumerate(tasks, 1):
             progress(task, index - 1)
-            result = _evaluate_marginal(engine, task)
-            complete(task, result, index)
-            results.append(result)
-        return results
+            yield task, _evaluate_marginal(engine, task), index
+        return
 
     try:
         dumps(engine.models)
@@ -939,7 +931,6 @@ def _run_marginals(engine, tasks):
     except (PicklingError, AttributeError, TypeError) as exc:
         raise ValidationError("n_cpus>1 exige adaptadores, especificações e metadados serializáveis") from exc
 
-    results = [None] * len(tasks)
     completed = 0
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
                              initializer=_start_marginal_worker,
@@ -972,10 +963,25 @@ def _run_marginals(engine, tasks):
                         unfinished.cancel()
                     raise
                 completed += 1
-                complete(tasks[index], result, completed)
-                results[index] = result
                 submit_next()
-    return results
+                yield tasks[index], result, completed
+
+
+def _log_marginal_completion(task, result, completed, total, selected, window):
+    eligible, _, _, records, _, rejected, (pid, duration) = result
+    fields = {}
+    if window is not None:
+        pairs = []
+        if selected:
+            for record in records.get(_spec_id(selected[0]), ()):
+                span = calendar_slice(record["targets"], window)
+                if span is not None:
+                    pairs.append((record["actual"][span].sum(), record["mean"][span].sum()))
+        fields = {"calendar_window": window, **cumulative_errors(pairs)}
+    event("marginal.input.completed", input=task.name, completed=completed, total=total,
+          worker_pid=pid, duration_ms=round(duration, 3), eligible=len(eligible),
+          scored=len(records), rejections=len(rejected),
+          preselected_model=repr(selected[0]) if selected else None, **fields)
 
 
 def _aggregate_univariate(records: Sequence[Mapping[str, Any]]) -> Mapping[str, float]:
@@ -1294,18 +1300,21 @@ def train_expression(
               observations=len(series.values), first_date=series.timestamps[0], last_date=series.cutoff,
               candidates=len(specs), screening_added=len(additions), origins=len(leaf_origins))
 
-    for task, result in zip(tasks, _run_marginals(engine, tasks), strict=True):
+    marginal_rejections = {}
+    log_window = execution_field("calendar_window")
+    for task, result, completed in _run_marginals(engine, tasks):
         name, series, fit_series, _, _, configured, catalog, options = task
         leaf_origins = options["origins"]
         automatic, additions, end = selection_context[name]
         specs, declared, fits, leaf_records, leaf_cache, rejected, _ = result
-        rejections.extend(rejected)
+        marginal_rejections[name] = rejected
         operational_fits.update({(name, spec): fit for spec, fit in fits.items()})
         records[name] = leaf_records
         caches[name] = leaf_cache
         if fixed_specs is not None:
             preselected[name] = specs
             candidate_priority[(name, _spec_id(specs[0]))] = 0.0
+            _log_marginal_completion(task, result, completed, len(tasks), specs, log_window)
             event("marginal.input.selected", input=name, specifications=[repr(specs[0])], fixed=True)
             continue
         scored = [
@@ -1359,6 +1368,7 @@ def train_expression(
             else:
                 selected = (operational_spec(engine, fit_series, EmpiricalLevelSpec()),)
         preselected[name] = selected
+        _log_marginal_completion(task, result, completed, len(tasks), selected, log_window)
         event("marginal.input.selected", input=name, specifications=[repr(spec) for spec in selected])
         marginal_scale = _crps_scale(series.values[:end])
         for spec in selected:
@@ -1367,6 +1377,8 @@ def train_expression(
                 _aggregate_univariate(observed)["crps"] / marginal_scale if observed else 0.0
             )
 
+    for name in names:
+        rejections.extend(marginal_rejections[name])
     reference = tuple(preselected[name][0] for name in names)
     event("composition.started", inputs=len(names), max_combinations=policy.max_combinations)
     search_details = {}
@@ -1630,7 +1642,7 @@ def train_expression(
             alternatives = [score for score in eligible_scores if score["combination_id"] != current_id]
         winner = min(alternatives or eligible_scores, key=lambda item: item["aggregate_normalized_crps"], default=None)
         winner_specs = (specifications_by_id[winner["combination_id"]] if winner is not None
-                        else {name: candidates[0] for name, candidates in preselected.items()})
+                        else dict(zip(names, reference, strict=True)))
     if compare_specs is not None:
         winner_specs = dict(fixed_specs)
         effective_id = content_id("combination", winner_specs)
