@@ -5,22 +5,23 @@ modelos, forecasting probabilístico, simulação, avaliação de risco e monito
 
 ## Comece aqui com um modelo por entrada e backtest mensal da árvore
 
-Para uma folha como $Y=A\cdot B\cdot C+D$, o Lab ajusta e pontua cada candidato
-elegível de $A$, $C$ e $D$ separadamente em cortes históricos. Se $B$ é conhecido,
-ele entra com o valor disponível em cada corte. O fluxo básico considera todas
-as famílias nativas para cada entrada prevista, sem teto de candidatos. A cada
-variável, segue o vencedor elegível pelo CRPS individual e avalia uma única
-composição na árvore.
-Se uma entrada é compartilhada por várias folhas, todas usam o mesmo modelo.
-
-Em cada emissão, o Lab simula as entradas, aplica as fórmulas das folhas em cada
-trajetória e soma as saídas até o total. O backtest mede MAE, CRPS e cobertura nas
-folhas e nos agregados. Essas métricas mostram como os vencedores individuais se
-saíram na árvore.
+Com seus dados, a árvore e as fórmulas das folhas, você pode rodar o caso
+básico sem configurar modelos. O Lab tenta o catálogo nativo completo para cada
+entrada prevista, escolhe um modelo elegível por variável pelo CRPS individual
+e avalia a árvore com essa única composição. A busca de combinações alternativas
+fica fora do caso básico. Uma entrada compartilhada usa o mesmo modelo em
+todas as folhas que a referenciam.
 
 ### Instale no ambiente da aplicação
 
-Instale com `pip` o wheel que inclui `MonthlyData` e `sync_workflow`.
+Use Python 3.11, 3.12 ou 3.13. Instale com `pip` a revisão que inclui
+`MonthlyData`, o catálogo completo e o explorador por horizonte.
+
+```bash
+python -m pip install "git+https://github.com/rlsgarcia-code/time-series-forecast.git@4cee7ba"
+```
+
+Se você já recebeu o wheel dessa revisão, instale o arquivo diretamente.
 
 ```bash
 python -m pip install /caminho/para/time_series_lab-0.5.0-py3-none-any.whl
@@ -28,7 +29,8 @@ python -m pip install /caminho/para/time_series_lab-0.5.0-py3-none-any.whl
 
 ### Rode com seus dados, sua árvore e suas fórmulas
 
-Crie um script na sua aplicação. Aqui a origem é um CSV em formato longo,
+Salve o código abaixo como `meu_backtest.py` na sua aplicação. Aqui a origem é
+`realizados.csv` em formato longo,
 com uma linha por mês e entrada, nas colunas `mes,entrada,valor`. Use datas
 como `2025-12-31` e valores numéricos como `123.45`. Ao ler Excel, SQL ou
 DataFrames existentes, adapte apenas a leitura e o mapeamento das colunas
@@ -92,33 +94,55 @@ open saida_lab/backtest.html  # macOS
    compartilham `taxa`. Se uma entrada for dada, passe seu nome em `known` e
    sua tabela em `vintages` ao `MonthlyData`. Use `input_name,target,as_of,value`,
    com fuso explícito e os valores conhecidos em cada corte para os 24 alvos.
-3. **Selecione um modelo por entrada.** O catálogo inclui constante, nível
-   empírico, mediana, tendência amortecida com e sem STL, AR(1), ARIMA,
-   nível local, tendência linear local, GARCH, dois regimes e uma mistura de
-   nível empírico com nível local. Para ARIMA, o Lab testa `d` de 0 a 1, com
-   `p` e `q` de 0 a 2 e `p+q ≤ 3`. Cada candidato precisa passar pelas regras de
-   elegibilidade. Compare o CRPS e o número de origens na seleção. Para
-   interpretar H24, confira o número de pares disponíveis nesse horizonte.
-   O orçamento
-   de uma combinação vale para a árvore dos vencedores. Adaptadores externos
-   podem declarar suas especificações via `input_policies`.
-4. **Explore o HTML.** Use o slider de corte e clique em uma variável ou folha.
-   A janela mostra previsão, realizado e cobertura. Os ícones abrem o ajuste
-   histórico e os candidatos do backtest, com métricas por horizonte e atalho
-   para H13–H24. Use **Acumulado** para escolher a
-   janela de meses, **MAE** para comparar níveis e **Organizar janelas** para
-   distribuir as inspeções abertas. O indicador **Δ** de cada nó previsto ou
-   agregado usa a janela do acumulado e o corte global. No desktop, o zoom reduz também os painéis
-   flutuantes. O HTML é autocontido e carrega valores e
-   estrutura do grafo.
 
-[Adaptador Excel](docs/adaptador_excel.md) · [Guia do painel](docs/investigacao_execucao.md#inspecione-uma-variável-ao-longo-do-backtest).
+[Adaptador Excel](docs/adaptador_excel.md)
+
+### O que o caso básico avalia
+
+| Etapa | Comportamento padrão |
+| --- | --- |
+| Ajustar os candidatos | Tenta as **27 especificações do catálogo nativo em cada variável prevista**, sem teto que corte a lista. O catálogo cobre 11 famílias. Cada modelo precisa de dados adequados ao ajuste. Por exemplo, o constante exige uma série invariável. |
+| Selecionar por variável | Compara o CRPS nos cortes internos, usando somente dados disponíveis em cada corte. Escolhe um vencedor elegível por entrada. Entradas conhecidas usam o calendário disponível na época. |
+| Avaliar a árvore | Simula as entradas selecionadas, aplica as fórmulas por trajetória e avalia as folhas e os agregados. O orçamento padrão é **uma composição**, formada pelos vencedores individuais. As métricas do total avaliam essa configuração. |
+| Emitir e avaliar até H24 | A emissão projeta 24 meses. As métricas de cada horizonte usam os pares de previsão e realizado que existem. H24 exige um realizado 24 meses depois do corte. O suporte de H1 e H24 pode ser bem diferente. |
+
+O catálogo inclui constante, nível empírico, mediana, tendência amortecida com
+e sem STL, AR(1), ARIMA, nível local, tendência linear local, GARCH, dois regimes
+e uma mistura de nível empírico com nível local. A grade ARIMA usa `d` de 0 a 1,
+`p` e `q` de 0 a 2 e `p+q ≤ 3`. Use `input_policies` para declarar outras
+especificações, janelas de treino ou adaptadores próprios.
+[Seleção configurável por entrada](docs/selecao_mensal_configuravel.md)
+
+### Como ler o HTML
+
+O script executa `run_monthly_backtest(..., include_graph=True)` e grava
+`saida_lab/backtest.html` com `to_html()`. Abra o arquivo no navegador.
+O HTML funciona offline e contém valores e operações da árvore.
+
+- **Corte e série.** Mova o slider para escolher a data e clique em um nó.
+  A seleção também pode ser feita em **Backtest → Série**. A projeção, a faixa
+  preditiva e os realizados posteriores aparecem na janela flutuante.
+- **Qualidade por horizonte.** Em uma entrada prevista ou folha, abra
+  **Comparar modelos**. Se a folha usar mais de uma entrada, escolha qual
+  comparar. H1 a H24 e **H13–H24** mostram MAE, CRPS, viés, cobertura e pares
+  avaliáveis por candidato. Essas métricas vêm da seleção interna da entrada.
+  **MAE**, na barra do grafo, mostra o erro das emissões do backtest por nível
+  e saída.
+- **Acumulado e Δ.** Defina **De–Até** em **Acumulado**. O indicador **Δ** nos nós
+  previstos e agregados mostra realizado menos projeção para a janela e o
+  corte escolhidos. Um traço indica que falta previsão ou realizado para
+  completar a janela.
+- **Inspeção.** Amplie o gráfico para ver o treino e o ajuste até o corte.
+  Clique em um candidato para abrir sua ficha e, quando disponível, simular
+  parâmetros temporários. **Organizar janelas** distribui os painéis abertos.
+
+[Guia do painel](docs/investigacao_execucao.md#inspecione-uma-variável-ao-longo-do-backtest)
 
 `sync_workflow()` cria o workflow se o ID ainda estiver livre nessa base. Por
 padrão, seleciona um vencedor por entrada pelo CRPS no corte inicial. Para
 experimentar esse padrão a partir de dados de um workflow já criado com outra
-política, use um novo ID. Nas
-execuções seguintes, use a mesma base, ID e corte inicial. O método confere
+política, use um novo ID. Nas execuções seguintes, use a mesma base, ID e corte
+inicial. O método confere
 os dados já registrados e devolve recibos só para os fechamentos novos.
 Consulte `recibo["publication"]` para saber se houve emissão.
 
@@ -141,7 +165,8 @@ com o histórico revisado é exploratória.
 
 `run_monthly_backtest()` usa o diário desse ID e avalia a política inicial
 registrada em uma base isolada. O backtest reajusta os modelos elegíveis a cada
-fechamento. A coluna `n` conta as previsões com realizado no horizonte de um mês.
+fechamento. No trecho do exemplo, a coluna `n` conta as previsões com realizado
+no horizonte de um mês.
 
 O mesmo fluxo aceita outras fórmulas, grupos e entradas. Se todas as entradas
 forem previstas, omita `known` e `vintages`. Para declarar exatamente as famílias
