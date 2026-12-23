@@ -484,6 +484,35 @@ class ARIMASpec:
 
 
 @dataclass(frozen=True)
+class LaggedARIMASpec(ARIMASpec):
+    """ARIMA com termos esparsos ou uma componente sazonal."""
+
+    order: tuple[int, int, int] = (0, 0, 0)
+    ar_lags: tuple[int, ...] = ()
+    ma_lags: tuple[int, ...] = ()
+    seasonal_order: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if len(self.seasonal_order) != 4 or any(type(item) is not int or item < 0 for item in self.seasonal_order):
+            raise ValidationError("ordem sazonal exige (P,D,Q,s) inteiros não negativos")
+        p, d, q, period = self.seasonal_order
+        if bool(period) != any((p, d, q)) or period == 1:
+            raise ValidationError("termos sazonais exigem período maior que um")
+        for name, contiguous in (("ar_lags", self.order[0]), ("ma_lags", self.order[2])):
+            lags = tuple(getattr(self, name))
+            if any(type(lag) is not int or lag <= 0 for lag in lags) or len(set(lags)) != len(lags):
+                raise ValidationError("lags devem ser inteiros positivos e distintos")
+            if lags and contiguous:
+                raise ValidationError("use uma ordem contígua ou lags explícitos para cada componente")
+            seasonal_depth = p if name == "ar_lags" else q
+            explicit = lags or tuple(range(1, contiguous + 1))
+            if period and any(lag in range(period, (seasonal_depth + 1) * period, period) for lag in explicit):
+                raise ValidationError("lags explícitos não podem duplicar termos sazonais")
+            object.__setattr__(self, name, tuple(sorted(lags)))
+
+
+@dataclass(frozen=True)
 class LocalLevelSpec:
     initial_variance: float = 10.0
     family: str = field(default="local_level", init=False)

@@ -23,6 +23,7 @@ from .selection_config import JointSearchPolicy, ConfiguredSpec, InputCandidateP
 from .contracts import (
     AR1Spec,
     ARIMASpec,
+    LaggedARIMASpec,
     AdditiveShockScenario,
     BacktestConfig,
     BacktestReport,
@@ -188,6 +189,7 @@ __all__ = [
     "IneligibleModelError",
     "AR1Fit",
     "ARIMASpec",
+    "LaggedARIMASpec",
     "AdditiveShockScenario",
     "AlertPolicy",
     "BacktestConfig",

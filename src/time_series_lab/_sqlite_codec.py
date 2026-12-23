@@ -14,7 +14,7 @@ import pandas as pd
 from .composition import ComposedForecast, CompositionRun, DependencyDiagnostics
 from .contracts import (
     AR1Spec, ARIMASpec, ConstantSpec, CycleResult, EmpiricalDistribution, EmpiricalLevelSpec, EngineEvent, Forecast,
-    GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LocalLevelSpec,
+    GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LaggedARIMASpec, LocalLevelSpec,
     LocalLinearTrendSpec, EnsembleSpec,
     ModelRun, MonitoringEvent, MonitoringPolicy, MonitoringSession, Observation,
     TimeSeries, TwoRegimeGaussianSpec, DampedTrendSpec, MedianSpec, ValidationError,
@@ -26,7 +26,7 @@ from .selection_config import ConfiguredSpec, InputCandidatePolicy
 _TYPES = {
     cls.__name__: cls for cls in (
         AR1Spec, ARIMASpec, ConstantSpec, CycleResult, EmpiricalDistribution, EmpiricalLevelSpec, EngineEvent, Forecast,
-        GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LocalLevelSpec,
+        GARCH11Spec, GaussianDistribution, GaussianMixtureDistribution, LaggedARIMASpec, LocalLevelSpec,
         ModelRun, MonitoringEvent, MonitoringPolicy, MonitoringSession, Observation,
         TimeSeries, TwoRegimeGaussianSpec, ComposedForecast, CompositionRun,
         LocalLinearTrendSpec, EnsembleSpec,

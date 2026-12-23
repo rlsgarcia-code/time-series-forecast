@@ -217,6 +217,50 @@ def test_run_monthly_backtest_defaults_to_top1(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
+def test_monthly_screening_adds_seasonality_and_preserves_catalog(monkeypatch):
+    from time_series_lab import CandidatePolicy
+    from time_series_lab import composition
+
+    earliest = {}
+    evaluate = composition._univariate_records
+
+    def record_origins(*args, **kwargs):
+        records, paths = evaluate(*args, **kwargs)
+        for model, origin in (kwargs.get("candidate_origins") or {}).items():
+            samples = records.get(composition._spec_id(model), ())
+            assert all(sample["origin"] >= origin for sample in samples)
+            if samples:
+                earliest[model] = min(sample["origin"] for sample in samples)
+        return records, paths
+
+    monkeypatch.setattr(composition, "_univariate_records", record_origins)
+    months = pd.date_range("2021-01-31", periods=61, freq="ME", tz="UTC")
+    time = np.arange(len(months))
+    values = 30 + .2 * time + 4 * np.sin(time * 2 * np.pi / 5) + np.random.default_rng(90).normal(0, .5, len(time))
+    data = MonthlyData(pd.DataFrame({"x": values}, index=months), initial_cutoff=months[35])
+    tree = HierarchyVersion((HierarchyNode("root", None, "leaf", "y", "formula", "1"),))
+    top1 = CompositionPolicy(preselect_top_k=1, max_combinations=1, coverage_range=None, n_backtest_paths=100)
+    report = run_monthly_backtest(
+        data, tree, formulas={("formula", "1"): lambda v: 2 * v["x"]},
+        policies={"triagem": ReplayPolicy(composition_policy=top1),
+                  "fixo": ReplayPolicy(composition_policy=top1, candidate_policy=CandidatePolicy(
+                      exhaustive=True, max_candidates=None))},
+        n_paths=100, end=months[35], evaluation_end=months[-1], include_graph=True,
+    )
+    by_policy = {graph["policy"]: report.graph_selections[graph["selection_id"]] for graph in report.graphs}
+    expanded, fixed = by_policy["triagem"], by_policy["fixo"]
+    assert len(fixed["inputs"]) == 27
+    assert {row["candidate_id"] for row in expanded["inputs"]} > {row["candidate_id"] for row in fixed["inputs"]}
+    season = next(row for row in expanded["decisions"]["x"] if row["rule"] == "screening_seasonal")
+    assert "5 meses" in season["reason"] and season["cutoff"] <= months[35]
+    score = next(row for row in expanded["inputs"] if row["specification"] == season["specification"])
+    assert score["origins"] > 0 and score["screening_comparison"]["paired_origins"] >= 3
+    assert earliest
+    assert len(expanded["combinations"]) == len(fixed["combinations"]) == 1
+    assert report.by_horizon.query("kind == 'point' and horizon == 24")["n"].eq(1).all()
+    assert "Picos repetidos" in report.to_html()
+
+
 def test_sync_workflow_creates_and_resumes_in_the_same_database(tmp_path):
     months, realized, vintages = example()
     tree = HierarchyVersion((HierarchyNode("root", None, "leaf", "y", "formula", "1"),))

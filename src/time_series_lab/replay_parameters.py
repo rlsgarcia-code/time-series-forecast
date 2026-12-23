@@ -100,6 +100,13 @@ def _format_state(run, training, factor_name):
             detail, _, _ = _format_state(replace(run, spec=component, state=component_state), prepared, factor_name)
             components.append(detail)
     if spec.family == "arima":
+        if "seasonal_order" in state:
+            states["ordem sazonal (P,D,Q,s)"] = state["seasonal_order"]
+            equations = (*equations, "Componente sazonal: Φ(Bˢ)(1 − Bˢ)ᴰ no lado AR e Θ(Bˢ) no lado MA.")
+        for key, part, label in (("lags AR", state["order"][0], "AR"), ("lags MA", state["order"][2], "MA")):
+            if isinstance(part, tuple):
+                states[key] = part
+                equations = (*equations, f"Termos {label} apenas nos lags {', '.join(map(str, part))}.")
         for key in values:
             if key.startswith("ar.L"):
                 labels[key] = "φ" + key[4:] + " · coeficiente autorregressivo"

@@ -18,6 +18,7 @@ from .contracts import (
     EmpiricalLevelSpec,
     EnsembleSpec,
     GARCH11Spec,
+    LaggedARIMASpec,
     LocalLevelSpec,
     LocalLinearTrendSpec,
     MedianSpec,
@@ -88,12 +89,10 @@ class CandidatePlan:
                 f"Plano {self.plan_id} — série {self.series_id}: "
                 f"{len(self.candidates)} candidatos."
             ),
-            (
-                "Estacionariedade: "
-                f"{self.summary['stationarity_assessment']}; "
-                f"limite ACF/PACF={self.summary['correlation_threshold']:.3f}."
-            ),
         ]
+        if "stationarity_assessment" in self.summary:
+            lines.append("Estacionariedade: " + self.summary["stationarity_assessment"]
+                         + f"; limite ACF/PACF={self.summary['correlation_threshold']:.3f}.")
         for item in self.decisions:
             symbol = "+" if item.status == "included" else "−"
             lines.append(f"{symbol} {item.specification}: {item.reason}")
@@ -124,11 +123,12 @@ class CandidatePolicy:
     change_ratio_threshold: float = 0.15
     simulation_paths: int = 300
     exhaustive: bool = False
+    expand_lags: bool = False
 
     @classmethod
     def full_catalog(cls):
         """Monthly quickstart defaults, without a candidate budget."""
-        return cls(max_candidates=None, exhaustive=True)
+        return cls(max_candidates=None, exhaustive=True, expand_lags=True)
 
     def __post_init__(self) -> None:
         if not 0 < self.significance_level < 0.5:
@@ -154,7 +154,7 @@ class CandidatePolicy:
         self,
         profile: SeriesProfile,
         *,
-        series_kind: str = "level",
+                        series_kind: str = "level",
         available_families: Sequence[str] = (
             "constant", "empirical_level", "median", "damped_trend", "ar1", "arima",
             "local_level", "local_linear_trend", "ensemble", "garch11", "markov_switching",
@@ -165,7 +165,14 @@ class CandidatePolicy:
 
         available = set(available_families)
         if self.exhaustive:
-            return self.catalog_plan(profile.series_id, available, series_kind=series_kind)
+            plan = self.catalog_plan(profile.series_id, available, series_kind=series_kind)
+            additions = self.lag_candidates(profile.values) if "arima" in available else ()
+            if not additions:
+                return plan
+            specs = (*plan.candidates, *(decision.spec for decision in additions))
+            return CandidatePlan(content_id("candidate_plan", (profile.series_id, specs, self)),
+                                 profile.series_id, specs, (*plan.decisions, *additions),
+                                 {**plan.summary, "candidate_count": len(specs)}, plan.policy)
         if profile.suggested_models in (("constant",), ("empirical_level",)):
             spec = ConstantSpec() if profile.suggested_models == ("constant",) else EmpiricalLevelSpec()
             if spec.family not in available:
@@ -441,6 +448,73 @@ class CandidatePolicy:
         summary = {"series_kind": series_kind, "candidate_count": len(candidates), "candidate_budget": None}
         return CandidatePlan(content_id("candidate_plan", (series_id, candidates, self)), series_id,
                              candidates, tuple(decisions), summary, asdict(self))
+
+    def lag_candidates(self, values):
+        """Propose a few additions using only the supplied training prefix."""
+        from .diagnostics import _acf_tuple, _pacf_tuple
+
+        n = len(values)
+        if not self.expand_lags or n < 18 or np.ptp(values) == 0:
+            return ()
+        time = np.arange(n, dtype=float)
+        trend = np.polyval(np.polyfit(time, values, 1), time)
+        detrended = values - trend
+        diff = np.diff(values)
+        quantile = NormalDist().inv_cdf(1 - self.significance_level / 2)
+        decisions = []
+
+        def add(spec, rule, reason, evidence):
+            decisions.append(CandidateDecision("included", rule, spec.family, spec, reason, evidence))
+
+        for values_view, label, d in ((detrended, "sem tendência linear", 0), (diff, "primeira diferença", 1)):
+            limit = min(24, len(values_view) // 3 - 1)
+            threshold = quantile / np.sqrt(len(values_view))
+            selected_lags = {}
+            for kind, coefficients in (("PACF", _pacf_tuple(values_view, limit)),
+                                       ("ACF", _acf_tuple(values_view, limit))):
+                core = self.max_ar_order if kind == "PACF" else self.max_ma_order
+                peaks = [lag for lag in range(core + 1, len(coefficients))
+                         if abs(coefficients[lag]) > threshold
+                         and abs(coefficients[lag]) >= abs(coefficients[lag - 1])
+                         and (lag == limit or abs(coefficients[lag]) >= abs(coefficients[lag + 1]))]
+                if not peaks:
+                    continue
+                lag = max(peaks, key=lambda step: abs(coefficients[step]))
+                lags = (1, lag) if abs(coefficients[1]) > threshold else (lag,)
+                selected_lags[kind] = lags
+                spec = LaggedARIMASpec(order=(0, d, 0), trend="ct" if d == 0 else None,
+                                       simulation_paths=self.simulation_paths,
+                                       **{"ar_lags" if kind == "PACF" else "ma_lags": lags})
+                add(spec, "screening_lag", f"{kind} {label} sugere lags {', '.join(map(str, lags))}",
+                    {"lag": lag, "coeficiente": round(coefficients[lag], 3),
+                     "limiar": round(threshold, 3), "pares": len(values_view) - lag})
+            if len(selected_lags) == 2:
+                add(LaggedARIMASpec(order=(0, d, 0), trend="ct" if d == 0 else None,
+                                    simulation_paths=self.simulation_paths,
+                                    ar_lags=selected_lags["PACF"], ma_lags=selected_lags["ACF"]),
+                    "screening_lag", f"ACF e PACF {label} sustentam testar termos AR e MA juntos",
+                    {"lags AR": selected_lags["PACF"], "lags MA": selected_lags["ACF"],
+                     "limiar": round(threshold, 3)})
+
+        # Require a peak and corroboration at its first harmonic. Search
+        # periods with at least three cycles, without assuming an annual lag.
+        maximum = min(24, n // 3)
+        correlations = _acf_tuple(detrended, 2 * maximum)
+        threshold = quantile / np.sqrt(n)
+        periods = [period for period in range(2, maximum + 1)
+                   if correlations[period] > threshold and correlations[2 * period] > threshold
+                   and correlations[period] > correlations[period - 1]
+                   and correlations[period] >= correlations[period + 1]]
+        if periods:
+            period = max(periods, key=lambda step: correlations[step] + correlations[2 * step])
+            evidence = {"período": period, "ACF no período": round(correlations[period], 3),
+                        "ACF no dobro": round(correlations[2 * period], 3),
+                        "limiar": round(threshold, 3), "ciclos completos": n // period}
+            add(LaggedARIMASpec(order=(1, 0, 0), seasonal_order=(1, 0, 0, period), trend="ct",
+                                simulation_paths=self.simulation_paths),
+                "screening_seasonal", f"Picos repetidos na ACF sem tendência sugerem período de {period} meses",
+                evidence)
+        return tuple(decisions)
 
     def _stationarity_assessment(self, profile: SeriesProfile) -> str:
         if not (

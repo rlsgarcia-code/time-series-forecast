@@ -396,9 +396,19 @@ que excedem a faixa indicativa. **Valores por lag** mostra os números.
 Quando a seleção usa a política guiada, **Amostra usada pelo screening** mostra
 o histórico resumido do corte usado para propor candidatos e o limiar usado
 pela regra. A tabela preserva o motivo, a evidência e os candidatos pontuados.
-No catálogo completo, o Lab testa as especificações elegíveis do catálogo
-e usa os gráficos como diagnóstico. Uma sugestão visual é uma hipótese para
-investigar. O painel registra os modelos efetivamente avaliados em separado.
+No caso básico, o screening preserva as 27 especificações fixas e pode
+acrescentar ARIMA com lags AR/MA esparsos e SARIMA. A regra usa picos de ACF/PACF
+depois de retirar tendência linear ou tomar a primeira diferença. Para propor
+um período sazonal, procura picos positivos no período e no dobro do período
+na ACF sem tendência, com pelo menos três ciclos completos. O período pode
+variar por entrada. A tabela registra o primeiro corte, o sinal e os modelos
+efetivamente pontuados. Para disputar a pré-seleção, o candidato acrescentado
+precisa reduzir o CRPS em ao menos três origens comuns ao melhor modelo fixo.
+O replay pontua a adição somente a partir do corte em que surgiu a evidência.
+A política `CandidatePolicy(exhaustive=True, max_candidates=None)` mantém a
+grade fixa para comparar as duas abordagens.
+Para reproduzir a seleção com a triagem num workflow criado antes dela, use
+uma política de replay com `candidate_policy=CandidatePolicy.full_catalog()`.
 A ficha do modelo exibe AIC, AICc e BIC quando o ajuste os fornece.
 
 Na inspeção de uma entrada prevista ou folha derivada, o ícone **Ampliar gráfico

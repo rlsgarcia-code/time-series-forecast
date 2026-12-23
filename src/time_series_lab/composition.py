@@ -745,6 +745,7 @@ def _univariate_records(
     pit_only: bool = False,
     allow_fallback: bool = True,
     factor_origins: Mapping[int, Any] | None = None,
+    candidate_origins: Mapping[ModelSpec, int] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[tuple[str, int], FloatArray]]:
     records: dict[str, list[dict[str, Any]]] = {}
     path_cache: dict[tuple[str, int], FloatArray] = {}
@@ -775,6 +776,8 @@ def _univariate_records(
             return forecasts[spec]
 
         for spec in specs:
+            if candidate_origins is not None and origin < candidate_origins.get(spec, 0):
+                continue
             candidate_id = _spec_id(spec)
             effective = spec
             try:
@@ -1069,7 +1072,7 @@ def train_expression(
     preselected: dict[str, tuple[ModelSpec, ...]] = {}
     candidate_priority: dict[tuple[str, str], float] = {}
     operational_fits = {}
-    marginal_specs, decisions, screening = {}, {}, {}
+    marginal_specs, decisions, screening, comparisons = {}, {}, {}, {}
     for leaf in forecast_leaves:
         series = histories[leaf.name]
         leaf_origins = [i for i in origins if series.timestamps[0] <= calendar[i - 1]]
@@ -1085,6 +1088,7 @@ def train_expression(
                 screened_own = True
         fit_series = training[leaf.name]
         catalog = candidate_policy.exhaustive and fixed_specs is None and leaf.name not in input_policies
+        additions = {}
         if fixed_specs is not None:
             specs = (fixed_specs[leaf.name],)
             if compare_specs is not None:
@@ -1096,7 +1100,29 @@ def train_expression(
                 series.series_id, engine.models.families, series_kind=str(series.metadata.get("series_kind", "level")),
             )
             specs = plan.candidates
-            decisions[leaf.name] = tuple(plan.to_frame().to_dict("records"))
+            if "arima" in engine.models.families and candidate_policy.expand_lags:
+                for origin in (*leaf_origins, len(calendar)):
+                    cutoff = calendar[origin - 1]
+                    prefix = series.values[:series.timestamps.searchsorted(cutoff, side="right")]
+                    if origin == len(calendar):
+                        prefix = fit_series.values
+                    elif factor_origins is not None:
+                        own, _, _, _ = factor_origins[origin](leaf.name)
+                        if own is not None:
+                            prefix = own.values
+                    for addition in candidate_policy.lag_candidates(prefix):
+                        additions.setdefault(addition.spec, (origin, cutoff, addition))
+                if incumbent is not None:
+                    additions.pop(incumbent[leaf.name], None)
+                specs = tuple(dict.fromkeys((*specs, *additions)))
+            decisions[leaf.name] = (
+                *plan.to_frame().to_dict("records"),
+                *({"status": "included", "rule": decision.rule, "family": decision.family,
+                   "specification": decision.specification, "reason": decision.reason,
+                   "evidence": " · ".join(f"{key}={value}" for key, value in decision.evidence.items()),
+                   "cutoff": cutoff}
+                  for _, cutoff, decision in additions.values()),
+            )
         else:
             profile = characterize_series(initial)
             plan = candidate_policy.propose(
@@ -1144,6 +1170,7 @@ def train_expression(
             validate_full_horizon=validate_full_horizon,
             allow_fallback=compare_specs is None and not catalog,
             factor_origins=factor_origins,
+            candidate_origins={spec: origin for spec, (origin, _, _) in additions.items()} or None,
         )
         records[leaf.name] = leaf_records
         caches[leaf.name] = leaf_cache
@@ -1166,6 +1193,31 @@ def train_expression(
             scored.sort(key=lambda item: (item[1]["crps"], _spec_id(item[0])))
         else:
             scored.sort(key=lambda item: item[1]["crps"])
+        if additions:
+            base = next((spec for spec, _ in scored if spec not in additions), None)
+            if base is not None:
+                base_records = {item["origin"]: item for item in leaf_records[_spec_id(base)]}
+                challengers = []
+                for spec, _ in scored:
+                    if spec not in additions:
+                        continue
+                    paired = [item for item in leaf_records[_spec_id(spec)] if item["origin"] in base_records]
+                    if not paired:
+                        continue
+                    reference = _aggregate_univariate([base_records[item["origin"]] for item in paired])["crps"]
+                    paired_crps = _aggregate_univariate(paired)["crps"]
+                    gain = reference - paired_crps
+                    improves = len(paired) >= 3 and gain > 0
+                    comparisons[(leaf.name, spec)] = {
+                        "reference": repr(base), "paired_origins": len(paired),
+                        "reference_crps": reference, "candidate_crps": paired_crps,
+                        "improves": improves,
+                    }
+                    if improves:
+                        challengers.append((gain, _spec_id(spec), spec))
+                ordered = [item[2] for item in sorted(challengers, reverse=True)]
+                ordered.extend(spec for spec, _ in scored if spec not in additions)
+                scored = [(spec, None) for spec in ordered]
         selected = tuple(item[0] for item in scored[: policy.preselect_top_k])
         if (automatic or catalog) and np.all(fit_series.values == fit_series.values[0]) and ConstantSpec() in specs:
             selected = (ConstantSpec(),)
@@ -1372,6 +1424,7 @@ def train_expression(
                          "specification": repr(spec), "origins": len(samples),
                          "fallback_origins": sum(int(row["used_fallback"]) for row in samples),
                          "preselected": spec in preselected[name],
+                         **({"screening_comparison": comparisons[(name, spec)]} if (name, spec) in comparisons else {}),
                          "by_horizon": _marginal_by_horizon(samples),
                          **(_aggregate_univariate(samples) if samples else {})})
         ranking[name] = tuple(sorted(rows, key=lambda r: (r.get("crps", float("inf")), r["candidate_id"])))

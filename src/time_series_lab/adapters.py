@@ -19,6 +19,7 @@ from .selection_config import ConfiguredSpec
 from .contracts import (
     AR1Spec,
     ARIMASpec,
+    LaggedARIMASpec,
     AdditiveShockScenario,
     BaselineScenario,
     ConstantSpec,
@@ -133,6 +134,10 @@ def validate_fit(series: TimeSeries, spec: ModelSpec) -> None:
     if isinstance(spec, ARIMASpec):
         p, d, q = spec.order
         minimum = max(minimum, p + d + q + 3)
+    if isinstance(spec, LaggedARIMASpec):
+        sp, sd, sq, period = spec.seasonal_order
+        lag = max(p + sp * period, q + sq * period, *spec.ar_lags, *spec.ma_lags)
+        minimum = max(minimum, 3 * period, lag + d + sd * period + 8)
     if len(values) < minimum:
         raise IneligibleModelError(f"histórico exige ao menos {minimum} observações")
     if isinstance(spec, AR1Spec):
@@ -143,6 +148,8 @@ def validate_fit(series: TimeSeries, spec: ModelSpec) -> None:
             raise IneligibleModelError("AR(1) sem intercepto exige regressor não nulo")
     if isinstance(spec, ARIMASpec) and _is_constant(np.diff(values, n=spec.order[1])):
         raise IneligibleModelError("histórico diferenciado sem variação")
+    if isinstance(spec, LaggedARIMASpec) and sd and _is_constant(values[period:] - values[:-period]):
+        raise IneligibleModelError("histórico com diferença sazonal invariável")
     if isinstance(spec, TwoRegimeGaussianSpec):
         _, counts = np.unique(values, return_counts=True)
         if len(values) - counts.max() < 2:
@@ -428,11 +435,10 @@ class ARIMAAdapter:
     capabilities = ModelCapabilities(scenarios=("baseline", "additive_shock"))
 
     @staticmethod
-    def _result(state: Mapping[str, Any]):
-        history = np.asarray(state["history"], dtype=float)
-        order = tuple(int(value) for value in state["order"])
-        trend = state["trend"]
-        model = ARIMA(history, order=order, trend=trend)
+    def _result(state: Mapping[str, Any], history=None):
+        history = np.asarray(state["history"] if history is None else history, dtype=float)
+        model = ARIMA(history, order=state["order"], trend=state["trend"],
+                      seasonal_order=state.get("seasonal_order", (0, 0, 0, 0)))
         return model.filter(np.asarray(state["parameters"], dtype=float))
 
     def fit(
@@ -440,22 +446,31 @@ class ARIMAAdapter:
     ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
         if not isinstance(spec, ARIMASpec):
             raise ValidationError("ARIMAAdapter exige ARIMASpec")
-        trend = spec.trend if spec.trend is not None else ("c" if spec.order[1] == 0 else "n")
+        seasonal = getattr(spec, "seasonal_order", (0, 0, 0, 0))
+        p, d, q = spec.order
+        order = (getattr(spec, "ar_lags", ()) or p, d, getattr(spec, "ma_lags", ()) or q)
+        trend = spec.trend if spec.trend is not None else ("c" if d + seasonal[1] == 0 else "n")
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", ConvergenceWarning)
-                result = ARIMA(series.values, order=spec.order, trend=trend).fit()
-        except np.linalg.LinAlgError as exc:
-            raise IneligibleModelError("ajuste ARIMA numericamente singular") from exc
+                result = ARIMA(series.values, order=order, trend=trend, seasonal_order=seasonal).fit()
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            raise IneligibleModelError("ajuste ARIMA numericamente inválido") from exc
         if not np.isfinite(result.params).all() or not np.isfinite(result.llf):
             raise IneligibleModelError("ajuste ARIMA produziu parâmetros ou verossimilhança não finitos")
+        if isinstance(spec, LaggedARIMASpec) and (
+            np.any(np.abs(result.arroots) <= 1.) or np.any(np.abs(result.maroots) <= 1.)
+        ):
+            raise IneligibleModelError("ARIMA de screening fora da região de estabilidade ou invertibilidade")
         state = {
             "history": tuple(float(value) for value in series.values),
-            "order": tuple(spec.order),
+            "order": order,
             "trend": trend,
             "parameters": tuple(float(value) for value in result.params),
             "simulation_paths": spec.simulation_paths,
         }
+        if seasonal[-1]:
+            state["seasonal_order"] = seasonal
         diagnostics = {
             "aic": float(result.aic),
             "aicc": float(result.aicc),
@@ -473,10 +488,11 @@ class ARIMAAdapter:
     def forecast(
         self, run: ModelRun, horizon: int, *, seed: int
     ) -> PredictiveDistribution:
-        result = self._result(run.state)
-        paths = self._simulate_result(
-            result, horizon, int(run.state["simulation_paths"]), seed=seed
-        )
+        try:
+            result = self._result(run.state)
+            paths = self._simulate_result(result, horizon, int(run.state["simulation_paths"]), seed=seed)
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            raise IneligibleModelError("simulação ARIMA numericamente inválida") from exc
         if not np.isfinite(paths).all():
             raise IneligibleModelError("ARIMA produziu trajetórias não finitas")
         return EmpiricalDistribution(paths)

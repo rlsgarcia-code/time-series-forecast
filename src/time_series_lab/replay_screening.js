@@ -144,7 +144,7 @@ function createScreeningPanel(selections) {
       'Lags em destaque · ACF ' + list(ma) + ' · PACF ' + list(ar) + '.',
       residualView ? 'Examine a memória que permaneceu no ajuste do modelo emitido.' :
         'Em uma série aproximadamente estacionária, ACF pode sugerir termos MA e PACF pode sugerir termos AR.',
-      periods.length ? 'Hipótese de repetição · períodos de ' + list(periods) +
+      periods.length ? 'Hipótese de repetição no gráfico · períodos de ' + list(periods) +
         ' meses com picos positivos no período e no dobro.' : null,
       transform.value === 'detrended' && !periods.length ?
         'Sem par de picos positivos acima da faixa em um lag e no seu dobro.' : null,
@@ -154,22 +154,31 @@ function createScreeningPanel(selections) {
       (_, lag) => tableRow([lag, number(view.acf[lag]), number(view.pacf[lag])])).slice(1));
     const catalog = decisions.some(row => row.rule === 'full_catalog');
     el('screening-policy').textContent = !data ? '' : catalog
-      ? 'Catálogo completo. As regras de elegibilidade decidem quais especificações podem ser ajustadas. Os gráficos ajudam a interpretar os candidatos.'
+      ? (decisions.some(row => row.cutoff)
+        ? 'Catálogo completo com adições do screening. A adição precisa baixar o CRPS do candidato fixo de referência em ao menos três origens comuns.'
+        : 'Catálogo completo. Esta seleção não registrou adições pelo screening.')
       : archived
         ? 'Política guiada pelo perfil · amostra de ' + date(archived.cutoff) + (archived.summary?.candidate_budget
           ? ' · limite de ' + archived.summary.candidate_budget + ' candidatos' : '') + '.'
         : decisions.length ? 'Decisões arquivadas. A amostra exata da regra está indisponível.'
           : candidates.length ? 'Especificações declaradas ou fixadas para esta entrada.' : 'Sem decisões arquivadas.';
     const bySpec = new Map(candidates.map(candidate => [candidate.specification, candidate]));
-    const rows = decisions.map(row => {
+    const decisionOrder = [...decisions].sort((a, b) => Number(Boolean(b.cutoff)) - Number(Boolean(a.cutoff)));
+    const rows = decisionOrder.map(row => {
       const candidate = bySpec.get(row.specification);
       bySpec.delete(row.specification);
-      const evidence = [row.evidence, candidate?.origins ? candidate.origins + ' origens pontuadas' : null]
+      const paired = candidate?.screening_comparison;
+      const evidence = [row.cutoff ? 'Primeiro corte ' + date(row.cutoff) : null, row.evidence,
+        candidate?.origins ? candidate.origins + ' origens pontuadas' : null,
+        paired ? 'CRPS pareado · ' + number(paired.candidate_crps) + ' vs. ' +
+          number(paired.reference_crps) + ' em ' + paired.paired_origins + ' origens · ' + paired.reference : null,
+        paired && !paired.improves ? (paired.paired_origins < 3 ? 'Amostra pareada insuficiente' :
+          'CRPS pareado igual ou maior que o de referência') : null]
         .filter(Boolean).join(' · ');
       return [row.specification === '—' ? row.family : row.specification,
-        row.status === 'excluded' ? 'Excluído' : candidate?.origins ? 'Pontuado' :
+        row.status === 'excluded' ? 'Excluído' : candidate?.preselected ? 'Pré-selecionado' : candidate?.origins ? 'Pontuado' :
           candidate?.reason ? 'Inelegível' : 'Proposto',
-        candidate?.reason || row.reason, evidence || '—'];
+        [row.reason, candidate?.reason].filter(Boolean).join(' · '), evidence || '—'];
     });
     for (const candidate of bySpec.values()) {
       rows.push([candidate.specification, candidate.origins ? 'Pontuado' : 'Sem origens pontuadas',

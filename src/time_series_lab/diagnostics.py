@@ -13,7 +13,6 @@ import pandas as pd
 from scipy import stats
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.tools.sm_exceptions import InterpolationWarning
-from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.seasonal import STL
 from statsmodels.tsa.stattools import acf, adfuller, kpss, pacf
 
@@ -285,16 +284,18 @@ def _residual_components(
         residuals = observed - fitted
         variance = np.repeat(float(run.state["sigma"]) ** 2, residuals.size)
     elif family == "arima":
-        order = tuple(int(value) for value in run.state["order"])
-        result = ARIMA(values, order=order, trend=run.state["trend"]).filter(
-            np.asarray(run.state["parameters"], dtype=float)
-        )
-        burn = max(1, sum(order))
+        from .adapters import ARIMAAdapter
+
+        result = ARIMAAdapter._result(run.state, values)
+        p, d, q = run.state["order"]
+        sp, sd, sq, period = run.state.get("seasonal_order", (0, 0, 0, 0))
+        depth = lambda order: order if isinstance(order, int) else max(order, default=0)
+        burn = max(1, depth(p) + d + depth(q), (max(sp, sq) + sd) * period, result.loglikelihood_burn)
         observed = values[burn:]
         fitted = np.asarray(result.fittedvalues, dtype=float)[burn:]
         timestamps = series.timestamps[burn:]
         residuals = observed - fitted
-        variance = np.repeat(float(np.var(residuals, ddof=1)), residuals.size)
+        variance = np.repeat(float(np.var(residuals, ddof=1)), residuals.size) if residuals.size > 1 else None
     elif family == "local_level":
         filtered = kalman_filter_local_level(
             values,

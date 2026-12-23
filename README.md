@@ -15,10 +15,11 @@ todas as folhas que a referenciam.
 ### Instale no ambiente da aplicação
 
 Use Python 3.11, 3.12 ou 3.13. Instale com `pip` a revisão que inclui
-`MonthlyData`, o catálogo completo e o explorador por horizonte.
+`MonthlyData`, a expansão do catálogo por screening e o explorador por
+horizonte. A partir do ambiente da aplicação, indique o checkout dessa revisão.
 
 ```bash
-python -m pip install "git+https://github.com/rlsgarcia-code/time-series-forecast.git@4cee7ba"
+python -m pip install /caminho/para/time-series-forecast
 ```
 
 Se você já recebeu o wheel dessa revisão, instale o arquivo diretamente.
@@ -101,10 +102,16 @@ open saida_lab/backtest.html  # macOS
 
 | Etapa | Comportamento padrão |
 | --- | --- |
-| Ajustar os candidatos | Tenta as **27 especificações do catálogo nativo em cada variável prevista**, sem teto que corte a lista. O catálogo cobre 11 famílias. Cada modelo precisa de dados adequados ao ajuste. Por exemplo, o constante exige uma série invariável. |
+| Ajustar os candidatos | Tenta as **27 especificações do catálogo nativo em cada variável prevista** e acrescenta candidatos com lags esparsos ou sazonalidade sugeridos pela ACF e pela PACF. Cada modelo precisa de dados adequados ao ajuste. Por exemplo, o constante exige uma série invariável. |
 | Selecionar por variável | Compara o CRPS nos cortes internos, usando somente dados disponíveis em cada corte. Escolhe um vencedor elegível por entrada. Entradas conhecidas usam o calendário disponível na época. |
 | Avaliar a árvore | Simula as entradas selecionadas, aplica as fórmulas por trajetória e avalia as folhas e os agregados. O orçamento padrão é **uma composição**, formada pelos vencedores individuais. As métricas do total avaliam essa configuração. |
 | Emitir e avaliar até H24 | A emissão projeta 24 meses. As métricas de cada horizonte usam os pares de previsão e realizado que existem. H24 exige um realizado 24 meses depois do corte. O suporte de H1 e H24 pode ser bem diferente. |
+
+As adições são testadas a partir do primeiro corte com evidência. Para entrar na
+pré-seleção, precisam melhorar o CRPS do melhor candidato fixo em pelo menos três
+origens comparáveis. O painel **Screening** mostra os lags, os limiares, a data da
+primeira sugestão e o resultado da comparação. O critério de seleção continua
+sendo o CRPS marginal. O acumulado e a calibração mensal podem ser avaliados no replay.
 
 O catálogo inclui constante, nível empírico, mediana, tendência amortecida com
 e sem STL, AR(1), ARIMA, nível local, tendência linear local, GARCH, dois regimes
