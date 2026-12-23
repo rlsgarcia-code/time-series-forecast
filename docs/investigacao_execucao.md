@@ -256,8 +256,24 @@ O log de progresso traz metadados sobre as entradas, como nomes, datas e contage
 
 ### Acompanhar o erro acumulado de uma janela fixa
 
-Escolha os limites inclusivos no calendário com `calendar_window` no replay.
-O parâmetro também está disponível na função `run_monthly_backtest(dados, arvore, ...)`.
+Para selecionar os modelos pela primeira vez, use o último mês fechado
+como `initial_cutoff` de `dados` e informe os limites inclusivos em `calendar_window`.
+
+```python
+app.sync_workflow(workflow_id, arvore, dados, calendar_window=("2025-01", "2025-12"))
+```
+
+Escolha uma janela com realizado disponível e com cortes internos capazes de
+projetar todos os meses. A linha de conclusão já inclui o modelo e, quando
+a janela é informada, as métricas em texto. O formatador JSON acima também
+expõe os campos estruturados. Se o workflow já existir, `sync.resuming`
+mostra `model_selection=unchanged`. Use `review_models(..., calendar_window=...)`
+para avaliar os candidatos no corte vigente. A política da revisão precisa
+comportar a combinação vigente e uma alternativa.
+
+Para avaliar as emissões históricas e o total da árvore, informe a janela no
+replay. O parâmetro também está disponível na função
+`run_monthly_backtest(dados, arvore, ...)`.
 
 ```python
 relatorio = app.run_monthly_backtest(

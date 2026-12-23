@@ -400,6 +400,45 @@ def test_calendar_log_sums_errors_before_scoring_and_counts_zero_denominators(ca
         run_monthly_backtest(data, tree, **options, calendar_window=("2022-09", "2022-08"))
 
 
+def test_initial_sync_logs_calendar_metrics_in_plain_message(caplog):
+    months = pd.date_range("2022-01-31", periods=10, freq="ME", tz="UTC")
+    history = pd.DataFrame({"x": [10.] * 5 + [8., 17., 30., -30., 20.]}, index=months)
+    data = MonthlyData(history, initial_cutoff=months[-1])
+    tree = HierarchyVersion((HierarchyNode("root", None, "leaf", "y", "linear", "1"),))
+    window = ("2022-06", "2022-07")
+    caplog.set_level(logging.INFO, logger="time_series_lab.execution")
+    with open_engine(":memory:") as engine:
+        app = MonthlyWorkflow(engine, formulas={("linear", "1"): lambda v: v["x"]})
+        assert app.sync_workflow(
+            "current", tree, data, calendar_window=window,
+            backtest=BacktestConfig(4, horizon=24), n_paths=100,
+            input_policies={"x": InputCandidatePolicy((EmpiricalLevelSpec(),))},
+        ) == []
+        record = next(r for r in caplog.records if r.lab["event"] == "marginal.input.completed")
+        assert record.lab["calendar_window"] == window
+        assert record.lab["n_cuts"] == 2
+        assert record.lab["mae_cumulative"] == pytest.approx(5.)
+        assert record.lab["mape_cumulative_pct"] == pytest.approx(20.)
+        assert "preselected_model=" in record.getMessage()
+        assert "calendar_window=2022-06..2022-07 mae_cumulative=5 mape_cumulative_pct=20" in record.getMessage()
+        assert app.get_latest_forecast("current").targets[0] == months[-1] + pd.offsets.MonthEnd()
+        assert not any(r.lab["event"] == "sync.month.started" for r in caplog.records)
+
+        caplog.clear()
+        assert app.sync_workflow("current", tree, data, calendar_window=window) == []
+        assert "model_selection=unchanged" in caplog.text
+        assert not any(r.lab["event"] == "marginal.input.completed" for r in caplog.records)
+
+        caplog.clear()
+        app.review_models("current", calendar_window=window, composition_policy=CompositionPolicy(
+            2, 2, n_backtest_paths=100, coverage_range=None,
+        ))
+        record = next(r for r in caplog.records if r.lab["event"] == "marginal.input.completed")
+        assert record.lab["calendar_window"] == window
+        assert record.lab["mae_cumulative"] == pytest.approx(5.)
+        assert record.lab["mape_cumulative_pct"] == pytest.approx(20.)
+
+
 @pytest.mark.parametrize("n_cpus", [0, -1, 2.5, True])
 def test_n_cpus_requires_a_positive_integer(n_cpus):
     with pytest.raises(ValidationError, match="n_cpus"):

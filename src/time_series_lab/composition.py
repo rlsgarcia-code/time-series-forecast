@@ -969,6 +969,9 @@ def _run_marginals(engine, tasks):
 
 def _log_marginal_completion(task, result, completed, total, selected, window):
     eligible, _, _, records, _, rejected, (pid, duration) = result
+    model = repr(selected[0]) if selected else None
+    message = (f"marginal.input.completed input={task.name!r} progress={completed}/{total} "
+               f"preselected_model={model} duration_ms={duration:.1f}")
     fields = {}
     if window is not None:
         pairs = []
@@ -978,10 +981,15 @@ def _log_marginal_completion(task, result, completed, total, selected, window):
                 if span is not None:
                     pairs.append((record["actual"][span].sum(), record["mean"][span].sum()))
         fields = {"calendar_window": window, **cumulative_errors(pairs)}
-    event("marginal.input.completed", input=task.name, completed=completed, total=total,
+        mae, mape = fields["mae_cumulative"], fields["mape_cumulative_pct"]
+        message += (f" calendar_window={window[0]}..{window[1]}"
+                    f" mae_cumulative={mae if mae is None else format(mae, '.6g')}"
+                    f" mape_cumulative_pct={mape if mape is None else format(mape, '.6g')}"
+                    f" n_cuts={fields['n_cuts']} n_pct_cuts={fields['n_pct_cuts']}")
+    event("marginal.input.completed", message=message, input=task.name, completed=completed, total=total,
           worker_pid=pid, duration_ms=round(duration, 3), eligible=len(eligible),
           scored=len(records), rejections=len(rejected),
-          preselected_model=repr(selected[0]) if selected else None, **fields)
+          preselected_model=model, **fields)
 
 
 def _aggregate_univariate(records: Sequence[Mapping[str, Any]]) -> Mapping[str, float]:

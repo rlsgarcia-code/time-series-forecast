@@ -12,7 +12,8 @@ import pandas as pd
 from scipy.stats import norm
 
 from ._sqlite_codec import pack
-from .execution_trace import event, operation, record_decision, set_cutoff, timed
+from .calendar_metrics import normalize_calendar_window
+from .execution_trace import event, execution_field, execution_fields, operation, record_decision, set_cutoff, timed
 from .adapters import adapter_for, operational_spec
 from .configured_models import effective_fallback
 from .selection_config import ConfiguredSpec, InputCandidatePolicy, MonthlySelectionObjective
@@ -1018,10 +1019,12 @@ class MonthlyWorkflow:
         seed: int = 42, n_paths: int = 5000,
         publication_policy: PublicationPolicy | None = None,
         refit_policy: RefitPolicy | None = None,
+        calendar_window=None,
     ) -> ComposedForecast | None:
-        """Select and publish the initial baseline, or attach a compatible approved run."""
+        """Select and publish the initial baseline, optionally logging a fixed calendar window."""
         from .monthly_data import MonthlyData
 
+        window = normalize_calendar_window(calendar_window)
         if isinstance(histories, MonthlyData):
             if known_actuals is not None or vintages:
                 raise ValidationError("MonthlyData já fornece known_actuals e vintages")
@@ -1102,10 +1105,11 @@ class MonthlyWorkflow:
             outputs = self._outputs(state, hierarchy, cutoff, past, planned)
             if selected_run is not None and not isinstance(selected_run, CompositionRun):
                 raise ValidationError("selected_run deve ser um CompositionRun")
-            run = selected_run or self.engine.backtest_expression(
-                outputs, backtest=config, candidate_policy=candidates, policy=policy, input_policies=input_policies,
-                publication_policy=publication_policy, publication_sample=(n_paths, seed),
-            )
+            with execution_fields(calendar_window=window or execution_field("calendar_window")):
+                run = selected_run or self.engine.backtest_expression(
+                    outputs, backtest=config, candidate_policy=candidates, policy=policy, input_policies=input_policies,
+                    publication_policy=publication_policy, publication_sample=(n_paths, seed),
+                )
             if not run.causal:
                 raise ValidationError("a seleção inicial precisa ser causal")
             selected_factor = CommonFactorPolicy(**run.common_factor["policy"]) if run.common_factor else None
@@ -1433,7 +1437,8 @@ class MonthlyWorkflow:
     @operation
     def sync_workflow(
         self, workflow_id: str, hierarchy: HierarchyVersion, data: "MonthlyData",
-        *, composition_policy: CompositionPolicy | None = None, source_label: str | None = None, **initial_options,
+        *, composition_policy: CompositionPolicy | None = None, source_label: str | None = None,
+        calendar_window=None, **initial_options,
     ) -> list[dict]:
         """Create or resume a workflow and return receipts for new closes.
 
@@ -1448,10 +1453,11 @@ class MonthlyWorkflow:
             raise ValidationError("source_label deve ser texto")
         if not isinstance(hierarchy, HierarchyVersion):
             raise ValidationError("sync_workflow exige uma HierarchyVersion")
+        window = normalize_calendar_window(calendar_window)
         initial = data.initial_inputs()
         manifest = data.manifest()
         event("sync.input", source_label=source_label, hierarchy_nodes=len(hierarchy.nodes),
-              n_cpus=self.engine.n_cpus, **manifest)
+              n_cpus=self.engine.n_cpus, calendar_window=window, **manifest)
         with self.repository.transaction():
             state = self.repository._record("SELECT payload FROM workflows WHERE id=?", workflow_id)
             if state is None:
@@ -1460,11 +1466,13 @@ class MonthlyWorkflow:
                 )
                 if initial_options.get("candidate_policy") is None:
                     initial_options["candidate_policy"] = CandidatePolicy.full_catalog()
-                self.start_workflow(workflow_id, hierarchy, data, composition_policy=policy, **initial_options)
+                self.start_workflow(workflow_id, hierarchy, data, composition_policy=policy,
+                                    calendar_window=window, **initial_options)
                 cutoff = data.initial_cutoff
             else:
                 cutoff = state["cutoff"]
-                event("sync.resuming", cutoff=cutoff, hierarchy_id=state["hierarchy_id"],
+                event("sync.resuming", message=f"sync.resuming cutoff={cutoff.date()} model_selection=unchanged",
+                      cutoff=cutoff, hierarchy_id=state["hierarchy_id"], model_selection="unchanged",
                       n_paths=state["n_paths"], refit_policy=state.get("refit_policy"),
                       composition_policy=state["composition_policy"], backtest=state["backtest"])
                 if hierarchy != self.get_hierarchy(workflow_id):
@@ -1700,8 +1708,10 @@ class MonthlyWorkflow:
         self, workflow_id, *, backtest=None, candidate_policy=None, composition_policy=None,
         input_policies: Mapping[str, InputCandidatePolicy] | None = None,
         objective: MonthlySelectionObjective | None = None,
+        calendar_window=None,
     ):
         """Compare the deployed combination with challengers at the current cutoff."""
+        window = normalize_calendar_window(calendar_window)
         with self.repository.transaction():
             state = self._state(workflow_id)
             tree = self.get_hierarchy(workflow_id)
@@ -1732,7 +1742,10 @@ class MonthlyWorkflow:
             name: operational_spec(self.engine, series, champion.selected_specs[name])
             for name, series in review_series.items()
         }
-        with SQLiteRepository(":memory:") as scratch:
+        with (
+            execution_fields(calendar_window=window or execution_field("calendar_window")),
+            SQLiteRepository(":memory:") as scratch,
+        ):
             reviewer = ForecastEngine(
                 repository=scratch, config=self.engine.config, models=self.engine.models,
                 detectors=self.engine.detectors, n_cpus=self.engine.n_cpus,

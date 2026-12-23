@@ -12,7 +12,7 @@ _LOG.addHandler(logging.NullHandler())
 _current = ContextVar("lab_execution", default=None)
 
 
-def event(code, *, level=logging.INFO, **fields):
+def event(code, *, level=logging.INFO, message=None, **fields):
     trace = _current.get()
     if trace is None or trace["detail"] == "off":
         return
@@ -20,7 +20,7 @@ def event(code, *, level=logging.INFO, **fields):
                   elapsed_ms=round(1000 * (perf_counter() - trace["start"]), 3), **fields)
     if level != logging.DEBUG or trace["detail"] == "full":
         trace["rows"].append(record)
-        _LOG.log(level, code, extra={"lab": {**trace["context"], **record}})
+        _LOG.log(level, code if message is None else message, extra={"lab": {**trace["context"], **record}})
 
 
 def operation(function):

@@ -16,9 +16,9 @@ A execução padrão usa um processo. Para distribuir o backtest dos candidatos
 entre variáveis, passe `n_cpus=4` a `open_engine`. Para acompanhar o início,
 o avanço e a conclusão enquanto o job roda, configure o logger descrito no
 [guia de investigação](docs/investigacao_execucao.md#4-logging-e-custo).
-Passe `calendar_window=("2026-01", "2026-12")` ao replay para incluir o
-MAE e o MAPE do acumulado desse período na linha de conclusão de cada variável
-e no resumo do total da árvore.
+Passe `calendar_window=("2026-01", "2026-12")` ao `sync_workflow` inicial para
+incluir o MAE e o MAPE do acumulado na linha de conclusão de cada variável.
+No replay, o mesmo argumento inclui também o resumo do total da árvore.
 
 ### Instale no ambiente da aplicação
 
@@ -94,6 +94,12 @@ if __name__ == "__main__":
 python meu_backtest.py
 open saida_lab/backtest.html  # macOS
 ```
+
+Para fazer apenas a seleção inicial e emitir a primeira previsão, crie o
+`MonthlyData` com o último mês fechado como `initial_cutoff` e rode
+`sync_workflow` com um ID novo. Passe `calendar_window` com um período completo
+já observado para acompanhar o erro no log. Nesse fluxo, a previsão inicial
+fica disponível por `app.get_latest_forecast(workflow_id)`.
 
 1. **Adapte a origem.** Entregue ao `MonthlyData` uma tabela com um índice
    mensal de fim de mês e uma coluna por entrada. A chave `mes,entrada` é única,
