@@ -1,6 +1,7 @@
 (() => {
   const payload = JSON.parse(document.getElementById('replay-data').textContent);
-  let {series: groups, graphs, selections, reference_cutoff, historical_source, mode, history_mode, policy_updates} = payload;
+  let {series: groups, graphs, selections, reference_cutoff, historical_source, closing_cutoff,
+    mode, history_mode, policy_updates} = payload;
   const policy = document.getElementById('policy');
   const series = document.getElementById('replay-series');
   const cutoff = document.getElementById('replay-cutoff');
@@ -187,6 +188,7 @@
   }
 
   let currentRows = [];
+  let selectionCutoff = null;
   const fullNumber = new Intl.NumberFormat('pt-BR', {maximumSignificantDigits: 7});
   const parameterFormat = value => typeof value === 'number' ? (
     value && Math.abs(value) < .0001 ? value.toExponential(4) : fullNumber.format(value)
@@ -314,7 +316,8 @@
     status.textContent = models.length && !models.some(model => model.by_horizon)
       ? 'Seleção arquivada sem métricas por horizonte.'
       : models.length
-      ? (reference_cutoff ? 'Seleção arquivada no corte de ' + date(reference_cutoff) + '. ' : '')
+      ? (selectionCutoff ? 'Seleção de ' + date(selectionCutoff) + '. ' :
+        reference_cutoff && historical_source !== 'published' ? 'Seleção arquivada no corte de ' + date(reference_cutoff) + '. ' : '')
         + 'Backtest da entrada, em ordem de CRPS. Pares = previsões com realizado. Viés = realizado − previsão. Substituições ficam fora.'
       : 'Sem modelos disponíveis para esta série neste corte.';
     modelReset.disabled = !preview && !previewModel;
@@ -380,6 +383,26 @@
     const modeNote = document.getElementById('graph-mode-note');
     const updates = policy_updates?.[policy.value];
     const refit = updates?.refit_policy;
+    if (historical_source === 'published') {
+      const data = snapshot?.update;
+      const isBacktest = data?.kind === 'archived_backtest';
+      const decision = selected.label === 'Entrada' ? data?.refit?.[selected.name] : null;
+      const score = data?.monitoring?.find(row => row.output_name === selected.name && selected.label === 'Saída');
+      const actions = decision ? [decision] : Object.values(data?.refit || {});
+      const refitted = actions.some(item => item.action === 'reestimated');
+      const fit = refitted ? 'parâmetros reestimados' :
+        actions.some(item => item.action === 'state_updated') ? 'estado atualizado' : '';
+      const gap = closing_cutoff && closing_cutoff !== reference_cutoff;
+      note.textContent = [isBacktest ? 'Backtest arquivado' : 'Emissão de ' + date(snapshot?.cutoff || reference_cutoff),
+        fit, score?.z != null ? 'z ' + fmt(score.z) : '', data?.review_recommended ? 'revisão sugerida' : '',
+        gap ? 'sem emissão em ' + date(closing_cutoff) : ''].filter(Boolean).join(' · ');
+      modeNote.textContent = 'O slider reúne as emissões salvas e o backtest disponível da seleção.';
+      if (gap && payload.closing_failure) modeNote.textContent += ' Falha na publicação ' + payload.closing_failure + '.';
+      if (!payload.monthly_view) modeNote.textContent += ' Seleção mês a mês ainda não salva neste workflow.';
+      detail.textContent = [score?.innovation != null ? 'Realizado − previsão ' + fmt(score.innovation) : '',
+        score?.signals?.length ? 'Sinais ' + score.signals.join(', ') : ''].filter(Boolean).join(' · ');
+      return;
+    }
     if (mode === 'fixed') {
       const source = historical_source === 'archived' ? 'backtest arquivado' :
         historical_source === 'refit' ? 'ajuste em cada corte' : 'emissão salva';
@@ -461,6 +484,7 @@
     }
     const scope = snapshot?.inspection?.[selected.label];
     inspection = !operation && scope && Object.hasOwn(scope, selected.name) ? scope[selected.name] : null;
+    selectionCutoff = snapshot?.selection_cutoff;
     if (expand) {
       expand.hidden = !inspection?.history.length;
       modelsButton.hidden = !inspection?.models.length;
@@ -504,7 +528,10 @@
     if (unissued) coverage.append(' · ' + unissued + ' realizados sem previsão');
     canvas.setAttribute('aria-label', selected.name + ', corte em ' + date(cutoff.value) + '. ' + rate);
     const note = document.getElementById('cutoff-note');
-    note.textContent = snapshot?.failure || (reference_cutoff && !snapshot?.reference
+    note.textContent = snapshot?.failure || (historical_source === 'published'
+      ? snapshot?.update?.kind === 'archived_backtest' ? 'Trajetórias do backtest arquivado.' :
+        'Trajetórias da emissão salva para este corte.'
+      : reference_cutoff && !snapshot?.reference
       ? (historical_source === 'archived' ? 'Trajetórias do backtest arquivado na seleção de ' :
         'Ajuste histórico com especificações da emissão de ') + date(reference_cutoff) + '.'
       : selected.mode === 'known'
@@ -586,7 +613,8 @@
     const view = event.target.value === 'monthly' ? payload.monthly_view : payload;
     if (!view) return;
     const former = groups[Number(series.value)];
-    ({series: groups, graphs, selections, reference_cutoff, historical_source, mode, history_mode, policy_updates} = view);
+    ({series: groups, graphs, selections, reference_cutoff, historical_source, closing_cutoff,
+      mode, history_mode, policy_updates} = view);
     indexView();
     inspectedOperation = null;
     resetInspectionWindows();

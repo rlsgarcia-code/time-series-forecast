@@ -657,6 +657,51 @@ class MonthlyWorkflow:
 
         return load_monthly_reselection(self.repository, workflow_id, analysis_id, calendar_window)
 
+    @operation
+    def sync_and_report(
+        self, workflow_id, hierarchy, data, *, monthly_start=None, monthly_end=None,
+        monthly_history_mode="as_of", calendar_window=None, **initial_options,
+    ):
+        """Return (new closing receipts, graph report) after syncing the input snapshot.
+
+        monthly_start enables incremental monthly reselection. By default its final
+        origin and scoring date follow the last closing. monthly_end caps the origins.
+        """
+        from .replay import _date
+        from .retrospective import evaluate_selected_models
+
+        if monthly_end is not None and monthly_start is None:
+            raise ValidationError("monthly_end exige monthly_start")
+        if monthly_history_mode not in ("as_of", "revised"):
+            raise ValidationError("monthly_history_mode deve ser as_of ou revised")
+        if monthly_start is not None:
+            from .monthly_data import MonthlyData
+
+            if not isinstance(data, MonthlyData):
+                raise ValidationError("sync_and_report exige um MonthlyData")
+            start = _date(monthly_start, data.initial_cutoff)
+            end = _date(monthly_end, data.initial_cutoff) if monthly_end is not None else None
+            if end is not None and end < start:
+                raise ValidationError("monthly_end deve ser igual ou posterior a monthly_start")
+
+        receipts = self.sync_workflow(
+            workflow_id, hierarchy, data, calendar_window=calendar_window, **initial_options,
+        )
+        last = self._state(workflow_id)["cutoff"]
+        if monthly_start is None or start > last:
+            return receipts, self.evaluate_selected_models(
+                workflow_id, calendar_window=calendar_window, historical="published",
+            )
+        monthly = self.run_monthly_reselection(
+            workflow_id, start=start, end=min(end, last) if end is not None else last, evaluation_end=last,
+            calendar_window=calendar_window, history_mode=monthly_history_mode,
+        )
+        graph = evaluate_selected_models(
+            self, workflow_id, base_date=None, forecast_id=None, start=None, end=None, evaluation_end=last,
+            calendar_window=calendar_window, n_paths=None, historical="published",
+        )
+        return receipts, replace(graph, monthly_view=monthly)
+
     def inspect_execution(self, workflow_id, *, base_date=None, forecast_id=None, execution_id=None):
         """Inspect one archived publication decision, including a gap. Defaults to the last decision."""
         from .execution_report import ExecutionReport
@@ -1347,7 +1392,7 @@ class MonthlyWorkflow:
                         pack({**checkpoint, "signs": ()}), state["workflow_id"], node.node_id,
                     )
             return tuple({"node_id": node.node_id, "output_name": node.output_name,
-                          "actual": realized[node.output_name], "pit": None, "z": None,
+                          "actual": realized[node.output_name], "innovation": None, "pit": None, "z": None,
                           "signals": (), "persistent": False, "status": "missing_h1",
                           "attribution": {"status": "unavailable"}} for node in tree.nodes)
         scores = []
@@ -1739,6 +1784,7 @@ class MonthlyWorkflow:
                   workflow_id, node.node_id, pack(checkpoint))
         reasons = (("point_anomaly",) if abs(z) >= 3 else ()) + creasons + ereasons
         return {"node_id": node.node_id, "output_name": node.output_name, "actual": actual,
+                "innovation": actual - float(previous.distributions[node.output_name].mean[0]),
                 "pit": pit, "z": z, "cusum": cstats, "ewma": estats,
                 "signals": reasons, "persistent": sustained}
 

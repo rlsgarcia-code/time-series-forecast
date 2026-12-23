@@ -1,5 +1,40 @@
 # Avaliação histórica da emissão e seleção mensal
 
+## Atualizar tudo na chegada de um realizado
+
+Use o mesmo SQLite, ID de workflow e corte inicial. A tabela de `MonthlyData`
+inclui o mês novo. O caso base do README mostra a montagem dos dados e da
+árvore. A chamada devolve os recibos novos e o relatório.
+
+```python
+fechamentos, relatorio = app.sync_and_report(
+    workflow_id, arvore, dados,
+    monthly_start="2025-01-31",
+    calendar_window=("2026-01", "2026-12"),
+)
+relatorio.to_html("backtest.html")
+```
+
+- O fechamento compara o realizado com a previsão H1 salva antes da chegada
+  do dado. `recibo["scores"]` traz a diferença entre realizado e média prevista
+  em `innovation`, além de `pit`, `z`, `cusum`, `ewma` e `signals`.
+  `recibo["publication"]["refit"]` descreve os ajustes e
+  `recibo["review_recommended"]` indica revisão da seleção. O reajuste
+  padrão de parâmetros é mensal.
+- O HTML abre na última emissão válida. Os cortes anteriores combinam as
+  emissões salvas e, quando compatíveis, as trajetórias do backtest da
+  seleção. Um mês com emissão e trajetórias do backtest mostra a emissão.
+  A legenda informa de onde vem o corte e sinaliza se o último fechamento
+  ficou sem emissão.
+- A seleção mês a mês começa em `monthly_start`. O SQLite reaproveita os
+  ajustes por corte e a pontuação incorpora o realizado novo. Com
+  `monthly_end`, o intervalo de emissões fica fixo. Por padrão, ele
+  avança até o último fechamento. Para atualizar o grafo sem disparar
+  a análise mensal, omita `monthly_start`.
+- Use `reload_history()` para registrar correções retroativas e rode de
+  novo. O modo `as_of` respeita a data de divulgação da correção.
+  Use `monthly_history_mode="revised"` para analisar a base revisada.
+
 ## Explorar a emissão que já foi salva
 
 Para criar o workflow, passe o último mês fechado como `initial_cutoff` de

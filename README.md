@@ -23,7 +23,7 @@ No replay, o mesmo argumento inclui também o resumo do total da árvore.
 ### Instale no ambiente da aplicação
 
 Use Python 3.11, 3.12 ou 3.13. Instale com `pip` a revisão que inclui
-`MonthlyData`, o grafo com trajetórias arquivadas e `run_monthly_reselection`.
+`MonthlyData` e `MonthlyWorkflow.sync_and_report`.
 A partir do ambiente da aplicação, indique o checkout dessa revisão.
 
 ```bash
@@ -44,11 +44,10 @@ com uma linha por mês e entrada, nas colunas `mes,entrada,valor`. Use datas
 como `2025-12-31` e valores numéricos como `123.45`. Ao ler Excel, SQL ou
 DataFrames existentes, adapte apenas a leitura e o mapeamento das colunas
 para esse contrato. O SQLite abaixo é a base de trabalho do Lab. Ajuste as
-datas ao seu histórico. O exemplo usa dez/2026 como data-base e jan–dez/2026
-como janela de comparação no grafo.
+datas ao seu histórico. O exemplo começa com a emissão de nov/2026 e usa
+jan–dez/2026 como janela de comparação no grafo.
 
 ```python
-from argparse import ArgumentParser
 from pathlib import Path
 
 import pandas as pd
@@ -73,12 +72,9 @@ formulas = {
 }
 
 def main():
-    parser = ArgumentParser()
-    parser.add_argument("--mensal", action="store_true", help="Refazer a seleção em cada corte de 2025")
-    args = parser.parse_args()
-
     # Use no CSV os nomes de entrada que aparecem nas suas fórmulas.
-    dados = adaptar_csv("realizados.csv", corte="2026-12-31")
+    # Mantenha o corte inicial nas próximas execuções.
+    dados = adaptar_csv("realizados.csv", corte="2026-11-30")
     janela = ("2026-01", "2026-12")
     destino = Path("saida_lab")
     destino.mkdir(exist_ok=True)
@@ -86,26 +82,17 @@ def main():
     # Passe n_cpus=4 para ativar o paralelismo por variável.
     with open_engine(destino / "forecast.sqlite3") as engine:
         app = MonthlyWorkflow(engine, formulas=formulas)
-        app.sync_workflow(
+        fechamentos, grafo = app.sync_and_report(
             workflow_id, arvore, dados, source_label="realizados.csv", calendar_window=janela,
-        )
-        analise_id = None
-        if args.mensal:
-            analise = app.run_monthly_reselection(
-                workflow_id,
-                start="2025-01-31",
-                end="2025-12-31",
-                evaluation_end="2026-12-31",
-                calendar_window=janela,
-            )
-            analise_id = analise.analysis_id
-            print(f"Cortes calculados {analise.computed_cuts} · reaproveitados {analise.reused_cuts}")
-
-        grafo = app.evaluate_selected_models(
-            workflow_id, base_date=dados.initial_cutoff, historical="archived",
-            calendar_window=janela, monthly_analysis_id=analise_id,
+            monthly_start="2025-01-31",
         )
         grafo.to_html(destino / "backtest.html")
+        for fechamento in fechamentos:
+            print(fechamento["month"].date(), fechamento["publication"]["status"],
+                  "· revisão sugerida", fechamento["review_recommended"])
+        if grafo.monthly_view is not None:
+            mensal = grafo.monthly_view
+            print(f"Cortes mensais calculados {mensal.computed_cuts} · reaproveitados {mensal.reused_cuts}")
 
 
 if __name__ == "__main__":
@@ -117,35 +104,25 @@ python meu_forecast.py
 open saida_lab/backtest.html  # macOS
 ```
 
-Na primeira execução, `sync_workflow` seleciona os modelos, emite a previsão
-e arquiva as trajetórias do backtest no SQLite. A chamada seguinte exporta o
-grafo a partir desse arquivo. O slider abre no corte inicial do exemplo e
-permite voltar aos cortes da seleção sem novos ajustes. Mesmo após registrar
-novos fechamentos, o grafo mantém essa referência. Consulte a previsão vigente
-com `app.get_latest_forecast(workflow_id)`.
+Quando chegar dezembro, acrescente os realizados ao CSV e rode o mesmo
+comando, com o mesmo SQLite, ID e corte inicial. O Lab compara os realizados
+com a emissão de novembro, calcula a inovação (realizado menos média prevista)
+e a surpresa `z` a partir do PIT. CUSUM e EWMA acompanham o `z`. O recibo
+registra os sinais e a recomendação de revisão.
+A cadência padrão reestima os parâmetros vigentes em dezembro e tenta emitir
+os próximos 24 meses. O grafo abre na emissão válida mais recente e mantém
+novembro no slider. Se dezembro ficar sem emissão, o grafo preserva novembro
+e sinaliza a lacuna.
 
-Para um SQLite criado antes do arquivamento de trajetórias, use um ID novo
-para rodar o caso base completo. Se quiser apenas abrir a emissão antiga,
-remova `historical="archived"` daquele exemplo. O grafo abre no corte salvo.
-
-### Rode a seleção mês a mês quando quiser comparar emissões históricas
-
-```bash
-python meu_forecast.py --mensal
-open saida_lab/backtest.html  # macOS
-```
-
-Esse job mais longo escolhe os modelos de novo em cada corte de 2025 com os
-dados disponíveis naquele corte. Cada emissão projeta 24 meses. A comparação
-usa a janela jan–dez/2026 e os realizados registrados até dez/2026. Para usar
-outro intervalo, ajuste `start`, `end`, `evaluation_end` e `janela`.
-O SQLite guarda o resultado por corte. Repetir o comando reaproveita os cortes
-salvos. Registre correções com `reload_history()` antes de executar com a base
-atualizada. O modo padrão respeita quando cada correção ficou disponível.
-
-O HTML é atualizado no mesmo caminho. Em **Backtest → Visão**, alterne entre
-**Modelos da data-base** e **Seleção mês a mês**. Quando já existe uma análise
-mensal salva, a execução sem `--mensal` também a inclui ao exportar o grafo.
+Em **Backtest → Visão**, alterne entre **Emissões e backtest** e **Seleção mês
+a mês**. A segunda visão roda automaticamente desde `monthly_start` até o
+último fechamento. Na primeira execução, o Lab calcula os cortes que faltam.
+Com dezembro, reaproveita os cortes anteriores, pontua suas previsões com o
+novo realizado e calcula a seleção de dezembro. Para manter um intervalo
+fixo de emissões, por exemplo os cortes de 2025 projetando jan–dez/2026,
+adicione `monthly_end="2025-12-31"`. O realizado de dezembro entra na
+pontuação mesmo com o intervalo de emissões fixo. Para exportar só as emissões
+e análises já salvas, omita `monthly_start`.
 [Retrospectiva da emissão e seleção mês a mês](docs/retrospectiva_e_selecao_mensal.md)
 
 1. **Adapte a origem.** Entregue ao `MonthlyData` uma tabela com um índice
@@ -242,15 +219,15 @@ com o histórico revisado é exploratória.
 
 `run_monthly_backtest()` usa o diário desse ID em uma base isolada para comparar
 políticas operacionais, como as frequências de reestimação dos parâmetros.
-O caso base lê o backtest arquivado na seleção. A opção `--mensal` executa
-`run_monthly_reselection()` para avaliar uma nova seleção antes de cada emissão.
+O caso base usa `sync_and_report()`, que lê as emissões e o backtest arquivados
+e chama `run_monthly_reselection()` para atualizar a segunda visão.
 
 O mesmo fluxo aceita outras fórmulas, grupos e entradas. Se todas as entradas
 forem previstas, omita `known` e `vintages`. Para declarar exatamente as famílias
 que devem competir ou mudar a janela de ajuste, veja a
 [seleção de candidatos por entrada](docs/selecao_mensal_configuravel.md).
 
-Ao receber novos meses, atualize `MonthlyData` e execute `sync_workflow()` novamente.
+Ao receber novos meses, atualize `MonthlyData` e execute `sync_and_report()` novamente.
 Cada fechamento novo avalia a previsão vigente, atualiza o monitoramento e tenta
 emitir os próximos 24 meses. Para corrigir valores já registrados, use
 `reload_history()`. Para alterar a estrutura, use `activate_hierarchy()`.

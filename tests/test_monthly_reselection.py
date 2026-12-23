@@ -35,6 +35,66 @@ def _initialize(engine):
     return app, x
 
 
+def test_sync_and_report_closes_december_and_only_selects_missing_monthly_cuts(tmp_path, monkeypatch):
+    months = pd.date_range("2025-03-31", "2025-12-31", freq="ME", tz="UTC")
+    x = pd.Series([10., 12., 11., 13., 14., 12., 13., 14., 15., 40.], index=months, name="x")
+    november, december = months[-2:]
+    options = dict(monthly_start=months[4], calendar_window=("2025-11", "2025-12"))
+    with open_engine(tmp_path / "budget.sqlite3") as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        _, before = app.sync_and_report(
+            "budget", TREE, MonthlyData(x.iloc[:-1].to_frame(), initial_cutoff=november),
+            n_paths=100, backtest=BacktestConfig(4, horizon=24), **options,
+            input_policies={"x": InputCandidatePolicy((EmpiricalLevelSpec(), MedianSpec(4)))},
+        )
+        assert before.reference_cutoff == november
+        assert before.monthly_view.computed_cuts == 5
+        previous = app.get_latest_forecast("budget")
+        selections = []
+        select = type(engine).backtest_expression
+
+        def track(self, outputs, **kwargs):
+            selections.append(self.get_series("budget/x").cutoff)
+            return select(self, outputs, **kwargs)
+
+        monkeypatch.setattr(type(engine), "backtest_expression", track)
+        updated = MonthlyData(x.to_frame(), initial_cutoff=november)
+        receipts, report = app.sync_and_report("budget", TREE, updated, **options)
+        receipt, = receipts
+        assert receipt["previous_forecast_id"] == previous.forecast_id and receipt["month"] == december
+        assert receipt["review_recommended"]
+        assert all(score["z"] is not None for score in receipt["scores"])
+        assert receipt["publication"]["refit"]["x"]["reason"] == "monthly"
+        assert report.reference_cutoff == report.closing_cutoff == december
+        assert selections == [december]
+        assert (report.monthly_view.computed_cuts, report.monthly_view.reused_cuts) == (1, 5)
+        saved_cut = report.graphs[-1]
+        assert saved_cut["update"]["review_recommended"]
+        assert saved_cut["update"]["monitoring"][0]["z"] == receipt["scores"][0]["z"]
+        assert saved_cut["selection_cutoff"] == november
+        assert {event.kind for event in report.events.itertuples()} == {
+            "reference", "publication", "archived_backtest",
+        }
+        past = report.cells.query("cutoff == @november and horizon == 1 and output == 'total' and kind == 'point'")
+        assert past.actual.item() == 130.
+        assert receipt["scores"][0]["innovation"] == pytest.approx(130. - previous.distributions["total"].mean[0])
+        html = report.to_html(tmp_path / "backtest.html")
+        payload = json.loads(re.search(r'id="replay-data">(.*?)</script>', html, re.S)[1])
+        assert payload["historical_source"] == "published"
+        assert payload["monthly_view"]["graphs"][-1]["cutoff"].startswith("2025-12")
+
+        receipts, repeated = app.sync_and_report("budget", TREE, updated, **options)
+        assert receipts == [] and selections == [december]
+        assert (repeated.monthly_view.computed_cuts, repeated.monthly_view.reused_cuts) == (0, 6)
+
+        _, fixed = app.sync_and_report("budget", TREE, updated, monthly_end=november, **options)
+        assert (fixed.monthly_view.computed_cuts, fixed.monthly_view.reused_cuts) == (0, 5)
+        november_h1 = fixed.monthly_view.cells.query(
+            "cutoff == @november and horizon == 1 and output == 'total' and kind == 'point'"
+        )
+        assert november_h1.actual.item() == 130.
+
+
 def test_monthly_reselection_projects_fixed_2026_window_and_reopens(tmp_path, monkeypatch):
     database = tmp_path / "monthly.sqlite3"
     with open_engine(database) as engine:

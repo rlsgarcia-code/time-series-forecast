@@ -149,8 +149,9 @@ def _month_number(date):
 
 def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end, evaluation_end,
                              calendar_window, n_paths, historical):
-    if historical not in ("auto", "archived", "refit"):
-        raise ValidationError("historical deve ser auto, archived ou refit")
+    if historical not in ("auto", "archived", "refit", "published"):
+        raise ValidationError("historical deve ser auto, archived, refit ou published")
+    published = historical == "published"
     with source.repository.transaction():
         state, batches, _, _ = _journal(source, wid)
         anchor = source._published_forecast(state, base_date, forecast_id)
@@ -160,13 +161,18 @@ def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end,
         if {name: node.expression_id for name, node in archive_graph.items()} != dict(anchor.expression_ids):
             raise ValidationError("as fórmulas carregadas diferem da emissão de referência")
         models = {name: source.engine.get_model_run(ref) for name, ref in anchor.selected_model_runs.items()}
-        originals = {name: source.repository.get_series_revision(model.series_id, model.series_revision)
-                     for name, model in models.items()}
+        originals = {name: source.repository.get_series_revision(
+            model.series_id, anchor.input_revisions[name] if published else model.series_revision,
+        ) for name, model in models.items()}
         selection = source.engine.get_composition_run(anchor.metadata["selection_run_id"])
         cached = (source.repository.get_selection_backtest_paths(selection.composition_run_id)
-                  if historical != "refit" and (historical == "archived" or start is not None) else None)
+                  if historical in ("archived", "published") or (historical == "auto" and start is not None) else None)
+        editions = {pd.Timestamp(date).tz_convert(reference.tz): ref for date, ref in source.repository._sql(
+            "SELECT cutoff, forecast_id FROM workflow_publications WHERE workflow_id=? ORDER BY sequence", wid,
+        )} if published else {}
+        batches_by_forecast = {batch["forecast_id"]: batch for batch in batches if batch["forecast_id"]}
         factor_reference = anchor.metadata.get("common_factor")
-        source_batch = next((batch for batch in reversed(batches) if batch["forecast_id"] == anchor.forecast_id), None)
+        source_batch = batches_by_forecast.get(anchor.forecast_id)
         availability = source_batch["available_at"] if source_batch else reference
         reference_history = source.get_actuals_as_of(wid, availability)
 
@@ -185,14 +191,15 @@ def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end,
     alpha = state["candidate_policy"]["significance_level"]
     specs = {name: model.spec for name, model in models.items()}
     archive_compatible = (cached is not None and anchor.expression_ids == selection.expression_ids
-                          and anchor.input_revisions == selection.input_revisions
+                          and (published or anchor.input_revisions == selection.input_revisions)
                           and (factor_reference or {}).get("policy") == (selection.common_factor or {}).get("policy")
                           and cached["specifications"] == {name: _spec_id(spec) for name, spec in specs.items()})
     archived = bool(archive_compatible)
     if historical == "archived" and not archive_compatible:
         raise ValidationError("trajetórias do backtest indisponíveis para esta emissão; use historical='refit'")
-    if archived and not start_requested:
-        start = min(cached["origins"], default=reference)
+    if not start_requested and (archived or published):
+        sources = set(cached["origins"]) if archived else set()
+        start = min(sources.union(editions, (reference,)))
         if start > end:
             raise ValidationError("não há cortes arquivados até o fim solicitado")
     if archived and n_paths is not None:
@@ -222,16 +229,24 @@ def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end,
     first = (min(start, first_common)
              if not archived and start < reference and policy.dependency == "residual_copula" else start)
     historical_end = min(end, reference - pd.offsets.MonthEnd())
-    cuts = (sorted(cutoff for cutoff in cached["origins"] if start <= cutoff <= historical_end)
-            if archived else list(pd.date_range(first, historical_end, freq="ME")))
+    if published or archived:
+        stored_cuts = set(cached["origins"]) if archived else set()
+        cuts = sorted(cutoff for cutoff in stored_cuts.union(editions) if start <= cutoff <= historical_end)
+    else:
+        cuts = list(pd.date_range(first, historical_end, freq="ME"))
     if end == reference:
         cuts.append(reference)
     if not cuts:
         raise ValidationError("não há cortes arquivados no intervalo solicitado")
     graphs, selections, cells, levels, events = [], {}, [], [], []
-    selection_history = (reference_history | {
-        name: pd.Series(series.values, index=series.timestamps) for name, series in originals.items()
-    }) if archived else {}
+    if archived:
+        selection_history = reference_history | {
+            name: pd.Series(series.values, index=series.timestamps) for name, series in originals.items()
+        }
+        if published:
+            for name, revision in selection.input_revisions.items():
+                series = source.repository.get_series_revision(originals[name].series_id, revision)
+                selection_history[name] = pd.Series(series.values, index=series.timestamps)
     errors = pd.DataFrame(columns=sorted(specs), dtype=float)
     previous = None
     reference_run = selection.composition_run_id
@@ -258,15 +273,26 @@ def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end,
                 next_vintage = next(vintage_positions, None)
             prefix = {name: {target: value for target, value in values.items() if target <= cutoff}
                       for name, values in history.items()}
-            if not archived:
+            if not archived and not published:
                 _remember_pits(errors, previous, prefix, cutoff, specs, engine.config.pit_clip)
             failure, violations = None, ()
-            graph, forecast = archive_graph, None
+            graph, cut_tree, cut_selection, forecast = archive_graph, tree, selection, None
             score_observations, archived_actuals = observations, None
-            if cutoff == reference:
-                forecast = anchor
-                prefix = {name: reference_history[name].loc[:cutoff].to_dict() for name in history}
-                for name, series in originals.items():
+            is_edition = cutoff == reference or cutoff in editions
+            if is_edition:
+                forecast = anchor if cutoff == reference else source.engine.get_composed_forecast(editions[cutoff])
+                if cutoff != reference:
+                    graph = source._archived_outputs(state, forecast)
+                    cut_tree = source.get_hierarchy(wid, forecast.metadata["hierarchy_id"])
+                    cut_selection = source.engine.get_composition_run(forecast.metadata["selection_run_id"])
+                cut_batch = batches_by_forecast.get(forecast.forecast_id)
+                cut_history = (reference_history if cutoff == reference else
+                               source.get_actuals_as_of(wid, cut_batch["available_at"] if cut_batch else cutoff))
+                prefix = {name: cut_history[name].loc[:cutoff].to_dict() for name in history}
+                for name, series in (originals.items() if cutoff == reference else (
+                    (name, source.repository.get_series_revision(state["series"][name], revision))
+                    for name, revision in forecast.input_revisions.items() if name in state["series"]
+                )):
                     prefix[name] = dict(zip(series.timestamps, series.values, strict=True))
             elif archived:
                 prefix = {name: series.loc[:cutoff].to_dict() for name, series in selection_history.items()}
@@ -307,24 +333,40 @@ def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end,
                         available=forecast is not None, failure=failure)
             if cutoff < start:
                 continue
-            event = dict(policy=_LABEL, cutoff=cutoff, sequence=_month_number(cutoff),
-                         kind="reference" if cutoff == reference else "archived_backtest" if archived else "refit",
-                         seed=state["seed"], selection_run_id=reference_run,
-                         forecast_id=(content_id("selection_origin", (reference_run, cutoff))
-                                      if archived and cutoff != reference else forecast.forecast_id if forecast else None),
-                         status="published" if cutoff == reference else "evaluated" if forecast else "unavailable",
+            kind = ("reference" if cutoff == reference else "publication" if is_edition else
+                    "archived_backtest" if archived else "refit")
+            event = dict(policy=_LABEL, cutoff=cutoff, sequence=_month_number(cutoff), kind=kind,
+                         seed=state["seed"], selection_run_id=cut_selection.composition_run_id,
+                         forecast_id=(forecast.forecast_id if is_edition else
+                                      content_id("selection_origin", (reference_run, cutoff))
+                                      if archived else forecast.forecast_id if forecast else None),
+                         status="published" if is_edition else "evaluated" if forecast else "unavailable",
                          failure=failure, violations=violations)
+            if published and is_edition:
+                closing = source.get_closing(wid, cutoff)
+                publication_receipt = cut_batch.get("publication", {}) if cut_batch else {}
+                event.update(refit=publication_receipt.get("refit", {}), monitoring=closing["scores"] if closing else (),
+                             review_recommended=closing["review_recommended"] if closing else False)
             events.append(event)
             targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=24, freq="ME")
             actuals = _point_rows(graph, targets, forecast, score_observations, event, cells, archived_actuals)
             _level_rows(forecast, event, score_observations, targets,
                         dict.fromkeys(specs, "forecast") | dict.fromkeys(known, "known"), levels)
             graphs.append(_graph_cut(
-                source.engine if cutoff == reference else engine,
-                tree, graph, prefix, forecast, event, observations, actuals, selections, alpha,
-                model_previews=False, screening=cutoff == reference, selection=selection,
-                inspection=not archived or cutoff == reference,
+                source.engine if is_edition else engine,
+                cut_tree, graph, prefix, forecast, event, observations, actuals, selections, alpha,
+                model_previews=False, screening=cutoff == reference, selection=cut_selection,
+                inspection=is_edition or not archived,
             ))
+            if published and is_edition:
+                graphs[-1]["update"]["review_recommended"] = event["review_recommended"]
+                graphs[-1]["update"]["monitoring"] = [
+                    {key: score.get(key) for key in ("output_name", "innovation", "z", "signals", "persistent")}
+                    for score in event["monitoring"]
+                ]
+                graphs[-1]["selection_cutoff"] = max(
+                    source.engine.get_model_run(ref).cutoff for ref in cut_selection.selected_model_runs.values()
+                )
             if window is not None:
                 span = calendar_slice(targets, window)
                 if span is not None:
@@ -358,4 +400,8 @@ def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end,
     return ReplayReport(events, events, pd.DataFrame(), cells, summary, horizons,
                         input_levels=pd.DataFrame(levels), graphs=tuple(graphs), graph_selections=selections,
                         reference_cutoff=reference, calendar_window=window,
-                        historical_source="archived" if archived else "refit" if start < reference else None)
+                        closing_cutoff=state["cutoff"] if published else None,
+                        closing_failure=(state.get("publication", {}).get("failure")
+                                         if published and state["cutoff"] != reference else None),
+                        historical_source="published" if published else
+                        "archived" if archived else "refit" if start < reference else None)

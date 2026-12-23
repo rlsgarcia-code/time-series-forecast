@@ -30,6 +30,8 @@ def _view(report):
             })
     return {"series": groups, "graphs": _clean(report.graphs), "selections": _clean(report.graph_selections or {}),
             "reference_cutoff": _clean(report.reference_cutoff), "historical_source": report.historical_source,
+            "closing_cutoff": _clean(report.closing_cutoff),
+            "closing_failure": report.closing_failure,
             "calendar_window": report.calendar_window,
             "forecast_only_window": report.reference_cutoff is not None or report.analysis_id is not None,
             "mode": "fixed" if report.reference_cutoff is not None else
@@ -64,6 +66,9 @@ def export_replay_html(report, path):
     if report.historical_source == "archived":
         mode_note = ("<p>Os cortes históricos usam as trajetórias e os realizados da seleção arquivada. "
                      "Cada corte inclui os horizontes observados naquela seleção.</p>")
+    if report.historical_source == "published":
+        mode_note = ("<p>O slider reúne as emissões salvas e, quando compatíveis, os cortes do "
+                     "backtest da seleção.</p>")
     if report.analysis_id is not None:
         history_note = ("Os ajustes usam a base revisada, inclusive correções divulgadas depois do corte."
                         if report.history_mode == "revised" else
@@ -73,7 +78,8 @@ def export_replay_html(report, path):
     if report.reference_cutoff is not None:
         monthly = ("<option value='monthly'>Seleção mês a mês</option>" if report.monthly_view is not None
                    else "<option value='monthly' disabled>Seleção mês a mês indisponível</option>")
-        view_options = ('<label>Visão<select id="graph-view"><option value="primary">Modelos da data-base</option>'
+        primary = "Emissões e backtest" if report.historical_source == "published" else "Modelos da data-base"
+        view_options = (f'<label>Visão<select id="graph-view"><option value="primary">{primary}</option>'
                         + monthly + "</select></label>")
     board = f"""<div id="graph-viewport" tabindex="0"
 aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para ajustar o zoom.">

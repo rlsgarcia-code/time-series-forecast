@@ -81,6 +81,8 @@ class ReplayReport:
     historical_source: str | None = None
     monthly_view: "ReplayReport | None" = None
     policy_updates: Mapping[str, dict] | None = None
+    closing_cutoff: pd.Timestamp | None = None
+    closing_failure: str | None = None
 
     def to_html(self, path=None):
         """Export the offline explorer of forecast origins for inputs and outputs."""

@@ -33,6 +33,9 @@ def test_same_target_h2_h1_restart_recovery_and_idempotent_gaps(tmp_path):
         assert first["publication"]["violations"][0]["target"] == dates[52]
         assert close(app, 50)["idempotent_replay"]
         assert engine.repository._sql("SELECT count(*) FROM composed_forecasts").fetchone() == (1,)
+        report = app.evaluate_selected_models("demo", historical="published")
+        assert report.reference_cutoff == dates[49] and report.closing_cutoff == dates[50]
+        assert {graph["cutoff"] for graph in report.graphs} == {dates[49]}
     with open_engine(db) as engine:
         app = MonthlyWorkflow(engine, formulas=FORMULAS)
         second = close(app, 51)
