@@ -618,6 +618,18 @@ class MonthlyWorkflow:
 
     replay = run_monthly_backtest
 
+    @operation
+    def evaluate_selected_models(
+        self, workflow_id, *, base_date=None, forecast_id=None, start=None, end=None,
+        evaluation_end=None, calendar_window=None, n_paths=None,
+    ):
+        """Explore the saved forecast and fixed-specification historical refits in the same graph."""
+        from .retrospective import evaluate_selected_models
+
+        return evaluate_selected_models(self, workflow_id, base_date=base_date, forecast_id=forecast_id,
+                                        start=start, end=end, evaluation_end=evaluation_end,
+                                        calendar_window=calendar_window, n_paths=n_paths)
+
     def inspect_execution(self, workflow_id, *, base_date=None, forecast_id=None, execution_id=None):
         """Inspect one archived publication decision, including a gap. Defaults to the last decision."""
         from .execution_report import ExecutionReport

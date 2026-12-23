@@ -71,6 +71,8 @@ class ReplayReport:
     graphs: tuple[dict, ...] = ()
     graph_selections: Mapping[str, dict] | None = None
     graph_points: pd.DataFrame | None = None
+    reference_cutoff: pd.Timestamp | None = None
+    calendar_window: tuple[str, str] | None = None
 
     def to_html(self, path=None):
         """Export the offline explorer of forecast origins for inputs and outputs."""
@@ -410,29 +412,12 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
                 mean = forecast.distributions[root].paths[:, span].sum(axis=1).mean()
                 pairs.append((actual, mean))
         if graphs is not None and cutoff >= start:
-            from .replay_graph import (
-                graph_snapshot, history_and_windows, screening_snapshot, selection_metrics, series_accumulations,
-            )
-            from .replay_inspection import inspect_models
             while next_batch <= event["sequence"]:
                 for name, month, value in batches[next_batch]["rows"]:
                     history[name][month] = value
                 next_batch += 1
-            observed = {name: values[cutoff] for name, values in history.items() if cutoff in values}
-            selection_id = event["selection_run_id"]
-            selection = app.engine.get_composition_run(selection_id)
-            if selection_id not in graph_selections:
-                graph_selections[selection_id] = selection_metrics(selection)
-            root = tree.root.output_name
-            graphs.append({"policy": event["policy"], "cutoff": cutoff,
-                           "selection_id": selection_id,
-                           "screening": screening_snapshot(graph, history, cutoff,
-                                                           state["candidate_policy"]["significance_level"]),
-                           "aggregate": history_and_windows(graph[root], history, forecast, root),
-                           "accumulations": series_accumulations(graph, history, forecast, root),
-                           "inspection": inspect_models(app.engine, tree, graph, history, forecast, selection, event,
-                                                        observations, actuals),
-                           **graph_snapshot(tree, graph, observed)})
+            graphs.append(_graph_cut(app.engine, tree, graph, history, forecast, event, observations,
+                                     actuals, graph_selections, state["candidate_policy"]["significance_level"]))
         modes = dict.fromkeys(state["series"], "forecast") | dict.fromkeys(state["known"], "known")
         _level_rows(forecast, event, observations, targets, modes, levels, performance)
         spans = [("point", h, h) for h in range(1, 25)]
@@ -461,11 +446,35 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
                        "forecast_id": event["forecast_id"], **_evaluate(draws, actual)}
 
 
-def _level_rows(forecast, event, observations, targets, inputs, levels, performance):
+def _graph_cut(engine, tree, graph, history, forecast, event, observations, actuals, selections,
+               significance_level, *, model_previews=True, screening=True, selection=None):
+    from .replay_graph import (
+        graph_snapshot, history_and_windows, screening_snapshot, selection_metrics, series_accumulations,
+    )
+    from .replay_inspection import inspect_models
+
+    cutoff, selection_id = event["cutoff"], event["selection_run_id"]
+    if selection is None:
+        selection = engine.get_composition_run(selection_id)
+    if selection_id not in selections:
+        selections[selection_id] = selection_metrics(selection)
+    root = tree.root.output_name
+    observed = {name: values[cutoff] for name, values in history.items() if cutoff in values}
+    return {"policy": event["policy"], "cutoff": cutoff, "selection_id": selection_id,
+            "screening": screening_snapshot(graph, history, cutoff, significance_level) if screening else {},
+            "aggregate": history_and_windows(graph[root], history, forecast, root),
+            "accumulations": series_accumulations(graph, history, forecast, root),
+            "inspection": inspect_models(engine, tree, graph, history, forecast, selection, event, observations,
+                                         actuals, model_previews=model_previews),
+            "failure": event.get("failure"), "violations": event.get("violations", ()),
+            **graph_snapshot(tree, graph, observed)}
+
+
+def _level_rows(forecast, event, observations, targets, inputs, levels, performance=None):
     metadata = forecast.metadata if forecast else {}
     factor = metadata.get("common_factor") or {}
     parts = metadata.get("factor_contributions", {})
-    paths = metadata.get("factor_paths")
+    paths = metadata.get("factor_paths") if performance is not None else None
     baseline = metadata.get("attribution_baseline", {})
     previous = baseline
     for h, target in enumerate(targets):
@@ -473,7 +482,8 @@ def _level_rows(forecast, event, observations, targets, inputs, levels, performa
         key = dict(policy=event["policy"], cutoff=event["cutoff"], target=target, horizon=h + 1)
         for name, mode in inputs.items():
             actual = current.get(name, np.nan)
-            draws = forecast.input_paths[name][:, h] if forecast and name in forecast.input_paths else None
+            draws = (forecast.input_paths[name][:, h]
+                     if forecast and h < len(forecast.targets) and name in forecast.input_paths else None)
             contribution = parts.get(name)
             levels.append({
                 **key, "input": name, "mode": mode, "actual": actual, "publication_status": event["status"],
@@ -492,7 +502,7 @@ def _level_rows(forecast, event, observations, targets, inputs, levels, performa
                 "own": contribution["own"][h] if contribution else np.nan,
                 **_evaluate(draws, actual),
             })
-        if paths is not None:
+        if paths is not None and h < paths.shape[1]:
             actual = observed_factor(factor, current, previous)
             metrics = _evaluate(paths[:, h], actual)
             zero_error = abs(actual)  # Point forecast zero in frozen standardized units.

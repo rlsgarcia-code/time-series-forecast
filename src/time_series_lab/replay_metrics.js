@@ -31,11 +31,14 @@ function indexReplayPoints(rows) {
   return index;
 }
 
-function cumulativeReplayRows(graphs, groupIndex, series, start, end) {
+function cumulativeReplayRows(graphs, groupIndex, series, start, end, forecastOnly = false) {
   return graphs.map(snapshot => {
     const {cutoff} = snapshot;
+    if (forecastOnly && replayPeriod(cutoff) >= start) {
+      return {cutoff, projection: null, actual: null, error: null, ape: null};
+    }
     const data = seriesAccumulation(snapshot, series);
-    if (!data) return {cutoff, projection: null, actual: null, error: null};
+    if (!data) return {cutoff, projection: null, actual: null, error: null, ape: null};
     const {past, window, futureMonths} = accumulateWindow(data, cutoff, start, end);
     const projection = past !== null && window ? past + window[0] : null;
     const points = groupIndex.get(cutoff) || [];
@@ -45,11 +48,13 @@ function cumulativeReplayRows(graphs, groupIndex, series, start, end) {
     });
     const actual = past !== null && later.length === futureMonths
       ? past + replaySum(later.map(point => point[3])) : null;
-    return {cutoff, projection, actual, error: projection !== null && actual !== null ? actual - projection : null};
+    const error = projection !== null && actual !== null ? actual - projection : null;
+    return {cutoff, projection, actual, error,
+      ape: error !== null && actual !== 0 ? 100 * Math.abs(error / actual) : null};
   });
 }
 
-function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors) {
+function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors, {referenceCutoff, calendarWindow}) {
   const first = document.getElementById('aggregate-start');
   if (!first) return () => {};
   const last = document.getElementById('aggregate-end');
@@ -87,6 +92,10 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors)
     aggregateSplit.textContent = '';
     if (!validWindow()) {
       aggregateRange.textContent = 'Escolha um intervalo válido.';
+      return;
+    }
+    if (referenceCutoff && period(snapshot.cutoff) >= start) {
+      aggregateRange.textContent = 'Escolha um corte anterior ao início da janela para avaliar a projeção completa.';
       return;
     }
     if (!data) {
@@ -165,11 +174,20 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors)
       return;
     }
     const cuts = graphs.filter(graph => graph.policy === policy);
-    const rows = cumulativeReplayRows(cuts, points(target), target, period(first.value), period(last.value));
+    const rows = cumulativeReplayRows(cuts, points(target), target, period(first.value), period(last.value),
+      Boolean(referenceCutoff));
     context.textContent = [policy, target.name,
       shortMonth(first.value) + ' a ' + shortMonth(last.value)].join(' · ');
-    const count = rows.filter(row => row.error !== null).length;
+    const scored = rows.filter(row => row.error !== null);
+    const count = scored.length;
     note.textContent = count + '/' + rows.length + ' cortes com erro calculável. O erro exige projeção e realizado para a janela completa.';
+    if (count) {
+      const percentages = scored.filter(row => row.ape !== null);
+      const mae = total(scored.map(row => Math.abs(row.error))) / count;
+      const mape = percentages.length ? total(percentages.map(row => row.ape)) / percentages.length : null;
+      note.textContent += ' MAE ' + fmt(mae) + ' · MAPE ' + (mape === null ? '—' : fmt(mape) + '%')
+        + ' (' + percentages.length + ' cortes com realizado diferente de zero).';
+    }
     function scale(values, symmetric = false) {
       const min = Math.min(0, ...values), max = Math.max(0, ...values);
       const extent = Math.max(-min, max) || 1;
@@ -190,7 +208,7 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors)
     const scroll = document.createElement('div');
     scroll.className = 'cumulative-columns';
     for (const entry of rows) {
-      const {cutoff, projection, actual, error} = entry;
+      const {cutoff, projection, actual, error, ape} = entry;
       const column = document.createElement('div');
       column.className = 'cumulative-cut';
       if (cutoff === snapshot.cutoff) column.classList.add('active');
@@ -203,7 +221,8 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors)
       plotBand(column, 'errors', [['error', error]], errors);
       column.append(date);
       scroll.append(column);
-      const line = row([cutoff.slice(0, 10), fmt(projection), fmt(actual), fmt(error)]);
+      const line = row([cutoff.slice(0, 10), fmt(projection), fmt(actual), fmt(error),
+        ape === null ? '—' : fmt(ape) + '%']);
       if (cutoff === snapshot.cutoff) line.className = 'active';
       table.append(line);
     }
@@ -278,7 +297,8 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors)
       for (const node of snapshot.nodes) {
         if (node.kind !== 'forecast' && node.depth === undefined) continue;
         const series = {label: node.kind === 'forecast' ? 'Entrada' : 'Saída', name: node.series};
-        const [score] = cumulativeReplayRows([snapshot], points(series), series, period(first.value), period(last.value));
+        const [score] = cumulativeReplayRows([snapshot], points(series), series, period(first.value),
+          period(last.value), Boolean(referenceCutoff));
         errors.set(node.id, {error: score.error, period: shortMonth(first.value) + ' a ' + shortMonth(last.value)});
       }
     }
@@ -297,9 +317,10 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors)
     const dates = graphs.filter(graph => graph.policy === policy)
       .map(graph => seriesAccumulation(graph, target)?.observed[0]?.[0]).filter(Boolean).sort();
     first.min = last.min = dates[0]?.slice(0, 7) || month(period(snapshot.cutoff) + 1);
-    first.max = last.max = month(period(snapshot.cutoff) + 24);
-    if (!first.value) first.value = month(period(snapshot.cutoff) + 1);
-    if (!last.value) last.value = month(period(snapshot.cutoff) + 12);
+    const latest = graphs.filter(graph => graph.policy === policy).at(-1)?.cutoff || snapshot.cutoff;
+    first.max = last.max = month(period(latest) + 24);
+    if (!first.value) first.value = calendarWindow?.[0] || month(period(snapshot.cutoff) + 1);
+    if (!last.value) last.value = calendarWindow?.[1] || month(period(snapshot.cutoff) + 12);
     refreshAccumulated();
     mae();
   };

@@ -151,7 +151,8 @@ def _model_cards(engine, run, series, training, name, factor, forecast, observat
     return detail, sliders
 
 
-def inspect_models(engine, tree, graph, history, forecast, selection, event, observations, actuals):
+def inspect_models(engine, tree, graph, history, forecast, selection, event, observations, actuals,
+                   *, model_previews=True):
     if forecast is None:
         return {}
     factor = forecast.metadata.get("common_factor") or {}
@@ -195,6 +196,16 @@ def inspect_models(engine, tree, graph, history, forecast, selection, event, obs
             }
         for row in models:
             model_id = row["candidate_id"]
+            if not model_previews:
+                if row["published"]:
+                    try:
+                        detail, _, _ = _format_state(run, training, name in factor.get("loadings", {}))
+                    except (ValidationError, np.linalg.LinAlgError, FloatingPointError):
+                        continue
+                    detail["fit_criteria"] = {key: run.diagnostics[key] for key in ("aic", "aicc", "bic", "nobs")
+                                              if key in run.diagnostics}
+                    row["detail"] = detail
+                continue
             if row["published"]:
                 fit = run
             elif model_id not in specs:

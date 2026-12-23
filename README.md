@@ -101,6 +101,12 @@ Para fazer apenas a seleção inicial e emitir a primeira previsão, crie o
 já observado para acompanhar o erro no log. Nesse fluxo, a previsão inicial
 fica disponível por `app.get_latest_forecast(workflow_id)`.
 
+Para abrir o **mesmo grafo** a partir da emissão já salva, use
+`app.evaluate_selected_models(workflow_id).to_html("emissao.html")`.
+Passe `start` para avaliar cortes históricos com as especificações da emissão
+fixas e carregá-los no slider, e `calendar_window` para abrir com a janela
+acumulada desejada. [Retrospectiva da emissão e plano de seleção mês a mês](docs/retrospectiva_e_selecao_mensal.md)
+
 1. **Adapte a origem.** Entregue ao `MonthlyData` uma tabela com um índice
    mensal de fim de mês e uma coluna por entrada. A chave `mes,entrada` é única,
    e cada série precisa estar presente no corte inicial e em todos os meses

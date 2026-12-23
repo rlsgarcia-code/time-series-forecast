@@ -353,6 +353,32 @@ def fit_common_factor(histories, cutoff, policy, *, engine=None, cache=None, rot
     return prefixes, state
 
 
+def refit_selected_factor(engine, histories, cutoff, reference):
+    """Keep the archived factor settings and refit their coefficients on this prefix."""
+    policy = CommonFactorPolicy(**reference["policy"])
+    active = set(reference["loadings"])
+    if not active:
+        return histories, None
+    policy = replace(policy, level_inputs=tuple(set(policy.inputs) - active))
+    choice = reference.get("search") or {}
+    family = reference.get("temporal_model", policy.factor_forecast)
+    if policy.variant is not None:
+        training, state = fit_common_factor(histories, cutoff, policy, engine=engine)
+    else:
+        temporal = family if family in ("seasonal", "seasonal_ar1") else "seasonal_ar1"
+        training, state = fit_common_factor(
+            histories, cutoff, replace(policy, search=None, factor_forecast=temporal), engine=engine,
+            rotation=choice.get("rotation", (0., 0.)), multipliers=choice.get("multipliers"),
+        )
+        if state["loadings"] and family not in ("seasonal", "seasonal_ar1"):
+            fit = _temporal_fit(engine, state, family)
+            state["temporal_fit"] = {key: value for key, value in vars(fit).items() if key != "created_at"}
+        state["temporal_model"] = family
+    if missing := active - state["loadings"].keys():
+        raise IneligibleModelError("fator indisponível no corte para " + ", ".join(sorted(missing)))
+    return training, state
+
+
 def observed_factor(state, current, previous):
     """Apply a frozen extractor to a subsequent month, with no look-ahead."""
     projection = state["projection"]

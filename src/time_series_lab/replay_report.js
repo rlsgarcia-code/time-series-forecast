@@ -1,5 +1,6 @@
 (() => {
-  const {series: groups, graphs, selections} = JSON.parse(document.getElementById('replay-data').textContent);
+  const {series: groups, graphs, selections, reference_cutoff, calendar_window} =
+    JSON.parse(document.getElementById('replay-data').textContent);
   const policy = document.getElementById('policy');
   const series = document.getElementById('replay-series');
   const cutoff = document.getElementById('replay-cutoff');
@@ -41,7 +42,8 @@
   adjustWindow?.addEventListener('keydown', event => {
     if (event.key === 'Escape') drawing(currentRows);
   });
-  const updateMetrics = createReplayMetrics(groups, selections, fmt, graphs, errors => graph?.setErrors(errors));
+  const updateMetrics = createReplayMetrics(groups, selections, fmt, graphs, errors => graph?.setErrors(errors),
+    {referenceCutoff: reference_cutoff, calendarWindow: calendar_window});
   const graph = createReplayGraph(node => {
     const index = groups.findIndex(item => item.policy === policy.value && item.name === node.series && item.label === nodeLabel(node));
     inspectedOperation = index < 0 ? node.id : null;
@@ -307,7 +309,8 @@
     status.textContent = models.length && !models.some(model => model.by_horizon)
       ? 'Seleção arquivada sem métricas por horizonte.'
       : models.length
-      ? 'Backtest da entrada, em ordem de CRPS. Pares = previsões com realizado. Viés = realizado − previsão. Substituições ficam fora.'
+      ? (reference_cutoff ? 'Seleção arquivada no corte de ' + date(reference_cutoff) + '. ' : '')
+        + 'Backtest da entrada, em ordem de CRPS. Pares = previsões com realizado. Viés = realizado − previsão. Substituições ficam fora.'
       : 'Sem modelos disponíveis para esta série neste corte.';
     modelReset.disabled = !preview && !previewModel;
     const body = document.getElementById('model-preview-rows');
@@ -321,7 +324,8 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'window-icon';
-      button.textContent = (model.detail?.title || model.family) + (model.published ? ' · Emitido' : '');
+      button.textContent = (model.detail?.title || model.family)
+        + (model.published ? (reference_cutoff ? ' · Modelo fixo' : ' · Emitido') : '');
       button.title = model.specification;
       button.disabled = !model.future && !model.published;
       button.setAttribute('aria-pressed', String(previewModel === model || (!previewModel && model.published)));
@@ -371,7 +375,7 @@
     const node = snapshot?.nodes.find(node => node.series === selected.name && nodeLabel(node) === selected.label);
     showScreening(snapshot, operation ? null : selected);
     slider.value = cutoff.selectedIndex;
-    cutoffDate.textContent = date(cutoff.value);
+    cutoffDate.textContent = date(cutoff.value) + (snapshot?.reference ? ' · emissão salva' : '');
     slider.setAttribute('aria-valuetext', cutoffDate.textContent);
     graph?.show(snapshot, node?.id, {reveal});
     updateMetrics(snapshot, policy.value, selected);
@@ -426,9 +430,14 @@
     if (unissued) coverage.append(' · ' + unissued + ' realizados sem previsão');
     canvas.setAttribute('aria-label', selected.name + ', corte em ' + date(cutoff.value) + '. ' + rate);
     const note = document.getElementById('cutoff-note');
-    note.textContent = selected.mode === 'known'
+    note.textContent = snapshot?.failure || (reference_cutoff && !snapshot?.reference
+      ? 'Ajuste histórico com especificações da emissão de ' + date(reference_cutoff) + '.'
+      : selected.mode === 'known'
       ? 'Entrada conhecida. A faixa pontual compara o valor planejado no corte com o realizado.'
-      : 'Um ponto fora da faixa conta uma vez, qualquer que seja a distância ao limite.';
+      : 'Um ponto fora da faixa conta uma vez, qualquer que seja a distância ao limite.');
+    if (snapshot?.violations?.length) {
+      note.textContent += ' A reconstrução violou ' + snapshot.violations.length + ' regra(s) de publicação.';
+    }
 
     document.getElementById('replay-values').replaceChildren(...currentRows.map(row => {
       const tr = document.createElement('tr');
@@ -473,7 +482,7 @@
     const mostScored = cuts.reduce((best, cut) => (sizes.get(cut) || 0) >= (sizes.get(best) || 0) ? cut : best);
     cutoff.replaceChildren(...cuts.map(value => new Option(date(value), value)));
     slider.max = Math.max(0, cuts.length - 1);
-    cutoff.value = cuts.includes(old) ? old : mostScored;
+    cutoff.value = cuts.includes(old) ? old : cuts.includes(reference_cutoff) ? reference_cutoff : mostScored;
     drawCutoff({reveal});
   }
 

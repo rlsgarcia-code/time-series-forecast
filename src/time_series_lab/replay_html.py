@@ -30,7 +30,9 @@ def export_replay_html(report, path):
             })
     # Prevent dataset strings from closing the inert JSON script element.
     payload = json.dumps({"series": groups, "graphs": _clean(report.graphs),
-                          "selections": _clean(report.graph_selections or {})},
+                          "selections": _clean(report.graph_selections or {}),
+                          "reference_cutoff": _clean(report.reference_cutoff),
+                          "calendar_window": report.calendar_window},
                          ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     assets = files(__package__)
     css = assets.joinpath("execution_report.css").read_text(encoding="utf-8")
@@ -46,6 +48,9 @@ def export_replay_html(report, path):
 <label for="cutoff-slider">Corte</label>
 <input id="cutoff-slider" type="range" min="0" max="0" step="1" value="0">
 <output id="cutoff-date" for="cutoff-slider"></output></div>"""
+    mode_note = ('<p>Retrospectiva do modelo atual. Cada ajuste usa o histórico até o corte. '
+                 'A escolha das especificações usa a data de referência.</p>'
+                 if report.reference_cutoff is not None else "")
     board = f"""<div id="graph-viewport" tabindex="0"
 aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para ajustar o zoom.">
 <div id="graph-stage"><canvas id="graph-edges" aria-hidden="true"></canvas></div></div>
@@ -62,6 +67,7 @@ aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para aj
 <span class="graph-key output">Resultado</span><span class="graph-key constant">Constante</span></div>
 <p>Arraste o fundo para navegar. Arraste um nó para movê-lo ou clique para inspecionar.</p>
 <p>Δ é o erro acumulado na janela De–Até.</p>
+{mode_note}
 </div></details>
 {timeline}
 <div class="board-actions board-surface" role="group" aria-label="Indicadores">
@@ -108,7 +114,7 @@ aria-label="Acumulado por corte" hidden>
 <div id="aggregate-chart" class="cumulative-chart" aria-hidden="true"></div>
 <p id="aggregate-chart-note" aria-live="polite"></p>
 <details class="help"><summary>Valores por corte</summary><div class="scroll">
-<table><thead><tr><th>Corte</th><th>Projeção</th><th>Realizado</th><th>Erro</th></tr></thead>
+<table><thead><tr><th>Corte</th><th>Projeção</th><th>Realizado</th><th>Erro</th><th>Erro absoluto %</th></tr></thead>
 <tbody id="aggregate-chart-rows"></tbody></table></div></details>
 </div></section>
 <section class="floating-window mae-window" id="mae-window" aria-label="MAE do backtest" hidden>

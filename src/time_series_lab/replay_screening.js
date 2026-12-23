@@ -94,7 +94,7 @@ function createScreeningPanel(selections) {
     if (panel.hidden) return;
     options(input, scope.map(name => [name, name]));
     const name = input.value;
-    const current = snapshot?.screening?.inputs[name];
+    const current = snapshot?.screening?.inputs?.[name];
     const selection = selections[snapshot?.selection_id];
     const archived = selection?.screening?.[name];
     const residuals = snapshot?.inspection?.Entrada?.[name]?.residuals;
@@ -195,8 +195,8 @@ function createScreeningPanel(selections) {
   return (next, series) => {
     snapshot = next;
     const data = snapshot?.screening;
-    scope = series?.label === 'Entrada' ? (data?.inputs[series.name] ? [series.name] : []) :
-      series ? data?.outputs[series.name] || [] : [];
+    scope = series?.label === 'Entrada' ? (data?.inputs?.[series.name] ? [series.name] : []) :
+      series ? data?.outputs?.[series.name] || [] : [];
     button.hidden = !scope.length;
     draw();
   };
