@@ -458,6 +458,7 @@ class ARIMAAdapter:
         }
         diagnostics = {
             "aic": float(result.aic),
+            "aicc": float(result.aicc),
             "nobs": int(result.nobs),
             "bic": float(result.bic),
             "loglikelihood": float(result.llf),

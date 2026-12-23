@@ -1025,7 +1025,7 @@ def train_expression(
     if incumbent is not None and (set(incumbent) != set(names) or policy.max_combinations < 2):
         raise ValidationError("revisão exige a combinação atual e espaço para um challenger")
 
-    from .diagnostics import characterize_series
+    from .diagnostics import characterize_series, correlation_views
 
     training, factor_state, factor_origins, origin_states = histories, None, None, {}
     if policy.common_factor is not None:
@@ -1069,7 +1069,7 @@ def train_expression(
     preselected: dict[str, tuple[ModelSpec, ...]] = {}
     candidate_priority: dict[tuple[str, str], float] = {}
     operational_fits = {}
-    marginal_specs, decisions = {}, {}
+    marginal_specs, decisions, screening = {}, {}, {}
     for leaf in forecast_leaves:
         series = histories[leaf.name]
         leaf_origins = [i for i in origins if series.timestamps[0] <= calendar[i - 1]]
@@ -1077,9 +1077,12 @@ def train_expression(
         end = series.timestamps.searchsorted(first_cutoff, side="right")
         initial = TimeSeries(series.series_id, series.timestamps[:end], series.values[:end],
                              series.frequency, series.metadata, series.revision)
+        screened_own = False
         if factor_origins is not None and leaf_origins:
             own, _, _, _ = factor_origins[leaf_origins[0]](leaf.name)
-            initial = own if own is not None else initial
+            if own is not None:
+                initial = own
+                screened_own = True
         fit_series = training[leaf.name]
         catalog = candidate_policy.exhaustive and fixed_specs is None and leaf.name not in input_policies
         if fixed_specs is not None:
@@ -1095,12 +1098,19 @@ def train_expression(
             specs = plan.candidates
             decisions[leaf.name] = tuple(plan.to_frame().to_dict("records"))
         else:
+            profile = characterize_series(initial)
             plan = candidate_policy.propose(
-                characterize_series(initial), series_kind=str(series.metadata.get("series_kind", "level")),
+                profile, series_kind=str(series.metadata.get("series_kind", "level")),
                 available_families=engine.models.families,
             )
             specs = plan.candidates
             decisions[leaf.name] = tuple(plan.to_frame().to_dict("records"))
+            screening[leaf.name] = {
+                "cutoff": initial.cutoff, "views": correlation_views(profile),
+                "adf": profile.adf_pvalue, "kpss": profile.kpss_pvalue, "ljung_box": profile.ljung_box_pvalue,
+                "summary": dict(plan.summary), "alpha": candidate_policy.significance_level,
+                "component": "own" if screened_own else "level",
+            }
         automatic = fixed_specs is None and leaf.name not in input_policies and not catalog
         if automatic and specs in ((ConstantSpec(),), (EmpiricalLevelSpec(),)):
             # Fixed challengers become estimable as the series gains observations.
@@ -1351,6 +1361,8 @@ def train_expression(
     backtest_rows.sort(key=lambda row: (row["combination_id"], row["output"], row["origin"], row["horizon"], row["kind"]))
     search_diagnostics = _search_diagnostics(names, preselected, combinations)
     search_diagnostics["candidate_decisions"] = decisions
+    if screening:
+        search_diagnostics["candidate_screening"] = screening
     ranking = {}
     for name in names:
         rows = []

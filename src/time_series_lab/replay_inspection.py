@@ -10,7 +10,7 @@ from .common_factor import factor_distribution, factor_paths, reconstruct_levels
 from .composition import _origin_seed, _spec_id, collect_leaves, evaluate_outputs
 from .configured_models import prepare_history
 from .contracts import IneligibleModelError, ValidationError
-from .diagnostics import _residual_components
+from .diagnostics import _acf_tuple, _pacf_tuple, _residual_components, _safe_lag
 from .replay_parameters import _format_state, _with_parameter
 from .selection_config import ConfiguredSpec
 
@@ -125,6 +125,8 @@ def _output_curve(expression, curves, index_kind):
 
 def _model_cards(engine, run, series, training, name, factor, forecast, observations, event):
     detail, prepared, grids = _format_state(run, training, name in factor.get("loadings", {}))
+    detail["fit_criteria"] = {key: run.diagnostics[key] for key in ("aic", "aicc", "bic", "nobs")
+                              if key in run.diagnostics}
     sliders = {}
     balanced = bool((forecast.metadata.get("publication_policy") or {}).get("balanced"))
     actual = np.array([observations.get(t, (None, {}))[1].get(name, np.nan) for t in forecast.targets])
@@ -176,6 +178,21 @@ def inspect_models(engine, tree, graph, history, forecast, selection, event, obs
             models.insert(0, {"candidate_id": published_id, "family": run.spec.family,
                               "specification": repr(run.spec), "published": True})
         inputs[name] = {"history": _columns(*curves[name]), "models": models}
+        try:
+            _, _, _, residuals, variance = _residual_components(training, run)
+        except (ValidationError, np.linalg.LinAlgError, FloatingPointError):
+            residuals, variance = np.array([]), None
+        if variance is not None:
+            valid = np.isfinite(variance) & (variance >= 0)
+            residuals = residuals[valid] / np.maximum(np.sqrt(variance[valid]), 1e-12)
+        residuals = residuals[np.isfinite(residuals)]
+        if len(residuals) >= 12:
+            lag = _safe_lag(len(residuals), 24)
+            inputs[name]["residuals"] = {
+                "n": len(residuals), "acf": _acf_tuple(residuals, lag), "pacf": _pacf_tuple(residuals, lag),
+                "threshold": 1.959963984540054 / np.sqrt(len(residuals)),
+                "standardized": variance is not None, "model": repr(run.spec),
+            }
         for row in models:
             model_id = row["candidate_id"]
             if row["published"]:

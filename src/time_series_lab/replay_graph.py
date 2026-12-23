@@ -1,9 +1,13 @@
 """Export only the data necessary to inspect the formula graph at a replay cutoff."""
 
+from statistics import NormalDist
+
 import numpy as np
+import pandas as pd
 
 from .composition import collect_leaves, evaluate_outputs
-from .contracts import ValidationError
+from .contracts import TimeSeries, ValidationError
+from .diagnostics import characterize_series, correlation_views
 
 
 _OPERATORS = {"add": "+", "sub": "−", "mul": "×", "div": "÷", "neg": "−", "pow": "^"}
@@ -145,4 +149,29 @@ def selection_metrics(run):
                           "n": sum(item["n"] for item in metrics.get("by_horizon", {}).values())}
                     for name, metrics in row.get("by_output", {}).items()},
     } for row in run.scores]
-    return {"inputs": marginal, "combinations": composed}
+    return {"inputs": marginal, "combinations": composed,
+            "decisions": run.search_diagnostics.get("candidate_decisions", {}),
+            "screening": run.search_diagnostics.get("candidate_screening", {})}
+
+
+def screening_snapshot(graph, history, cutoff, alpha):
+    inputs = {}
+    for name, leaf in collect_leaves(graph).items():
+        if leaf.mode != "forecast":
+            continue
+        series = pd.Series(history[name], dtype=float).sort_index().loc[:cutoff]
+        if series.empty:
+            continue
+        profile = characterize_series(TimeSeries.from_pandas(name, series, frequency="ME"))
+        views = correlation_views(profile)
+        for view in views.values():
+            view["threshold"] = NormalDist().inv_cdf(1 - alpha / 2) / np.sqrt(view["n"]) if view["n"] else None
+        inputs[name] = {"cutoff": cutoff, "views": views, "alpha": alpha,
+                        "adf": profile.adf_pvalue, "kpss": profile.kpss_pvalue,
+                        "ljung_box": profile.ljung_box_pvalue,
+                        "evidence": [item.interpretation for item in profile.evidence]}
+    return {
+        "inputs": inputs,
+        "outputs": {name: [key for key, leaf in collect_leaves({name: expr}).items() if leaf.mode == "forecast"]
+                    for name, expr in graph.items()},
+    }

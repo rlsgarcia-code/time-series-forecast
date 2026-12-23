@@ -148,6 +148,12 @@ def test_direct_and_recorded_backtests_agree_on_generic_formulas():
     assert 'id="replay-expand"' in html and 'id="parameter-slider"' in html
     assert 'id="arrange-windows"' in html and 'id="window-switcher"' in html
     assert 'id="model-preview-horizon"' in html
+    assert 'id="screening-window"' in html
+    screening = last["screening"]
+    assert screening["inputs"]["volume"]["cutoff"] == months[38]
+    assert screening["inputs"]["volume"]["views"]["level"]["n"] == 39
+    assert screening["inputs"]["volume"]["views"]["difference"]["n"] == 38
+    assert screening["outputs"]["grupo"] == ["volume", "offset"]
     assert published["by_horizon"][0]["n"] > 0
     assert len(published["by_horizon"]) < 24
     assert 'id="aggregate-chart-window"' not in recorded.to_html()

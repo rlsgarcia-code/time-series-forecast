@@ -150,6 +150,14 @@ overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #model-preview-reset{margin-top:9px}
 .model-detail-window,.model-adjust-window{width:min(430px,calc(100vw - 2 * var(--board-gap)))}
 .model-detail-window p,.model-adjust-window p{font-size:.87rem}
+.screening-window{width:min(820px,calc(100vw - 2 * var(--board-gap)))}
+.screening-window h3{font-size:1rem;margin:10px 0 4px}
+.screening-window p{font-size:.87rem;margin:7px 0}
+.screening-controls{display:flex;flex-wrap:wrap;gap:8px 14px}
+.screening-controls label{min-width:0}
+.screening-charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.screening-charts canvas{display:block;width:100%;height:132px;background:var(--soft);border-radius:6px}
+@container(max-width:520px){.screening-charts{grid-template-columns:minmax(0,1fr)}}
 #model-detail-equations code{display:block;padding:8px 10px;background:var(--soft);margin:4px 0;
 font:1rem/1.45 system-ui,sans-serif;overflow-wrap:anywhere}
 #model-detail-values{grid-template-columns:minmax(0,1fr) minmax(0,1fr);font-size:.85rem}
@@ -237,6 +245,7 @@ max-height:calc((100dvh - 2 * var(--board-gap) - 52px) / var(--window-scale,1))}
 .replay-inspector.expanded{--window-default-width:1060px}
 .models-window{--window-default-width:590px}
 .model-detail-window,.model-adjust-window{--window-default-width:430px}
+.screening-window{--window-default-width:820px}
 }
 @container(max-width:520px){
   .window-titlebar{padding:6px 8px}

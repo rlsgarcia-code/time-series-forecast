@@ -393,7 +393,9 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
         actuals = {t: app._realized_outputs(graph, forecast, observations[t][1])
                    for t in targets if t in observations}
         if graphs is not None and cutoff >= start:
-            from .replay_graph import graph_snapshot, history_and_windows, selection_metrics, series_accumulations
+            from .replay_graph import (
+                graph_snapshot, history_and_windows, screening_snapshot, selection_metrics, series_accumulations,
+            )
             from .replay_inspection import inspect_models
             while next_batch <= event["sequence"]:
                 for name, month, value in batches[next_batch]["rows"]:
@@ -407,6 +409,8 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
             root = tree.root.output_name
             graphs.append({"policy": event["policy"], "cutoff": cutoff,
                            "selection_id": selection_id,
+                           "screening": screening_snapshot(graph, history, cutoff,
+                                                           state["candidate_policy"]["significance_level"]),
                            "aggregate": history_and_windows(graph[root], history, forecast, root),
                            "accumulations": series_accumulations(graph, history, forecast, root),
                            "inspection": inspect_models(app.engine, tree, graph, history, forecast, selection, event,

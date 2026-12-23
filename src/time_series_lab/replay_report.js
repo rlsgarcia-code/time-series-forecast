@@ -36,6 +36,7 @@
   replayWindow('models-window', drawModelPicker);
   const openModelDetail = replayWindow('model-detail-window', showModelDetail);
   replayWindow('model-adjust-window', loadParameterChoices);
+  const showScreening = createScreeningPanel(selections);
   adjustWindow?.querySelector('[data-window-close]').addEventListener('click', () => drawing(currentRows));
   adjustWindow?.addEventListener('keydown', event => {
     if (event.key === 'Escape') drawing(currentRows);
@@ -191,6 +192,13 @@
     document.getElementById('model-detail-context').textContent =
       [previewModel.input, cutoffDate.textContent, detail.scale, detail.log ? 'escala log' : null].filter(Boolean).join(' · ');
     document.getElementById('model-detail-explanation').textContent = detail.explanation;
+    const fitCriteria = document.getElementById('model-fit-criteria');
+    const criteria = detail.fit_criteria || {};
+    fitCriteria.hidden = criteria.aic == null && criteria.bic == null;
+    fitCriteria.textContent = 'Ajuste no corte · AIC ' + fmt(criteria.aic ?? null) + ' · AICc ' +
+      fmt(criteria.aicc ?? null) + ' · BIC ' +
+      fmt(criteria.bic ?? null) + ' · n ' + (criteria.nobs ?? '—') +
+      '. Compare ajustes na mesma amostra, escala e diferenciação.';
     const equations = document.getElementById('model-detail-equations');
     const codeLine = equation => {
       const code = document.createElement('code');
@@ -361,6 +369,7 @@
     const snapshot = snapshotByCut.get(JSON.stringify([policy.value, cutoff.value]));
     const operation = snapshot?.nodes.find(node => node.id === inspectedOperation);
     const node = snapshot?.nodes.find(node => node.series === selected.name && nodeLabel(node) === selected.label);
+    showScreening(snapshot, operation ? null : selected);
     slider.value = cutoff.selectedIndex;
     cutoffDate.textContent = date(cutoff.value);
     slider.setAttribute('aria-valuetext', cutoffDate.textContent);

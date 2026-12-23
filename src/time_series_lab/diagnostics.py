@@ -56,6 +56,20 @@ def _pacf_tuple(values: np.ndarray, lag: int) -> tuple[float, ...]:
     return tuple(float(value) for value in pacf(values, nlags=lag, method="ywm"))
 
 
+def correlation_views(profile: SeriesProfile, *, max_lag: int = 24):
+    """Correlograms and sample sizes for screening and its audit trail."""
+    n = profile.nobs
+    detrended = {"n": n, "acf": (), "pacf": ()}
+    if n >= 12 and profile.summary["std"] > 0:
+        lag = _safe_lag(n, max_lag)
+        detrended.update(acf=_acf_tuple(profile.detrended, lag), pacf=_pacf_tuple(profile.detrended, lag))
+    return {
+        "level": {"n": n, "acf": profile.acf, "pacf": profile.pacf},
+        "difference": {"n": n - 1, "acf": profile.differenced_acf, "pacf": profile.differenced_pacf},
+        "detrended": detrended,
+    }
+
+
 def characterize_series(series: TimeSeries, *, max_lag: int = 24) -> SeriesProfile:
     """Extrai evidências descritivas; não seleciona modelo automaticamente."""
 

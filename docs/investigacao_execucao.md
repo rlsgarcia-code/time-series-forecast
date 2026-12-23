@@ -388,6 +388,19 @@ valores dos nós, o treino e os cenários calculados. O código das funções pr
 como dado da mesma sensibilidade que os históricos. Um valor indisponível no
 corte aparece como um traço.
 
+Na inspeção do grafo, abra **Screening** e escolha a entrada prevista. Compare
+ACF e PACF no nível, na primeira diferença, após retirar a tendência linear ou
+nos resíduos do modelo emitido, quando disponíveis. As barras destacam os lags
+que excedem a faixa indicativa. **Valores por lag** mostra os números.
+
+Quando a seleção usa a política guiada, **Amostra usada pelo screening** mostra
+o histórico resumido do corte usado para propor candidatos e o limiar usado
+pela regra. A tabela preserva o motivo, a evidência e os candidatos pontuados.
+No catálogo completo, o Lab testa as especificações elegíveis do catálogo
+e usa os gráficos como diagnóstico. Uma sugestão visual é uma hipótese para
+investigar. O painel registra os modelos efetivamente avaliados em separado.
+A ficha do modelo exibe AIC, AICc e BIC quando o ajuste os fornece.
+
 Na inspeção de uma entrada prevista ou folha derivada, o ícone **Ampliar gráfico
 e mostrar treino** inclui o realizado dentro da janela de ajuste e os valores
 ajustados até o corte. O ajuste de uma folha composta aplica a fórmula aos

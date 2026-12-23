@@ -135,6 +135,8 @@ O HTML funciona offline e contém valores e operações da árvore.
 - **Inspeção.** Amplie o gráfico para ver o treino e o ajuste até o corte.
   Clique em um candidato para abrir sua ficha e, quando disponível, simular
   parâmetros temporários. **Organizar janelas** distribui os painéis abertos.
+- **Screening.** Abra a janela para ver ACF e PACF por entrada, os lags em
+  destaque e os critérios e motivos registrados na seleção.
 
 [Guia do painel](docs/investigacao_execucao.md#inspecione-uma-variável-ao-longo-do-backtest)
 

@@ -35,7 +35,7 @@ def export_replay_html(report, path):
     assets = files(__package__)
     css = assets.joinpath("execution_report.css").read_text(encoding="utf-8")
     js = "\n".join(assets.joinpath(name).read_text(encoding="utf-8") for name in (
-        "replay_graph.js", "replay_windows.js", "replay_metrics.js", "replay_report.js",
+        "replay_graph.js", "replay_windows.js", "replay_metrics.js", "replay_screening.js", "replay_report.js",
     ))
     digest = b64encode(sha256(js.encode()).digest()).decode()
     with_graph = bool(report.graphs)
@@ -130,6 +130,8 @@ aria-label="Acumulado por corte" hidden>
 aria-label="Inspeção da série" hidden><div class="window-titlebar">
 <h2 id="replay-title">Projeção e realizado</h2>
 <div class="window-actions">
+<button type="button" id="open-screening" class="window-icon" aria-controls="screening-window"
+aria-label="Ver screening da série" aria-expanded="false" title="Ver screening da série" hidden>Screening</button>
 <button type="button" id="replay-expand" class="window-icon" aria-label="Ampliar gráfico e mostrar treino"
 title="Ampliar gráfico e mostrar treino" aria-pressed="false" hidden>⛶</button>
 <button type="button" id="replay-models" class="window-icon" aria-label="Comparar modelos" title="Comparar modelos"
@@ -139,7 +141,28 @@ aria-controls="models-window" aria-expanded="false" hidden>≡</button>
         '<div class="replay-inspector"><h2 id="replay-title">Projeção e realizado</h2>'
     )
     inspector_end = "</div></section>" if with_graph else "</div>"
-    model_window = """<section class="floating-window models-window" id="models-window"
+    model_window = """<section class="floating-window screening-window" id="screening-window"
+aria-label="Screening da série" hidden>
+<div class="window-titlebar"><h2>Screening da série</h2>
+<button type="button" data-window-close aria-label="Fechar screening">×</button></div>
+<div class="window-content">
+<div class="screening-controls">
+<label>Entrada<select id="screening-input"></select></label>
+<label>Amostra<select id="screening-source"></select></label>
+<label>Transformação<select id="screening-view"></select></label>
+</div>
+<p id="screening-context"></p><p id="screening-criteria"></p>
+<div class="screening-charts"><div><h3>ACF</h3><canvas id="screening-acf" role="img"></canvas></div>
+<div><h3>PACF</h3><canvas id="screening-pacf" role="img"></canvas></div></div>
+<p id="screening-suggestion"></p>
+<details class="help"><summary>Valores por lag</summary><div class="scroll">
+<table><thead><tr><th>Lag</th><th>ACF</th><th>PACF</th></tr></thead><tbody id="screening-lags"></tbody></table>
+</div></details>
+<h3>Decisões da seleção</h3><p id="screening-policy"></p>
+<div class="scroll"><table><thead><tr><th>Modelo</th><th>Status</th><th>Motivo</th><th>Evidência</th>
+</tr></thead><tbody id="screening-decisions"></tbody></table></div>
+</div></section>
+<section class="floating-window models-window" id="models-window"
 aria-label="Seleção de modelo" hidden>
 <div class="window-titlebar"><h2>Seleção de modelo</h2>
 <button type="button" data-window-close aria-label="Fechar seleção de modelo">×</button></div>
@@ -160,6 +183,7 @@ aria-label="Seleção de modelo" hidden>
 <p id="model-detail-context"></p><p id="model-detail-explanation"></p>
 <div id="model-detail-equations"></div>
 <h3>Parâmetros e estado no corte</h3><dl id="model-detail-values"></dl>
+<p id="model-fit-criteria" hidden></p>
 <button type="button" id="model-adjust" class="window-icon" aria-controls="model-adjust-window" aria-expanded="false">
 Ajustar parâmetros</button></div></section>
 <section class="floating-window model-adjust-window" id="model-adjust-window" aria-label="Ajuste temporário de parâmetros" hidden>
