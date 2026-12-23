@@ -22,6 +22,15 @@ function accumulateWindow({observed, windows}, cutoff, start, end) {
   };
 }
 
+function indexReplayPoints(rows) {
+  const index = new Map();
+  for (const point of rows) {
+    if (!index.has(point[0])) index.set(point[0], []);
+    index.get(point[0]).push(point);
+  }
+  return index;
+}
+
 function cumulativeReplayRows(graphs, groupIndex, series, start, end) {
   return graphs.map(snapshot => {
     const {cutoff} = snapshot;
@@ -40,7 +49,7 @@ function cumulativeReplayRows(graphs, groupIndex, series, start, end) {
   });
 }
 
-function createReplayMetrics(groups, selections, fmt, graphs) {
+function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors) {
   const first = document.getElementById('aggregate-start');
   if (!first) return () => {};
   const last = document.getElementById('aggregate-end');
@@ -56,6 +65,11 @@ function createReplayMetrics(groups, selections, fmt, graphs) {
   const period = replayPeriod, month = replayMonth;
   const label = depth => 'Nível ' + (depth + 1);
   const total = replaySum;
+  const pointIndex = new Map(groups.map(group => [
+    JSON.stringify([group.policy, group.label, group.name]), indexReplayPoints(group.rows),
+  ]));
+  const emptyIndex = new Map();
+  const points = ({label, name}) => pointIndex.get(JSON.stringify([policy, label, name])) || emptyIndex;
   const displayMean = value => {
     aggregateMean.textContent = preview.textContent = fmt(value);
     preview.closest('button').title = target.name + ' · ' + preview.textContent;
@@ -151,13 +165,7 @@ function createReplayMetrics(groups, selections, fmt, graphs) {
       return;
     }
     const cuts = graphs.filter(graph => graph.policy === policy);
-    const series = groups.find(group => group.policy === policy && group.label === target.label && group.name === target.name);
-    const pointIndex = new Map();
-    for (const point of series?.rows || []) {
-      if (!pointIndex.has(point[0])) pointIndex.set(point[0], []);
-      pointIndex.get(point[0]).push(point);
-    }
-    const rows = cumulativeReplayRows(cuts, pointIndex, target, period(first.value), period(last.value));
+    const rows = cumulativeReplayRows(cuts, points(target), target, period(first.value), period(last.value));
     context.textContent = [policy, target.name,
       shortMonth(first.value) + ' a ' + shortMonth(last.value)].join(' · ');
     const count = rows.filter(row => row.error !== null).length;
@@ -265,6 +273,16 @@ function createReplayMetrics(groups, selections, fmt, graphs) {
   function refreshAccumulated() {
     accumulated();
     drawComparison();
+    const errors = new Map();
+    if (snapshot && validWindow()) {
+      for (const node of snapshot.nodes) {
+        if (node.kind !== 'forecast' && node.depth === undefined) continue;
+        const series = {label: node.kind === 'forecast' ? 'Entrada' : 'Saída', name: node.series};
+        const [score] = cumulativeReplayRows([snapshot], points(series), series, period(first.value), period(last.value));
+        errors.set(node.id, {error: score.error, period: shortMonth(first.value) + ' a ' + shortMonth(last.value)});
+      }
+    }
+    updateGraphErrors(errors);
   }
   first.addEventListener('input', refreshAccumulated);
   last.addEventListener('input', refreshAccumulated);

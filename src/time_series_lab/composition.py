@@ -866,6 +866,28 @@ def _aggregate_univariate(records: Sequence[Mapping[str, Any]]) -> Mapping[str, 
     }
 
 
+def _marginal_by_horizon(records):
+    """Score the candidate's forecasts, excluding forecasts from substituted models."""
+    direct = [record for record in records if not record["used_fallback"]]
+    horizon = max((len(record["actual"]) for record in direct), default=0)
+    result = []
+    for step in range(horizon):
+        errors, scores, covered = [], [], []
+        for record in direct:
+            if step >= len(record["actual"]):
+                continue
+            actual, mean, crps = (record[key][step] for key in ("actual", "mean", "crps"))
+            if not np.isfinite([actual, mean, crps]).all():
+                continue
+            errors.append(actual - mean)
+            scores.append(crps)
+            covered.append(record["lower"][step] <= actual <= record["upper"][step])
+        result.append({"n": len(errors), "mae": float(np.mean(np.abs(errors))),
+                       "crps": float(np.mean(scores)), "bias": float(np.mean(errors)),
+                       "coverage": float(np.mean(covered))} if errors else {"n": 0})
+    return result
+
+
 def _crps_scale(values):
     if len(values) < 2:
         return 1.0
@@ -1338,6 +1360,7 @@ def train_expression(
                          "specification": repr(spec), "origins": len(samples),
                          "fallback_origins": sum(int(row["used_fallback"]) for row in samples),
                          "preselected": spec in preselected[name],
+                         "by_horizon": _marginal_by_horizon(samples),
                          **(_aggregate_univariate(samples) if samples else {})})
         ranking[name] = tuple(sorted(rows, key=lambda r: (r.get("crps", float("inf")), r["candidate_id"])))
     search_diagnostics["marginal_candidates"] = ranking

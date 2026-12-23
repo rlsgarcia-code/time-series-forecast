@@ -369,6 +369,11 @@ projeção e tem escala própria no mesmo gráfico. Janelas totalmente históric
 mostram apenas o realizado. Janelas incompletas ficam sem erro, e **Valores por
 corte** mostra os números exatos de cada barra.
 
+No grafo, **Δ** mostra o erro acumulado da emissão de cada entrada prevista,
+folha, grupo e total para o corte e a janela **De–Até**. Passe o mouse sobre
+o indicador para ver o valor e a janela. O traço indica ausência de previsão
+ou realizado para a janela completa. A prévia de modelo fica na inspeção.
+
 O botão **MAE** abre o resumo em H1 por nível, ponderado pela quantidade de
 pares avaliáveis de cada saída. Na mesma janela, escolha o horizonte e consulte
 o MAE de cada saída do replay. A segunda tabela
@@ -392,8 +397,11 @@ própria e do fator daquele mês.
 
 O ícone **Comparar modelos** abre os candidatos da seleção associada ao corte.
 Em folhas com várias entradas, escolha a variável a substituir. O MAE, CRPS,
-cobertura e número de origens da tabela referem-se à seleção interna
-da entrada. Clique em um candidato para ver a prévia e sua ficha com as
+cobertura, viés e número de pares da tabela referem-se à seleção interna
+da entrada. Escolha um H específico ou **H13–H24**. A faixa agrupa pares
+observados de `origem × horizonte`, e o viés é a média de realizado menos
+previsão. Origens em que houve substituição ficam fora dessa comparação.
+Clique em um candidato para ver a prévia e sua ficha com as
 equações, os parâmetros e o estado no corte. A prévia de uma folha substitui
 uma entrada por vez e mantém os demais caminhos da emissão. Quando a
 especificação não está disponível ou o candidato perde elegibilidade no corte,

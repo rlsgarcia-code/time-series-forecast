@@ -11,6 +11,7 @@
   const modelsButton = document.getElementById('replay-models');
   const modelsWindow = document.getElementById('models-window');
   const modelInput = document.getElementById('model-preview-input');
+  const modelHorizon = document.getElementById('model-preview-horizon');
   const modelReset = document.getElementById('model-preview-reset');
   const previewNote = document.getElementById('replay-preview-note');
   const detailWindow = document.getElementById('model-detail-window');
@@ -39,7 +40,7 @@
   adjustWindow?.addEventListener('keydown', event => {
     if (event.key === 'Escape') drawing(currentRows);
   });
-  const updateMetrics = createReplayMetrics(groups, selections, fmt, graphs);
+  const updateMetrics = createReplayMetrics(groups, selections, fmt, graphs, errors => graph?.setErrors(errors));
   const graph = createReplayGraph(node => {
     const index = groups.findIndex(item => item.policy === policy.value && item.name === node.series && item.label === nodeLabel(node));
     inspectedOperation = index < 0 ? node.id : null;
@@ -271,6 +272,16 @@
     document.querySelectorAll('[data-training]').forEach(item => { item.hidden = !value; });
   }
 
+  function modelHorizonScores(model) {
+    const choice = modelHorizon.value;
+    const horizons = model.by_horizon || [];
+    const scores = (choice === 'all' ? horizons : choice === 'long' ? horizons.slice(12, 24)
+      : horizons.slice(Number(choice) - 1, Number(choice))).filter(score => score.n);
+    const n = replaySum(scores.map(score => score.n));
+    const mean = key => n ? replaySum(scores.map(score => score.n * score[key])) / n : null;
+    return {n, mae: mean('mae'), crps: mean('crps'), bias: mean('bias'), coverage: mean('coverage')};
+  }
+
   function drawModelPicker() {
     if (!modelsWindow || modelsWindow.hidden) return;
     const models = inspection?.models || [];
@@ -285,14 +296,18 @@
     const context = document.getElementById('model-preview-context');
     context.textContent = document.getElementById('replay-title').textContent + ' · ' + cutoffDate.textContent;
     const status = document.getElementById('model-preview-status');
-    status.textContent = models.length
-      ? 'Métricas da seleção por entrada. As prévias são locais e temporárias.'
+    status.textContent = models.length && !models.some(model => model.by_horizon)
+      ? 'Seleção arquivada sem métricas por horizonte.'
+      : models.length
+      ? 'Backtest da entrada, em ordem de CRPS. Pares = previsões com realizado. Viés = realizado − previsão. Substituições ficam fora.'
       : 'Sem modelos disponíveis para esta série neste corte.';
     modelReset.disabled = !preview && !previewModel;
     const body = document.getElementById('model-preview-rows');
     body.replaceChildren();
-    for (const model of models) {
-      if (names.length && model.input !== modelInput.value) continue;
+    const candidates = models.filter(model => !names.length || model.input === modelInput.value)
+      .map(model => ({model, score: modelHorizonScores(model)}))
+      .sort((a, b) => (a.score.crps ?? Infinity) - (b.score.crps ?? Infinity));
+    for (const {model, score} of candidates) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
       const button = document.createElement('button');
@@ -323,8 +338,8 @@
         td.append(reason);
       }
       tr.append(td);
-      for (const value of [fmt(model.mae ?? null), fmt(model.crps ?? null),
-        model.coverage == null ? '—' : percent.format(model.coverage), model.origins ?? '—']) {
+      for (const value of [fmt(score.mae), fmt(score.crps), fmt(score.bias),
+        score.n ? percent.format(score.coverage) : '—', model.by_horizon ? score.n : '—']) {
         const cell = document.createElement('td');
         cell.textContent = value;
         tr.append(cell);
@@ -498,6 +513,10 @@
     drawing(currentRows);
   });
   modelInput?.addEventListener('change', drawModelPicker);
+  if (modelHorizon) {
+    modelHorizon.append(...Array.from({length: 24}, (_, i) => new Option('H' + (i + 1), i + 1)));
+    modelHorizon.addEventListener('change', drawModelPicker);
+  }
   modelReset?.addEventListener('click', () => { preview = previewModel = null; resetInspectionWindows(); drawCutoff(); });
   parameterChoice?.addEventListener('change', selectParameter);
   parameterSlider?.addEventListener('input', applyParameter);

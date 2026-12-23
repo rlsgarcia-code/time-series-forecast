@@ -15,7 +15,22 @@ function createReplayGraph(onSelect) {
   const manual = new Map();
   let graph, topology, nodes = [], edges = [], elements = new Map(), boxes = new Map();
   let selected, x = 0, y = 0, zoom = 1, size = {width: 1, height: 1}, fitZoom = 1;
-  let movedView = false;
+  let movedView = false, errors = new Map();
+
+  function paintErrors() {
+    for (const [id, element] of elements) {
+      const badge = element.querySelector('.graph-node-error');
+      const score = errors.get(id);
+      badge.hidden = !score;
+      if (!score) continue;
+      const {error, period} = score;
+      badge.textContent = 'Δ ' + (error === null ? '—' : (error > 0 ? '+' : '') + fmt.format(error));
+      const label = (error === null ? 'Sem par para a janela completa' :
+        'Realizado − projeção: ' + fmt.format(error)) + ' · ' + period;
+      badge.title = label;
+      badge.setAttribute('aria-label', label);
+    }
+  }
 
   function visibleGraph() {
     const incoming = new Map(graph.nodes.map(node => [node.id, []]));
@@ -180,8 +195,10 @@ function createReplayGraph(onSelect) {
       const main = text('button', '', 'graph-node-main');
       main.type = 'button';
       main.title = node.name;
-      main.append(text('span', kinds[node.kind], 'graph-node-kind'), text('b', node.name),
-                  text('span', node.value === null ? '—' : fmt.format(node.value), 'graph-node-value'));
+      const reading = text('span', '', 'graph-node-reading');
+      reading.append(text('span', node.value === null ? '—' : fmt.format(node.value), 'graph-node-value'),
+                     text('span', '', 'graph-node-error'));
+      main.append(text('span', kinds[node.kind], 'graph-node-kind'), text('b', node.name), reading);
       main.addEventListener('click', () => {
         if (!dragged) select(node);
       });
@@ -208,6 +225,7 @@ function createReplayGraph(onSelect) {
     const all = groups.length > 0 && groups.every(node => collapsed.has(node.id));
     collapse.setAttribute('aria-pressed', String(all));
     collapse.textContent = all ? 'Expandir grupos' : 'Recolher grupos';
+    paintErrors();
     paint();
   }
 
@@ -290,6 +308,10 @@ function createReplayGraph(onSelect) {
     else fit();
   });
   return {
+    setErrors(next) {
+      errors = next;
+      paintErrors();
+    },
     show(snapshot, nodeId, {reveal = false} = {}) {
       selected = nodeId;
       if (!snapshot) return;

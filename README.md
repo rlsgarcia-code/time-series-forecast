@@ -104,9 +104,11 @@ open saida_lab/backtest.html  # macOS
    podem declarar suas especificações via `input_policies`.
 4. **Explore o HTML.** Use o slider de corte e clique em uma variável ou folha.
    A janela mostra previsão, realizado e cobertura. Os ícones abrem o ajuste
-   histórico e os candidatos do backtest. Use **Acumulado** para escolher a
+   histórico e os candidatos do backtest, com métricas por horizonte e atalho
+   para H13–H24. Use **Acumulado** para escolher a
    janela de meses, **MAE** para comparar níveis e **Organizar janelas** para
-   distribuir as inspeções abertas. No desktop, o zoom reduz também os painéis
+   distribuir as inspeções abertas. O indicador **Δ** de cada nó previsto ou
+   agregado usa a janela do acumulado e o corte global. No desktop, o zoom reduz também os painéis
    flutuantes. O HTML é autocontido e carrega valores e
    estrutura do grafo.
 

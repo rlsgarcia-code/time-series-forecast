@@ -218,6 +218,8 @@ text-align:left;background:transparent;padding:3px 7px;color:var(--ink);font:inh
 .graph-node-main b{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:.87rem;padding-right:12px}
 .graph-node-kind{color:var(--muted);font-size:.69rem}
 .graph-node-value{font-size:.82rem;font-weight:600;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.graph-node-reading{display:flex;justify-content:space-between;align-items:baseline;gap:4px;min-width:0}
+.graph-node-error{font-size:.66rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:53%}
 .graph-toggle{position:absolute;right:3px;top:3px;width:22px;padding:0;line-height:19px}
 .graph-workspace #replay-chart{height:clamp(255px,29vw,400px)}
 @media(min-width:760px){

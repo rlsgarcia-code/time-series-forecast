@@ -61,6 +61,7 @@ aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para aj
 <span class="graph-key forecast">Prevista</span><span class="graph-key known">Dada</span>
 <span class="graph-key output">Resultado</span><span class="graph-key constant">Constante</span></div>
 <p>Arraste o fundo para navegar. Arraste um nó para movê-lo ou clique para inspecionar.</p>
+<p>Δ é o erro acumulado na janela De–Até.</p>
 </div></details>
 {timeline}
 <div class="board-actions board-surface" role="group" aria-label="Indicadores">
@@ -144,9 +145,12 @@ aria-label="Seleção de modelo" hidden>
 <button type="button" data-window-close aria-label="Fechar seleção de modelo">×</button></div>
 <div class="window-content"><p id="model-preview-context"></p>
 <label id="model-preview-input-label">Entrada<select id="model-preview-input"></select></label>
+<label>Horizonte<select id="model-preview-horizon">
+<option value="all">Todos os horizontes observados</option><option value="long">H13–H24</option>
+</select></label>
 <p id="model-preview-status" role="status"></p>
-<div class="scroll"><table><thead><tr><th>Modelo</th><th>MAE</th><th>CRPS</th><th>Cobertura</th>
-<th>Origens</th></tr></thead><tbody id="model-preview-rows"></tbody></table></div>
+<div class="scroll"><table><thead><tr><th>Modelo</th><th>MAE</th><th>CRPS</th><th>Viés</th><th>Cobertura</th>
+<th>Pares</th></tr></thead><tbody id="model-preview-rows"></tbody></table></div>
 <button type="button" id="model-preview-reset" class="window-icon">Voltar à emissão</button>
 </div></section>
 <section class="floating-window model-detail-window" id="model-detail-window" aria-label="Ficha do modelo" hidden>

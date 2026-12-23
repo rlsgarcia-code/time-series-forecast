@@ -147,11 +147,32 @@ def test_direct_and_recorded_backtests_agree_on_generic_formulas():
     assert 'aria-controls="aggregate-chart-window"' in html and 'id="aggregate-chart-rows"' in html
     assert 'id="replay-expand"' in html and 'id="parameter-slider"' in html
     assert 'id="arrange-windows"' in html and 'id="window-switcher"' in html
+    assert 'id="model-preview-horizon"' in html
+    assert published["by_horizon"][0]["n"] > 0
+    assert len(published["by_horizon"]) < 24
     assert 'id="aggregate-chart-window"' not in recorded.to_html()
     rows = direct.cells.query("kind == 'point' and horizon == 1")
     assert set(rows.output) == {"y1", "y2", "grupo", "total"}
     ratio = rows.loc[rows.output == "y2"].set_index("target").loc[months[39]]
     assert ratio.actual == pytest.approx(realized.loc[months[39], "volume"] / 3)
+
+
+def test_marginal_horizon_metrics_exclude_substitutions_and_partial_targets():
+    from time_series_lab.composition import _marginal_by_horizon
+
+    def record(actual, mean, crps, fallback=False):
+        return dict(actual=actual, mean=mean, crps=crps, lower=np.array(mean) - 2,
+                    upper=np.array(mean) + 2, used_fallback=fallback)
+
+    scores = _marginal_by_horizon([
+        record([4, 10], [3, 6], [0.5, 3]),
+        record([1], [3], [1]),
+        record([99, 99], [3, 3], [9, 9], fallback=True),
+    ])
+    assert scores == [
+        {"n": 2, "mae": 1.5, "crps": .75, "bias": -.5, "coverage": 1.},
+        {"n": 1, "mae": 4., "crps": 3., "bias": 4., "coverage": 0.},
+    ]
 
 
 def test_accumulated_quantiles_use_pathwise_sums():

@@ -131,7 +131,8 @@ def selection_metrics(run):
     rejected = {(row["input"], row["candidate_id"]): row["reason"]
                 for row in run.rejections if "input" in row and "candidate_id" in row}
     marginal = [
-        {**{key: row.get(key) for key in ("candidate_id", "family", "specification", "mae", "origins", "fallback_origins")},
+        {**{key: row.get(key) for key in ("candidate_id", "family", "specification", "mae", "origins",
+                                        "fallback_origins", "by_horizon")},
          "reason": rejected.get((name, row["candidate_id"])) if not row.get("origins") else None,
          "input": name}
         for name, rows in candidates.items()
