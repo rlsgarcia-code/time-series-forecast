@@ -94,7 +94,11 @@ class ForecastEngine:
         config: EngineConfig | None = None,
         models: ModelRegistry | None = None,
         detectors: DetectorRegistry | None = None,
+        n_cpus: int = 1,
     ) -> None:
+        if type(n_cpus) is not int or n_cpus < 1:
+            raise ValidationError("n_cpus deve ser um inteiro positivo")
+        self.n_cpus = n_cpus
         self.repository = repository
         self.config = config or EngineConfig()
         self.models = models or ModelRegistry(built_in_adapters())

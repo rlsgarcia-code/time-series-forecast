@@ -1,6 +1,7 @@
 """Isolated, journal-driven monthly policy evaluation."""
 
 from dataclasses import asdict, dataclass, replace
+from itertools import takewhile
 from typing import Mapping
 
 import numpy as np
@@ -13,6 +14,7 @@ from .common_factor import CommonFactorPolicy, observed_factor
 from .factor_reports import contribution_rows, economic_comparison, input_comparison
 from .contracts import BacktestConfig, IneligibleModelError, TimeSeries, ValidationError, content_id
 from .engine import ForecastEngine
+from .execution_trace import event as trace_event, execution_fields
 from .monthly_data import MonthlyData
 from .monthly_workflow import HierarchyVersion, KnownVintage, MonthlyWorkflow, _is_month_end
 from .publication import PublicationPolicy
@@ -123,6 +125,8 @@ def run_monthly_backtest(
     *,
     formulas,
     policies: Mapping[str, ReplayPolicy] | None = None,
+    n_cpus: int = 1,
+    trace_level: str = "summary",
     **backtest_options,
 ) -> ReplayReport:
     """Run a snapshot in memory with one marginal winner per input by default.
@@ -136,7 +140,8 @@ def run_monthly_backtest(
             preselect_top_k=1, max_combinations=1, coverage_range=None,
         ))}
     with SQLiteRepository(":memory:") as repository:
-        app = MonthlyWorkflow(ForecastEngine(repository=repository), formulas=formulas)
+        app = MonthlyWorkflow(ForecastEngine(repository=repository, n_cpus=n_cpus),
+                              formulas=formulas, trace_level=trace_level)
         return app.run_monthly_backtest(
             "monthly", data=data, hierarchy=hierarchy, policies=policies, **backtest_options,
         )
@@ -283,15 +288,15 @@ def _start(app, wid, tree, snapshot, state, initial, metadata, policy):
     )
 
 
-def _simulate(app, wid, name, policy, journal, end):
-    state, batches, trees, metadata = journal
+def _simulate(app, wid, name, policy, journal, batches):
+    state, _, trees, metadata = journal
     snapshot = {n: {} for n in (*state["series"], *state["known"])}
     events, reviews, observations = [], [], {}
     advances = 0
     for sequence, batch in enumerate(batches):
         cutoff, kind = batch["cutoff"], batch["kind"]
-        if cutoff > end:
-            break
+        trace_event("replay.batch.started", index=sequence + 1, total=len(batches),
+                    month=cutoff, kind=kind, hierarchy_id=batch["hierarchy_id"])
         tree = trees[batch["hierarchy_id"]]
         for key, target, value in batch["rows"]:
             snapshot[key][target] = value
@@ -346,6 +351,8 @@ def _simulate(app, wid, name, policy, journal, end):
             if ((policy.review_every and advances % policy.review_every == 0)
                     or (policy.review_on_signal and alert)):
                 reviews.append({"policy": name, "cutoff": cutoff, **_review(app, wid, policy)})
+        trace_event("replay.batch.completed", completed=sequence + 1, total=len(batches),
+                    month=cutoff, kind=kind, status=publication["status"])
     return events, reviews, observations
 
 
@@ -370,8 +377,9 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
     state = app._state(wid)
     history = {name: {} for name in (*state["series"], *state["known"])}
     next_batch = 0
-    for event in events:
+    for index, event in enumerate(events, 1):
         cutoff = event["cutoff"]
+        trace_event("replay.scoring.cut.started", index=index, total=len(events), month=cutoff)
         tree = trees[event["hierarchy_id"]]
         names = [node.output_name for node in tree.nodes
                  if output is None or node.output_name == output or node.kind == "leaf"]
@@ -609,6 +617,14 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
     evaluation_end = _date(evaluation_end, end)
     if not end <= evaluation_end <= last:
         raise ValidationError("fim da avaliação fora do diário ou anterior à última emissão solicitada")
+    simulated_batches = tuple(takewhile(lambda batch: batch["cutoff"] <= end, batches))
+    trace_event("replay.setup", source="snapshot" if data is not None else "journal",
+                initial_cutoff=first, start=start, end=end, evaluation_end=evaluation_end,
+                policies=list(policies), batches_per_policy=len(simulated_batches), n_cpus=source.engine.n_cpus,
+                inputs=len(state["series"]), known=len(state["known"]), horizon=24,
+                cumulative_window=cumulative_window, include_graph=include_graph)
+    if data is not None:
+        trace_event("replay.input", **data.manifest())
     # Read later first realizations for scoring only. None of them reaches the simulated engine.
     future_actuals = {}
     for sequence, batch in enumerate(batches):
@@ -627,19 +643,24 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
         for p in policies.values()
     ]
     factor_inputs = {name for p in factor_policies if p for name in p.inputs}
-    for name, policy in policies.items():
-        with SQLiteRepository(":memory:") as scratch:
+    for index, (name, policy) in enumerate(policies.items(), 1):
+        with execution_fields(replay_policy=name), SQLiteRepository(":memory:") as scratch:
+            trace_event("replay.policy.started", index=index, total=len(policies))
             config = replace(source.engine.config, pit_clip=journal[0]["pit_clip"])
             engine = ForecastEngine(repository=scratch, config=config, models=source.engine.models,
-                                    detectors=source.engine.detectors)
+                                    detectors=source.engine.detectors, n_cpus=source.engine.n_cpus)
             app = MonthlyWorkflow(engine, formulas=source.formulas, trace_level=source.trace_level)
-            log, decisions, observations = _simulate(app, wid, name, policy, journal, end)
+            log, decisions, observations = _simulate(app, wid, name, policy, journal, simulated_batches)
             events.extend(log)
             reviews.extend(decisions)
             editions = {event["cutoff"]: event for event in log}
-            cells.extend(_cells(app, wid, editions.values(), observations | future_actuals, trees, output,
+            trace_event("replay.scoring.started", cuts=len(editions), include_graph=include_graph)
+            before = len(cells)
+            cells.extend(_cells(app, wid, tuple(editions.values()), observations | future_actuals, trees, output,
                                 cumulative_window, fiscal_year_end_month, factor_inputs, factor_rows,
                                 levels, performance, batches, graphs, graph_selections, start))
+            trace_event("replay.scoring.completed", cuts=len(editions), cells=len(cells) - before)
+            trace_event("replay.policy.completed", completed=index, total=len(policies), reviews=len(decisions))
     events = pd.DataFrame([event for event in events if event["cutoff"] >= start])
     publications = events.drop_duplicates(["policy", "cutoff"], keep="last").reset_index(drop=True)
     columns = ["policy", "cutoff", "review_id", "incumbent", "challenger", "decision", "reason"]
@@ -665,6 +686,8 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
         "mae_gain_vs_zero", "persistence_error", "mae_gain_vs_persistence",
         "mean", "lower", "upper", "pit", "crps", "error",
     ])
+    trace_event("replay.completed", issues=int(publications.forecast_id.notna().sum()),
+                gaps=int(publications.forecast_id.isna().sum()), cells=len(cells))
     return ReplayReport(
         publications, events, reviews, cells, summary, horizons, diagnostics,
         input_levels=levels, input_comparison=input_comparison(levels, reference),

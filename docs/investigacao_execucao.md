@@ -228,10 +228,10 @@ class FormatoLab(logging.Formatter):
         return json.dumps(record.lab, ensure_ascii=False, default=str)
 
 logger = logging.getLogger("time_series_lab.execution")
-handler = logging.StreamHandler()
+handler = logging.StreamHandler()  # Ou logging.FileHandler("execucao.jsonl", encoding="utf-8").
 handler.setFormatter(FormatoLab())
 logger.addHandler(handler)
-logger.setLevel(logging.DEBUG)
+logger.setLevel(logging.INFO)
 logger.propagate = False
 ```
 
@@ -240,8 +240,39 @@ Passe `trace_level` ao construir o `MonthlyWorkflow` que executa o corte.
 | Nível | Conteúdo |
 |---|---|
 | `off` | Desliga a telemetria nova. Preserva recibos, métricas e ranking estatístico. |
-| `summary` | Padrão. Identificador, etapas, tempos, tentativas, violações e decisão. |
-| `full` | Acrescenta eventos DEBUG por proposta conjunta, sensibilidade e rejeições de candidatos. |
+| `summary` | Padrão. Setup, estrutura recebida, progresso por variável e competência, tempos, tentativas e decisão. |
+| `full` | Acrescenta eventos DEBUG por proposta conjunta, sensibilidade e rejeições de candidatos. Configure também o nível DEBUG do logger. |
+
+| Eventos | Como acompanhar |
+|---|---|
+| `sync.input`, `replay.input`, `inputs.schema` | Confira intervalo, tamanho das séries, entradas previstas e conhecidas e vintages. Em `sync_workflow(..., source_label="realizados.csv")` a aplicação informa a origem. |
+| `workflow.setup`, `replay.setup`, `graph.validated` | Confira janela, horizonte, políticas, semente, número de trajetórias e processos, hierarquia e entradas de cada folha. |
+| `marginal.input.planned`, `marginal.input.dispatched`, `marginal.input.completed`, `marginal.input.selected` | Veja candidatos propostos, origens avaliadas, entradas concluídas sobre o total, duração, PID e especificação pré-selecionada. `marginal.progress` informa as tarefas em andamento depois de 15 segundos sem conclusão no pool. |
+| `composition.combination.*`, `refit.input.*`, `sync.month.*`, `replay.batch.*`, `replay.scoring.*` | Acompanhe avaliação conjunta, ajuste para emissão, fechamentos e cálculo de métricas e dados do gráfico. |
+
+Use `run_id` para reunir as linhas da mesma execução. `execution_id` identifica uma
+operação dentro dela. `replay_policy` identifica o cenário em comparações de políticas.
+O log de progresso traz metadados sobre as entradas, como nomes, datas e contagens.
+
+### Ativar o paralelismo por variável
+
+No script do README, mantenha a chamada a `main()` protegida por
+`if __name__ == "__main__"` e abra o motor com `open_engine(db, n_cpus=4)`.
+Para executar diretamente a partir de um snapshot, use
+`run_monthly_backtest(dados, arvore, formulas=formulas, n_cpus=4)`.
+
+`n_cpus` é um inteiro positivo com padrão `1`. Em uma seleção inicial ou revisão,
+o motor distribui o ajuste e a avaliação dos candidatos por variável prevista.
+Usa até o menor valor entre `n_cpus` e o número de variáveis previstas. Os
+processos auxiliares recebem as séries e especificações necessárias ao ajuste.
+O processo principal controla a sequência mensal, os reajustes de rotina,
+a avaliação conjunta, as fórmulas privadas e as gravações no SQLite. A
+configuração vale para a instância do motor e pode variar entre execuções.
+
+Cada processo tem custo de inicialização e memória. Para jobs pequenos, compare
+o tempo com `n_cpus=1`. Adaptadores personalizados e metadados enviados aos
+workers precisam ser serializáveis por `pickle`. Use um script Python para
+executar no macOS com subprocessos.
 
 Os tempos em milissegundos são medidos com relógio monotônico. Etapas aninhadas
 se sobrepõem. A linha do tempo arquivada vai até a decisão dentro da transação.

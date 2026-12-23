@@ -86,6 +86,21 @@ class MonthlyData:
             "vintages": tuple(v for v in self._vintages if v.as_of <= self.initial_cutoff),
         }
 
+    def manifest(self) -> dict:
+        """Metadata for monitoring ingestion without logging the observations."""
+        return {
+            "first_month": self._frame.index[0],
+            "last_month": self._frame.index[-1],
+            "initial_cutoff": self.initial_cutoff,
+            "months": len(self._frame),
+            "columns": [
+                {"input": name, "mode": "known" if name in self._known else "forecast",
+                 "observations": int(series.count()), "start": series.first_valid_index(),
+                 "end": series.last_valid_index()} for name, series in self._frame.items()
+            ],
+            "vintages": len(self._vintages),
+        }
+
     def iter_closings(self) -> Iterator[dict]:
         """Keyword arguments for `close_month`, in calendar order."""
         next_vintage = iter(v for v in self._vintages if v.as_of > self.initial_cutoff)

@@ -7,10 +7,16 @@ trajetórias e estima a dependência usada pelo :class:`ForecastEngine`.
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from heapq import heappop, heappush
-from typing import Any, Callable, Literal, Mapping, Sequence
+import logging
+from multiprocessing import get_context
+from os import getpid
+from pickle import PicklingError, dumps
+from time import perf_counter
+from typing import Any, Callable, Literal, Mapping, NamedTuple, Sequence
 
 import numpy as np
 import pandas as pd
@@ -749,7 +755,8 @@ def _univariate_records(
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[tuple[str, int], FloatArray]]:
     records: dict[str, list[dict[str, Any]]] = {}
     path_cache: dict[tuple[str, int], FloatArray] = {}
-    for origin in origins:
+    last_progress = perf_counter()
+    for index, origin in enumerate(origins, 1):
         cutoff = calendar[origin - 1]
         end = series.timestamps.searchsorted(cutoff, side="right")
         if not end:
@@ -762,7 +769,7 @@ def _univariate_records(
         )
         factor = None
         if factor_origins is not None:
-            prepared, loading, factor, logarithmic = factor_origins[origin](name)
+            prepared, loading, factor, logarithmic = factor_origins[origin]
             if factor is not None:
                 train = prepared
         forecasts = {}
@@ -851,7 +858,124 @@ def _univariate_records(
                     "used_fallback": effective != spec,
                 }
             )
+        if perf_counter() - last_progress >= 15:
+            event("marginal.origins.progress", input=name, completed=index, total=len(origins))
+            last_progress = perf_counter()
     return records, path_cache
+
+
+class _MarginalTask(NamedTuple):
+    name: str
+    series: TimeSeries
+    fit_series: TimeSeries
+    specs: tuple[ModelSpec, ...]
+    declared: frozenset[ModelSpec] | None
+    configured: bool
+    catalog: bool
+    options: dict[str, Any]
+
+
+def _evaluate_marginal(engine, task: _MarginalTask):
+    started = perf_counter()
+    name, series, fit_series, specs, declared, configured, catalog, options = task
+    rejected = []
+    fits = {}
+    if configured:
+        fits, declared = _admit_operational_specs(
+            engine, fit_series, specs, declared, options["config"], name, len(options["calendar"]), rejected,
+        )
+        eligible = tuple(fits)
+    else:
+        eligible = specs
+    evaluated = tuple(dict.fromkeys((*specs, *eligible))) if catalog else eligible
+    records, paths = _univariate_records(engine, series, evaluated, name=name, rejections=rejected, **options)
+    return eligible, declared, fits, records, paths, rejected, (
+        getpid(), 1000 * (perf_counter() - started),
+    )
+
+
+_worker_engine = None
+
+
+def _start_marginal_worker(config, models):
+    from .engine import ForecastEngine
+
+    global _worker_engine
+    _worker_engine = ForecastEngine(repository=None, config=config, models=models)
+
+
+def _run_marginal_worker(task):
+    return _evaluate_marginal(_worker_engine, task)
+
+
+def _run_marginals(engine, tasks):
+    workers = min(engine.n_cpus, len(tasks))
+    event("marginal.started", inputs=len(tasks), n_cpus=engine.n_cpus, workers=workers,
+          execution_mode="processes" if workers > 1 else "sequential")
+
+    def progress(task, completed):
+        event("marginal.input.dispatched", input=task.name, completed=completed, total=len(tasks),
+              candidates=len(task.specs), origins=len(task.options["origins"]))
+
+    def complete(task, result, completed):
+        eligible, _, _, records, _, rejected, (pid, duration) = result
+        event("marginal.input.completed", input=task.name, completed=completed, total=len(tasks),
+              worker_pid=pid, duration_ms=round(duration, 3), eligible=len(eligible),
+              scored=len(records), rejections=len(rejected))
+
+    if workers <= 1:
+        results = []
+        for index, task in enumerate(tasks, 1):
+            progress(task, index - 1)
+            result = _evaluate_marginal(engine, task)
+            complete(task, result, index)
+            results.append(result)
+        return results
+
+    try:
+        dumps(engine.models)
+        for task in tasks:
+            dumps(task)
+    except (PicklingError, AttributeError, TypeError) as exc:
+        raise ValidationError("n_cpus>1 exige adaptadores, especificações e metadados serializáveis") from exc
+
+    results = [None] * len(tasks)
+    completed = 0
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
+                             initializer=_start_marginal_worker,
+                             initargs=(engine.config, engine.models)) as pool:
+        tasks_by_index = iter(enumerate(tasks))
+        pending = {}
+
+        def submit_next():
+            item = next(tasks_by_index, None)
+            if item is not None:
+                index, task = item
+                pending[pool.submit(_run_marginal_worker, task)] = index
+                progress(task, completed)
+
+        for _ in range(workers):
+            submit_next()
+        while pending:
+            done, _ = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
+            if not done:
+                event("marginal.progress", completed=completed, total=len(tasks),
+                      in_flight=[tasks[index].name for index in pending.values()])
+            for future in sorted(done, key=pending.__getitem__):
+                index = pending.pop(future)
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    event("marginal.input.failed", level=logging.ERROR, input=tasks[index].name,
+                          error_type=type(exc).__name__)
+                    for unfinished in pending:
+                        unfinished.cancel()
+                    raise
+                completed += 1
+                complete(tasks[index], result, completed)
+                results[index] = result
+                submit_next()
+    return results
 
 
 def _aggregate_univariate(records: Sequence[Mapping[str, Any]]) -> Mapping[str, float]:
@@ -1073,6 +1197,8 @@ def train_expression(
     candidate_priority: dict[tuple[str, str], float] = {}
     operational_fits = {}
     marginal_specs, decisions, screening, comparisons = {}, {}, {}, {}
+    tasks, selection_context = [], {}
+    event("marginal.planning.started", inputs=len(forecast_leaves), origins=len(origins))
     for leaf in forecast_leaves:
         series = histories[leaf.name]
         leaf_origins = [i for i in origins if series.timestamps[0] <= calendar[i - 1]]
@@ -1081,8 +1207,10 @@ def train_expression(
         initial = TimeSeries(series.series_id, series.timestamps[:end], series.values[:end],
                              series.frequency, series.metadata, series.revision)
         screened_own = False
-        if factor_origins is not None and leaf_origins:
-            own, _, _, _ = factor_origins[leaf_origins[0]](leaf.name)
+        leaf_factor = ({origin: factor_origins[origin](leaf.name) for origin in leaf_origins}
+                       if factor_origins is not None else None)
+        if leaf_factor:
+            own, _, _, _ = leaf_factor[leaf_origins[0]]
             if own is not None:
                 initial = own
                 screened_own = True
@@ -1106,8 +1234,8 @@ def train_expression(
                     prefix = series.values[:series.timestamps.searchsorted(cutoff, side="right")]
                     if origin == len(calendar):
                         prefix = fit_series.values
-                    elif factor_origins is not None:
-                        own, _, _, _ = factor_origins[origin](leaf.name)
+                    elif leaf_factor is not None:
+                        own, _, _, _ = leaf_factor[origin]
                         if own is not None:
                             prefix = own.values
                     for addition in candidate_policy.lag_candidates(prefix):
@@ -1151,32 +1279,34 @@ def train_expression(
         declared = (frozenset(input_policies[leaf.name].specifications()) if leaf.name in input_policies
                     else frozenset(specs) if catalog else None)
         marginal_specs[leaf.name] = specs
-        if configured:
-            fits, declared = _admit_operational_specs(
-                engine, fit_series, specs, declared, backtest, leaf.name, len(calendar), rejections,
-            )
-            specs = tuple(fits)
-            operational_fits.update({(leaf.name, spec): fit for spec, fit in fits.items()})
-        leaf_records, leaf_cache = _univariate_records(
-            engine,
-            series,
-            tuple(dict.fromkeys((*marginal_specs[leaf.name], *specs))) if catalog else specs,
-            backtest,
+        tasks.append(_MarginalTask(leaf.name, series, fit_series, specs, declared, configured, catalog, dict(
+            config=backtest,
             calendar=calendar,
             origins=leaf_origins,
             n_paths=policy.n_backtest_paths,
-            rejections=rejections,
-            name=leaf.name,
             validate_full_horizon=validate_full_horizon,
             allow_fallback=compare_specs is None and not catalog,
-            factor_origins=factor_origins,
+            factor_origins=leaf_factor,
             candidate_origins={spec: origin for spec, (origin, _, _) in additions.items()} or None,
-        )
-        records[leaf.name] = leaf_records
-        caches[leaf.name] = leaf_cache
+        )))
+        selection_context[leaf.name] = automatic, additions, end
+        event("marginal.input.planned", input=leaf.name, planned=len(tasks), total=len(forecast_leaves),
+              observations=len(series.values), first_date=series.timestamps[0], last_date=series.cutoff,
+              candidates=len(specs), screening_added=len(additions), origins=len(leaf_origins))
+
+    for task, result in zip(tasks, _run_marginals(engine, tasks), strict=True):
+        name, series, fit_series, _, _, configured, catalog, options = task
+        leaf_origins = options["origins"]
+        automatic, additions, end = selection_context[name]
+        specs, declared, fits, leaf_records, leaf_cache, rejected, _ = result
+        rejections.extend(rejected)
+        operational_fits.update({(name, spec): fit for spec, fit in fits.items()})
+        records[name] = leaf_records
+        caches[name] = leaf_cache
         if fixed_specs is not None:
-            preselected[leaf.name] = specs
-            candidate_priority[(leaf.name, _spec_id(specs[0]))] = 0.0
+            preselected[name] = specs
+            candidate_priority[(name, _spec_id(specs[0]))] = 0.0
+            event("marginal.input.selected", input=name, specifications=[repr(specs[0])], fixed=True)
             continue
         scored = [
             (spec, _aggregate_univariate(leaf_records[_spec_id(spec)]))
@@ -1208,7 +1338,7 @@ def train_expression(
                     paired_crps = _aggregate_univariate(paired)["crps"]
                     gain = reference - paired_crps
                     improves = len(paired) >= 3 and gain > 0
-                    comparisons[(leaf.name, spec)] = {
+                    comparisons[(name, spec)] = {
                         "reference": repr(base), "paired_origins": len(paired),
                         "reference_crps": reference, "candidate_crps": paired_crps,
                         "improves": improves,
@@ -1225,18 +1355,20 @@ def train_expression(
             if configured:
                 selected = tuple(spec for spec in specs if declared is None or spec in declared)[:1]
             elif (leaf_origins and factor_origins is None) or "empirical_level" not in engine.models.families:
-                raise ValidationError(f"nenhum candidato pré-selecionado para {leaf.name}")
+                raise ValidationError(f"nenhum candidato pré-selecionado para {name}")
             else:
                 selected = (operational_spec(engine, fit_series, EmpiricalLevelSpec()),)
-        preselected[leaf.name] = selected
+        preselected[name] = selected
+        event("marginal.input.selected", input=name, specifications=[repr(spec) for spec in selected])
         marginal_scale = _crps_scale(series.values[:end])
         for spec in selected:
             observed = leaf_records.get(_spec_id(spec))
-            candidate_priority[(leaf.name, _spec_id(spec))] = (
+            candidate_priority[(name, _spec_id(spec))] = (
                 _aggregate_univariate(observed)["crps"] / marginal_scale if observed else 0.0
             )
 
     reference = tuple(preselected[name][0] for name in names)
+    event("composition.started", inputs=len(names), max_combinations=policy.max_combinations)
     search_details = {}
     if compare_specs is not None:
         combinations = list(dict.fromkeys((reference, tuple(compare_specs[name] for name in names))))
@@ -1269,7 +1401,8 @@ def train_expression(
     backtest_rows = []
     specifications_by_id = {}
 
-    for combo in combinations:
+    for index, combo in enumerate(combinations, 1):
+        event("composition.combination.started", index=index, total=len(combinations), origins=len(origins))
         selected = dict(zip(names, combo))
         combination_id = content_id(
             "combination", {name: spec for name, spec in selected.items()}
@@ -1408,6 +1541,7 @@ def train_expression(
                 (row for row in rows if row["output"] == objective.output), objective,
             )
         combination_scores.append(score)
+        event("composition.combination.completed", completed=index, total=len(combinations), cells=len(rows))
 
     combination_scores.sort(key=lambda row: row["combination_id"])
     backtest_rows.sort(key=lambda row: (row["combination_id"], row["output"], row["origin"], row["horizon"], row["kind"]))

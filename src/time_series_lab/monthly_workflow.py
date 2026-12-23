@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from functools import reduce
 from operator import add
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import numpy as np
@@ -554,7 +555,15 @@ class MonthlyWorkflow:
             variables[name] = self.engine.variable(
                 name, pd.Series(source, dtype=float).sort_index(), mode="known", vintages=frame,
             )
-        return self._build_graph(hierarchy, variables)
+        outputs = self._build_graph(hierarchy, variables)
+        event("graph.validated", hierarchy_id=state["hierarchy_id"], root=hierarchy.root.output_name,
+              nodes=[{"id": node.node_id, "parent": node.parent_id, "kind": node.kind,
+                      "output": node.output_name, "formula": node.formula_id, "version": node.formula_version,
+                      "inputs": sorted(name for name, leaf in collect_leaves(
+                          {node.output_name: outputs[node.output_name]}).items()
+                          if leaf.mode != "constant") if node.kind == "leaf" else []}
+                     for node in hierarchy.nodes])
+        return outputs
 
     def _build_graph(self, hierarchy, variables):
         children = {node.node_id: [] for node in hierarchy.nodes}
@@ -589,6 +598,7 @@ class MonthlyWorkflow:
             raise ValidationError("as fórmulas devem usar as entradas declaradas e constantes")
         return outputs
 
+    @operation
     def run_monthly_backtest(
         self, workflow_id, *, policies=None, start=None, end=None, output=None,
         cumulative_window=(1, 6), fiscal_year_end_month=None, min_calibration=20,
@@ -1064,6 +1074,19 @@ class MonthlyWorkflow:
             candidates = candidate_policy or CandidatePolicy()
             policy = composition_policy or CompositionPolicy(coverage_range=None)
             _validate_selection_config(config, policy)
+            event("workflow.setup", n_cpus=self.engine.n_cpus, seed=seed, n_paths=n_paths, horizon=24,
+                  backtest=asdict(config), candidate_policy=asdict(candidates),
+                  composition_policy=asdict(policy), refit_policy=asdict(refit_policy or RefitPolicy()),
+                  publication_policy=asdict(publication_policy) if isinstance(publication_policy, PublicationPolicy) else None,
+                  input_policies={name: asdict(declaration) for name, declaration in (input_policies or {}).items()})
+            event("inputs.schema", columns=[
+                {"input": name, "mode": "forecast", "n": len(series.values),
+                 "start": series.timestamps[0], "end": series.cutoff, "frequency": series.frequency,
+                 "revision": series.revision} for name, series in zip(sources, registered, strict=True)
+            ] + [
+                {"input": name, "mode": "known", "n": len(values), "start": min(values), "end": max(values),
+                 "vintages": sum(v.input_name == name for v in vintages)} for name, values in past.items()
+            ])
             state = {
                 "workflow_id": workflow_id, "series": sources, "known": tuple(past),
                 "hierarchy_id": self._store_tree(workflow_id, hierarchy), "cutoff": cutoff,
@@ -1150,9 +1173,14 @@ class MonthlyWorkflow:
         training, factor_state = factor if factor is not None else (histories, None)
         if factor_state is not None:
             validate_factor_specs(CommonFactorPolicy(**factor_state["policy"]), {k: (v,) for k, v in planned.items()})
-        for name, series in training.items():
+        for index, (name, series) in enumerate(training.items(), 1):
+            started = perf_counter()
+            event("refit.input.started", input=name, index=index, total=len(training), specification=repr(planned[name]))
             fit = resolve_fit(self.engine, series, name, planned[name], state["seed"], cache, rejections,
                               declaration=declarations.get(name), factor=factor_state, fit_builder=fit_builder)
+            event("refit.input.completed", input=name, completed=index, total=len(training),
+                  duration_ms=round((perf_counter() - started) * 1000, 3),
+                  model_run_id=fit.model_run_id if fit else None, specification=repr(fit.spec) if fit else None)
             if fit is not None:
                 fits[name] = fit
         if len(fits) != len(histories):
@@ -1186,10 +1214,12 @@ class MonthlyWorkflow:
             raise ValidationError("as fórmulas carregadas diferem da seleção aprovada")
         fits = {}
         rejections = []
-        for name, sid in state["series"].items():
+        for index, (name, sid) in enumerate(state["series"].items(), 1):
             series = self.engine.get_series(sid)
             preferred = champion.selected_specs[name]
             spec = preferred if isinstance(preferred, ConfiguredSpec) else operational_spec(self.engine, series, preferred)
+            started = perf_counter()
+            event("refit.input.started", input=name, index=index, total=len(state["series"]), specification=repr(spec))
             reusable = () if previous is None else (
                 previous.selected_model_runs[name], champion.selected_model_runs[name],
             )
@@ -1224,6 +1254,9 @@ class MonthlyWorkflow:
             else:
                 if name not in fits:
                     fits[name] = self.engine._save_fit(candidate)
+            event("refit.input.completed", input=name, completed=index, total=len(state["series"]),
+                  duration_ms=round((perf_counter() - started) * 1000, 3),
+                  model_run_id=fits[name].model_run_id, specification=repr(fits[name].spec))
         models = {name: run.model_run_id for name, run in fits.items()}
         refit = CompositionRun(
             content_id("refit", (champion.composition_run_id, ids, models, rejections)), ids, models,
@@ -1396,9 +1429,10 @@ class MonthlyWorkflow:
             raise ValidationError("close_months exige um MonthlyData")
         return [self.close_month(workflow_id, **closing) for closing in data.iter_closings()]
 
+    @operation
     def sync_workflow(
         self, workflow_id: str, hierarchy: HierarchyVersion, data: "MonthlyData",
-        *, composition_policy: CompositionPolicy | None = None, **initial_options,
+        *, composition_policy: CompositionPolicy | None = None, source_label: str | None = None, **initial_options,
     ) -> list[dict]:
         """Create or resume a workflow and return receipts for new closes.
 
@@ -1409,7 +1443,14 @@ class MonthlyWorkflow:
 
         if not isinstance(data, MonthlyData):
             raise ValidationError("sync_workflow exige um MonthlyData")
+        if source_label is not None and not isinstance(source_label, str):
+            raise ValidationError("source_label deve ser texto")
+        if not isinstance(hierarchy, HierarchyVersion):
+            raise ValidationError("sync_workflow exige uma HierarchyVersion")
         initial = data.initial_inputs()
+        manifest = data.manifest()
+        event("sync.input", source_label=source_label, hierarchy_nodes=len(hierarchy.nodes),
+              n_cpus=self.engine.n_cpus, **manifest)
         with self.repository.transaction():
             state = self.repository._record("SELECT payload FROM workflows WHERE id=?", workflow_id)
             if state is None:
@@ -1422,6 +1463,9 @@ class MonthlyWorkflow:
                 cutoff = data.initial_cutoff
             else:
                 cutoff = state["cutoff"]
+                event("sync.resuming", cutoff=cutoff, hierarchy_id=state["hierarchy_id"],
+                      n_paths=state["n_paths"], refit_policy=state.get("refit_policy"),
+                      composition_policy=state["composition_policy"], backtest=state["backtest"])
                 if hierarchy != self.get_hierarchy(workflow_id):
                     raise RepositoryConflictError("árvore diferente da vigente. Use activate_hierarchy")
                 batch = self.get_reload(workflow_id, "__initial__")
@@ -1445,8 +1489,19 @@ class MonthlyWorkflow:
                         raise RepositoryConflictError("realizados já registrados foram alterados. Use reload_history")
                     self._check_sync_vintages(closing["vintages"], registered_vintages)
 
-        return [self.close_month(workflow_id, **closing)
-                for closing in data.iter_closings() if closing["month"] > cutoff]
+        pending = (closing for closing in data.iter_closings() if closing["month"] > cutoff)
+        last = manifest["last_month"]
+        total = max(0, 12 * (last.year - cutoff.year) + last.month - cutoff.month)
+        receipts = []
+        for index, closing in enumerate(pending, 1):
+            event("sync.month.started", index=index, total=total, month=closing["month"])
+            receipt = self.close_month(workflow_id, **closing)
+            receipts.append(receipt)
+            event("sync.month.completed", completed=index, total=total, month=closing["month"],
+                  status=receipt["publication"]["status"])
+        event("sync.completed", months=len(receipts),
+              published=sum(bool(receipt["publication"]["forecast_id"]) for receipt in receipts))
+        return receipts
 
     @staticmethod
     def _check_sync_vintages(vintages, registered):
@@ -1679,7 +1734,7 @@ class MonthlyWorkflow:
         with SQLiteRepository(":memory:") as scratch:
             reviewer = ForecastEngine(
                 repository=scratch, config=self.engine.config, models=self.engine.models,
-                detectors=self.engine.detectors,
+                detectors=self.engine.detectors, n_cpus=self.engine.n_cpus,
             )
             for series in histories.values():
                 scratch.add_series(series)

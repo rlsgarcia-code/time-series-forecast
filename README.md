@@ -12,6 +12,11 @@ e avalia a árvore com essa única composição. A busca de combinações altern
 fica fora do caso básico. Uma entrada compartilhada usa o mesmo modelo em
 todas as folhas que a referenciam.
 
+A execução padrão usa um processo. Para distribuir o backtest dos candidatos
+entre variáveis, passe `n_cpus=4` a `open_engine`. Para acompanhar o início,
+o avanço e a conclusão enquanto o job roda, configure o logger descrito no
+[guia de investigação](docs/investigacao_execucao.md#4-logging-e-custo).
+
 ### Instale no ambiente da aplicação
 
 Use Python 3.11, 3.12 ou 3.13. Instale com `pip` a revisão que inclui
@@ -50,8 +55,6 @@ def adaptar_csv(caminho, corte):
     return MonthlyData(realizados, initial_cutoff=corte)
 
 
-# Use no CSV os nomes de entrada que aparecem nas suas fórmulas.
-dados = adaptar_csv("realizados.csv", corte="2025-12-31")
 arvore = HierarchyVersion((
     HierarchyNode("raiz", None, "total", "total"),
     HierarchyNode("grupo", "raiz", "group", "grupo_a"),
@@ -63,18 +66,25 @@ formulas = {
     ("formula_b", "1"): lambda v: v["volume_b"] * v["taxa"],
 }
 
-# Caminhos da aplicação. A instalação do pacote pode estar em outro diretório.
-destino = Path("saida_lab")
-destino.mkdir(exist_ok=True)
-workflow_id = "minha-arvore"
-with open_engine(str(destino / "forecast.sqlite3")) as engine:
-    app = MonthlyWorkflow(engine, formulas=formulas)
-    recibos = app.sync_workflow(workflow_id, arvore, dados)
-    relatorio = app.run_monthly_backtest(workflow_id, include_graph=True)
-    relatorio.to_html(destino / "backtest.html")
+def main():
+    # Use no CSV os nomes de entrada que aparecem nas suas fórmulas.
+    dados = adaptar_csv("realizados.csv", corte="2025-12-31")
+    destino = Path("saida_lab")
+    destino.mkdir(exist_ok=True)
+    workflow_id = "minha-arvore"
+    # Passe n_cpus=4 para ativar o paralelismo por variável.
+    with open_engine(destino / "forecast.sqlite3") as engine:
+        app = MonthlyWorkflow(engine, formulas=formulas)
+        app.sync_workflow(workflow_id, arvore, dados, source_label="realizados.csv")
+        relatorio = app.run_monthly_backtest(workflow_id, include_graph=True)
+        relatorio.to_html(destino / "backtest.html")
 
-h1 = relatorio.by_horizon.query("kind == 'point' and horizon == 1")
-print(h1[["output", "n", "mae", "crps", "coverage"]].to_string(index=False))
+    h1 = relatorio.by_horizon.query("kind == 'point' and horizon == 1")
+    print(h1[["output", "n", "mae", "crps", "coverage"]].to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
 ```
 
 ```bash

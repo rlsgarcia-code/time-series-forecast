@@ -1,5 +1,6 @@
 """Context-local telemetry. Never include timing data in model or forecast identities."""
 from contextvars import ContextVar
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import wraps
 import logging
@@ -25,7 +26,14 @@ def event(code, *, level=logging.INFO, **fields):
 def operation(function):
     @wraps(function)
     def wrapped(self, workflow_id, *args, **kwargs):
+        parent = _current.get()
+        inherited = parent["context"] if parent else {}
         context = dict(execution_id=uuid4().hex, workflow_id=workflow_id, operation=function.__name__)
+        context["run_id"] = inherited.get("run_id", context["execution_id"])
+        if parent:
+            context["parent_execution_id"] = inherited["execution_id"]
+        if "replay_policy" in inherited:
+            context["replay_policy"] = inherited["replay_policy"]
         token = _current.set(dict(context=context, detail=self.trace_level, rows=[], start=perf_counter()))
         try:
             event("execution.started")
@@ -38,6 +46,19 @@ def operation(function):
         finally:
             _current.reset(token)
     return wrapped
+
+
+@contextmanager
+def execution_fields(**fields):
+    trace = _current.get()
+    if trace is None:
+        yield
+        return
+    token = _current.set({**trace, "context": {**trace["context"], **fields}})
+    try:
+        yield
+    finally:
+        _current.reset(token)
 
 
 def set_cutoff(cutoff):
@@ -81,7 +102,8 @@ def record_decision(receipt):
         event("publication.attempt", attempt=number, source=attempt["source"], status=attempt.get("status"))
         rejected = attempt.get("rejections", ()) if trace["detail"] == "full" else ()
         for item in rejected:
-            event("candidate.rejected", level=logging.DEBUG, input=item.get("input"), family=item.get("family"))
+            event("candidate.rejected", level=logging.DEBUG, input=item.get("input"), family=item.get("family"),
+                  candidate_id=item.get("candidate_id"), origin=item.get("origin"), reason=item.get("reason"))
         for item in attempt.get("violations", ()):
             event("constraint.violated", level=logging.WARNING, attempt=number,
                   **{k: item[k] for k in ("input", "output", "rule", "horizon") if k in item})

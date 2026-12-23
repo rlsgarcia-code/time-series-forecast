@@ -1,3 +1,6 @@
+import logging
+from os import getpid
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -301,3 +304,60 @@ def test_sync_workflow_creates_and_resumes_in_the_same_database(tmp_path):
         changed_tree = HierarchyVersion((HierarchyNode("root", None, "leaf", "other", "formula", "1"),))
         with pytest.raises(RepositoryConflictError, match="activate_hierarchy"):
             app.sync_workflow("demo", changed_tree, updated)
+
+
+def test_parallel_marginals_match_sequential_replay_and_report_progress(caplog):
+    months, realized, vintages = example()
+    data = MonthlyData(realized, initial_cutoff=months[37], known=("schedule",), vintages=vintages)
+    tree = HierarchyVersion((HierarchyNode("root", None, "leaf", "y", "formula", "1"),))
+    formulas = {("formula", "1"): lambda v: v["volume"] * v["schedule"] + v["offset"]}
+    inputs = {n: InputCandidatePolicy((EmpiricalLevelSpec(),)) for n in ("volume", "offset")}
+    policy = ReplayPolicy(
+        backtest=BacktestConfig(30, horizon=24),
+        composition_policy=CompositionPolicy(1, 1, n_backtest_paths=100, coverage_range=None),
+        input_policies=inputs,
+    )
+    options = dict(formulas=formulas, policies={"top1": policy}, n_paths=100)
+    serial = run_monthly_backtest(data, tree, **options)
+
+    caplog.set_level(logging.INFO, logger="time_series_lab.execution")
+    with open_engine(":memory:", n_cpus=2) as engine:
+        app = MonthlyWorkflow(engine, formulas=formulas)
+        receipts = app.sync_workflow(
+            "monthly", tree, data, source_label="snapshot de teste", backtest=policy.backtest,
+            composition_policy=policy.composition_policy, input_policies=inputs, n_paths=100,
+        )
+        assert len(receipts) == 2
+        assert app.get_latest_forecast("monthly").forecast_id == serial.publications.forecast_id.iloc[-1]
+        sync_events = [record.lab for record in caplog.records]
+        caplog.clear()
+        parallel = app.run_monthly_backtest("monthly", policies={"top1": policy})
+
+    pd.testing.assert_frame_equal(serial.cells, parallel.cells)
+    pd.testing.assert_frame_equal(serial.by_horizon, parallel.by_horizon)
+    assert serial.publications.forecast_id.tolist() == parallel.publications.forecast_id.tolist()
+    manifest = next(row for row in sync_events if row["event"] == "sync.input")
+    assert manifest["source_label"] == "snapshot de teste"
+    assert manifest["columns"][-1]["observations"] == 37
+    assert manifest["vintages"] == len(vintages)
+    assert [row["completed"] for row in sync_events if row["event"] == "sync.month.completed"] == [1, 2]
+
+    events = [record.lab for record in caplog.records]
+    assert len({row["run_id"] for row in events}) == 1
+    graph = next(row for row in events if row["event"] == "graph.validated")
+    assert graph["nodes"][0]["inputs"] == ["offset", "schedule", "volume"]
+    marginal = next(row for row in events if row["event"] == "marginal.started")
+    assert (marginal["workers"], marginal["execution_mode"], marginal["replay_policy"]) == (2, "processes", "top1")
+    completed = [row for row in events if row["event"] == "marginal.input.completed"]
+    assert {row["input"] for row in completed} == {"volume", "offset"}
+    assert [row["completed"] for row in completed] == [1, 2]
+    assert all(row["worker_pid"] != getpid() for row in completed)
+    assert [row["completed"] for row in events if row["event"] == "replay.batch.completed"] == [1, 2, 3]
+    assert any(row["event"] == "replay.scoring.completed" for row in events)
+
+
+@pytest.mark.parametrize("n_cpus", [0, -1, 2.5, True])
+def test_n_cpus_requires_a_positive_integer(n_cpus):
+    with pytest.raises(ValidationError, match="n_cpus"):
+        with open_engine(":memory:", n_cpus=n_cpus):
+            pytest.fail("invalid n_cpus accepted")
