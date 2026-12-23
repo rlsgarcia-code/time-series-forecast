@@ -487,7 +487,7 @@ def test_migration_seeds_only_current_snapshot_and_keeps_original_closing(workfl
         """)
     with open_engine(path) as engine:
         app = MonthlyWorkflow(engine, formulas=FORMULAS)
-        assert engine.repository._sql("PRAGMA user_version").fetchone()[0] == 5
+        assert engine.repository._sql("PRAGMA user_version").fetchone()[0] == 7
         assert engine.repository._sql("PRAGMA foreign_key_check").fetchall() == []
         baseline = app.get_reload("budget", "__migration__")
         assert app.analyze_month("budget", output="y", base_date=dates[56], period=dates[57])["error"] is not None

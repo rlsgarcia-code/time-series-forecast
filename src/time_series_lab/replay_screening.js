@@ -192,7 +192,7 @@ function createScreeningPanel(selections) {
   [input, source, transform].forEach(select => select.addEventListener('change', draw));
   new ResizeObserver(charts).observe(acf);
   document.addEventListener('replay:zoom', charts);
-  return (next, series) => {
+  const update = (next, series) => {
     snapshot = next;
     const data = snapshot?.screening;
     scope = series?.label === 'Entrada' ? (data?.inputs?.[series.name] ? [series.name] : []) :
@@ -200,4 +200,6 @@ function createScreeningPanel(selections) {
     button.hidden = !scope.length;
     draw();
   };
+  update.setSelections = next => { selections = next; };
+  return update;
 }

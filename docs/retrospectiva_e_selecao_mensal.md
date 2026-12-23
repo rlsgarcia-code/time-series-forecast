@@ -1,4 +1,4 @@
-# Avaliação histórica da emissão e plano de seleção mensal
+# Avaliação histórica da emissão e seleção mensal
 
 ## Explorar a emissão que já foi salva
 
@@ -20,7 +20,13 @@ trajetórias, os ajustes e as métricas da seleção. Se houver mais de uma emis
 no mesmo mês, `base_date` escolhe a última. Use `forecast_id` para abrir uma
 edição específica, ou omita ambos para abrir a previsão vigente.
 
-## Visão 1 — Especificações fixas, ajustes por corte
+## Visão 1 — Abrir os cortes já calculados na seleção
+
+O `sync_workflow` com a configuração padrão arquiva os caminhos da
+combinação vencedora no SQLite. Para uma política personalizada, passe
+`CompositionPolicy(..., store_backtest_paths=True)` ao criar o workflow.
+O arquivo guarda as trajetórias conjuntas de cada origem, os realizados
+usados na pontuação e as substituições ocorridas nos ajustes daquele corte.
 
 ```python
 with open_engine("forecast.sqlite3") as engine:
@@ -28,94 +34,131 @@ with open_engine("forecast.sqlite3") as engine:
     relatorio = app.evaluate_selected_models(
         workflow_id,
         base_date="2026-11-30",
-        start="2025-01-31",
+        historical="archived",
         calendar_window=("2026-06", "2026-11"),
-        n_paths=1000,
     )
     relatorio.to_html("retrospectiva-novembro.html")
     print(relatorio.summary[["output", "mae_cumulative", "mape_cumulative_pct", "n_cumulative"]])
 ```
 
-- O slider abre em novembro. Aquele ponto usa a emissão original, com seu
-  próprio número de trajetórias. `n_paths` controla as simulações históricas.
-- Em um corte antigo o motor ajusta os modelos **efetivamente usados** na
-  emissão, inclusive se a publicação usou um substituto. A seleção arquivada
-  continua disponível para inspeção. O relatório pode ser aberto novamente
-  pelo arquivo HTML, que é autossuficiente.
-- A retrospectiva usa o prefixo do histórico inicial arquivado. O lote
-  inicial não contém a data original de divulgação de cada realizado antigo.
-  Depois do lote inicial, revisões entram conforme a disponibilidade no
-  diário. Entradas conhecidas usam o calendário disponível no corte. Uma
-  lacuna nesse calendário limita a previsão ao trecho consecutivo disponível.
-- A dependência é estimada com surpresas de H1 já observadas até cada corte.
-  A cópula pode precisar de cortes anteriores a `start` para acumular essa
-  evidência. Se a emissão usa fator comum, o ajuste reestima o fator e suas
-  sensibilidades no prefixo com as escolhas do fator congeladas. Cortes
-  em que a especificação fixa fica inelegível aparecem com o motivo.
+- O slider abre em novembro com a previsão emitida. As posições anteriores
+  usam as trajetórias da seleção, sem novo ajuste nem simulação. Passe
+  `start` e `end` para filtrar as origens salvas.
 - Em **Acumulado**, escolha uma janela de calendário. Para jun–nov/26 inteiro,
-  o último corte elegível é mai/26. O painel de barras compara projeção,
-  realizado e erro por corte. Mostra MAE, MAPE e contagens com a janela completa.
-  O MAPE exclui acumulados realizados iguais a zero. A faixa da janela é
-  calculada sobre os acumulados de cada trajetória.
-- A ficha mostra a formulação e os parâmetros do ajuste. A retrospectiva
-  desativa as prévias de concorrentes e os sliders de parâmetros para
-  evitar novos ajustes e simulações só para montar o HTML.
+  o último corte elegível é mai/26. As faixas vêm da soma por trajetória.
+  Cada origem mantém os horizontes observados na seleção, a quantidade de
+  caminhos de `n_backtest_paths` e os realizados que foram usados nela.
+  Origens sem cobertura da janela ficam sem erro para aquele intervalo.
+- O painel das origens arquivadas mostra a previsão, a faixa e os realizados.
+  Os parâmetros estimados de cada origem não fazem parte desse arquivo.
+  A ficha de ajuste da emissão original permanece disponível.
+- Emissões antigas ou cujas especificações e revisões diferem do arquivo
+  podem exigir reconstrução. `historical="archived"` exige trajetórias
+  compatíveis. `historical="refit"` ajusta só as especificações efetivamente
+  emitidas, prefixo a prefixo, e usa `n_paths` para simular. O modo padrão
+  `"auto"` usa o arquivo quando existe um intervalo histórico solicitado
+  e trajetórias compatíveis. Sem intervalo, abre apenas a emissão salva.
 
-O resultado é retrospectivo. Os parâmetros de cada corte usam somente o
-prefixo correspondente, mas as especificações foram escolhidas na data da
-emissão. Para medir um holdout independente, congele as especificações
-antes do início do período avaliado.
+As especificações da primeira visão vêm da emissão de referência. Para um
+holdout independente, congele as especificações antes do início do período
+de avaliação. Para medir o desempenho de escolher novamente em cada mês,
+use a Visão 2.
 
-## Visão 2 — Plano para seleção antes de cada emissão mensal
+O texto abaixo do slider identifica a visão e a data-base. Em **Backtest →
+Visão**, você pode alternar entre **Modelos da data-base** e **Seleção mês a
+mês**. Ao gerar o HTML da data-base, o Lab inclui a análise mensal mais recente
+salva no mesmo workflow, quando existir. Passe `monthly_analysis_id` para
+escolher uma versão específica. Se ainda não houver análise mensal salva, o
+seletor mostra a opção indisponível. A troca lê os dados já incluídos no HTML.
 
-Adicionar um segundo método que receba um intervalo explícito de cortes e,
-opcionalmente, uma janela-alvo. Um caso de aceitação é selecionar de jan a
-dez/2025 e comparar todas as emissões para jan–dez/2026 no mesmo explorador.
-O parâmetro `evaluation_end` limita os realizados usados no cálculo dos
-erros. A janela-alvo pode ser alterada no HTML.
+## Visão 2 — Seleção antes de cada emissão mensal
 
-Interface proposta para essa etapa:
+Use o mesmo workflow e o mesmo SQLite. Cada corte recomeça a seleção com
+seu próprio histórico e emite H1–H24 com os vencedores daquele mês.
+O Lab parte das políticas iniciais do workflow. A chamada aceita substituições
+de `backtest`, `candidate_policy`, `composition_policy`, `input_policies` e `n_paths`.
+Escolha a janela-alvo e até que mês consultar os realizados.
 
 ```python
-analise = app.run_monthly_reselection(
-    workflow_id,
-    start="2025-01-31",
-    end="2025-12-31",
-    evaluation_end="2026-12-31",
-    calendar_window=("2026-01", "2026-12"),
-)
-analise.to_html("selecao-mensal-2025.html")
+with open_engine("forecast.sqlite3", n_cpus=4) as engine:
+    app = MonthlyWorkflow(engine, formulas=formulas)
+    analise = app.run_monthly_reselection(
+        workflow_id,
+        start="2025-01-31",
+        end="2025-12-31",
+        evaluation_end="2026-12-31",
+        calendar_window=("2026-01", "2026-12"),
+    )
+    analise.to_html("selecao-mensal-2025.html")
+    print(analise.analysis_id, analise.computed_cuts, analise.reused_cuts)
+    print(analise.summary[["output", "n_cumulative", "mae_cumulative", "mape_cumulative_pct"]])
 ```
 
-1. **Selecionar e emitir na ordem do corte.** Em cada competência, obter
-   o prefixo, a versão das entradas conhecidas e a hierarquia disponível no
-   corte. Rodar o catálogo por entrada, escolher segundo a política declarada
-   e emitir a distribuição conjunta. A emissão registra qual especificação
-   venceu naquele corte. O modo novo precisa selecionar antes de emitir.
-   O `review_every=1` do replay atual revisa depois da emissão.
-2. **Salvar por corte.** Usar uma área de análise no SQLite, com ID de
-   execução, estado por competência, IDs da seleção e emissão, trajetórias
-   suficientes para trocar a janela, resumo de falhas e linhagem. Confirmar
-   cada corte de forma atômica. Uma execução interrompida retoma dos cortes
-   faltantes. Uma revisão cria uma nova análise com vínculo para a anterior.
-3. **Chave de reaproveitamento.** Calcular uma identidade para cada corte com
-   o conteúdo do prefixo e dos vintages disponíveis, fórmulas versionadas,
-   hierarquia, opções de seleção e emissão, semente, versões do Lab e dos
-   adaptadores. O número de workers e o período escolhido no painel podem
-   variar usando o mesmo resultado. Se a política futura depender do estado
-   anterior, incluir também a identidade do estado que entrou naquele corte.
-4. **Invalidar somente o necessário.** Uma revisão em dado de treino ou
-   vintage invalida cortes cujo conjunto de informação mudou. Um realizado
-   novo ou revisado que afete só a avaliação recalcula métricas e HTML
-   a partir das trajetórias salvas. Um novo corte acrescenta uma emissão.
-   Mudanças nas políticas, árvore, fórmulas ou versões também podem exigir
-   novo ajuste. Abrir ou exportar uma análise existente deve apenas ler.
-5. **Validar causalidade e cache.** Testar que mudanças pós-corte preservam
-   a previsão daquele corte. Conferir que a mesma solicitação em uma nova
-   sessão do processo faz zero ajustes, que uma revisão invalida os cortes
-   corretos e que o run pode ser retomado. Comparar a média e a faixa da
-   janela por corte com o cálculo direto sobre as trajetórias. Medir tempo
-   do primeiro run e da reabertura separadamente.
+A emissão de jan/2025 contribui com H12–H23 e a de dez/2025 com H1–H12.
+No grafo, selecione o total ou outro nó e abra **Acumulado → Comparar
+acumulado por corte**. A faixa de cada corte vem da soma por trajetória.
+As métricas usam as janelas com os 12 realizados. A tabela `analise.events`
+registra o ID do resultado por corte, os modelos selecionados e os efetivamente
+usados na emissão, o ID da emissão e possíveis falhas de publicação.
 
-A Visão 2 é um plano. A API atual `run_monthly_backtest` continua executando
-um replay isolado com o comportamento já documentado.
+### Disponibilidade e revisões
+
+| Modo | Dados que entram no ajuste |
+| --- | --- |
+| `history_mode="as_of"` (padrão) | Usa o prefixo do lote inicial e aplica os demais lotes quando já estavam disponíveis no corte. O lote inicial fornece os valores históricos sem a data original de divulgação de cada realizado. |
+| `history_mode="revised"` | Usa a versão mais recente de cada realizado até o corte. Uma correção tardia pode alterar a reconstrução. O HTML identifica essa análise como feita sobre a base revisada. |
+
+A hierarquia e as versões das entradas conhecidas respeitam a disponibilidade
+em ambos os modos. O calendário precisa cobrir os 24 meses da emissão e as
+origens da seleção precisam de vintages. Quando falta um vintage exigido,
+o corte registra a lacuna de emissão e a análise segue para o mês seguinte. Para as métricas finais, os dois modos
+comparam as previsões com os realizados mais recentes dos meses até
+`evaluation_end`. O diário do workflow precisa ter esses realizados registrados.
+
+### Reaproveitar resultados no SQLite
+
+- Cada corte tem uma chave baseada no prefixo, vintages relevantes, hierarquia,
+  expressões versionadas, políticas, configuração de simulação e versões do
+  motor e dos adaptadores. O corte bem-sucedido guarda os caminhos de entrada e
+  saída, IDs, modelos e evidências para renderizar o grafo. O corte com lacuna
+  guarda o motivo. Cada resultado é confirmado antes de passar ao próximo corte.
+- Repetir a solicitação ou retomar depois de uma interrupção reaproveita os
+  cortes já confirmados. Um novo realizado que afeta só a pontuação altera as
+  métricas e cria outra versão da análise, sem reajuste. No modo revisado, corrigir
+  um mês de treino refaz os cortes cujo prefixo inclui esse mês.
+- A versão anterior continua acessível pelo seu ID. O relatório devolve
+  `parent_analysis_id`, `computed_cuts` e `reused_cuts`. A troca da janela
+  de comparação ou do número de workers reaproveita os mesmos cortes.
+- A seleção mensal grava na área de análise do SQLite. O diário e a previsão
+  vigente do workflow continuam disponíveis para uso operacional.
+
+Para reabrir uma versão e mudar a janela com as trajetórias salvas:
+
+```python
+with open_engine("forecast.sqlite3") as engine:
+    app = MonthlyWorkflow(engine, formulas={})
+    salvo = app.get_monthly_reselection(
+        workflow_id, analise.analysis_id, calendar_window=("2026-03", "2026-12"),
+    )
+    salvo.to_html("selecao-mensal-2025.html")
+```
+
+A chamada pelo ID abre a mesma versão dos realizados usada na análise.
+Para pontuar com dados corrigidos, execute novamente `run_monthly_reselection`.
+`run_monthly_backtest` continua disponível para o replay das políticas do workflow.
+
+### O que o indicador de atualização mostra
+
+A **Seleção mês a mês** faz uma busca nova e um ajuste completo antes de cada
+emissão. Para comparar **reestimação mensal** e **reestimação a cada três meses**
+com a especificação vigente, use `run_monthly_backtest(..., include_graph=True)`
+com duas `ReplayPolicy` que declarem as respectivas `RefitPolicy`. O texto
+abaixo do slider mostra a cadência e a ação registrada no corte. O menu
+**Backtest** mostra os gatilhos declarados e a política de revisão.
+
+No replay operacional, o realizado novo atualiza o estado do modelo. O
+calendário e, quando habilitados, um desvio persistente no z ou uma revisão
+relevante dos dados podem disparar a reestimação de parâmetros. O motor pode
+reestimar quando a atualização do estado se mostra inviável. Uma surpresa
+isolada sinaliza investigação. A busca por outra especificação segue a
+política de revisão de modelos.

@@ -54,7 +54,7 @@ function cumulativeReplayRows(graphs, groupIndex, series, start, end, forecastOn
   });
 }
 
-function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors, {referenceCutoff, calendarWindow}) {
+function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors, {forecastOnly, calendarWindow}) {
   const first = document.getElementById('aggregate-start');
   if (!first) return () => {};
   const last = document.getElementById('aggregate-end');
@@ -67,12 +67,14 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors,
   const horizon = document.getElementById('mae-horizon');
   const view = document.getElementById('model-view');
   let snapshot, policy, target;
+  let windowEdited = false;
   const period = replayPeriod, month = replayMonth;
   const label = depth => 'Nível ' + (depth + 1);
   const total = replaySum;
-  const pointIndex = new Map(groups.map(group => [
+  const indexGroups = list => new Map(list.map(group => [
     JSON.stringify([group.policy, group.label, group.name]), indexReplayPoints(group.rows),
   ]));
+  let pointIndex = indexGroups(groups);
   const emptyIndex = new Map();
   const points = ({label, name}) => pointIndex.get(JSON.stringify([policy, label, name])) || emptyIndex;
   const displayMean = value => {
@@ -94,7 +96,7 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors,
       aggregateRange.textContent = 'Escolha um intervalo válido.';
       return;
     }
-    if (referenceCutoff && period(snapshot.cutoff) >= start) {
+    if (forecastOnly && period(snapshot.cutoff) >= start) {
       aggregateRange.textContent = 'Escolha um corte anterior ao início da janela para avaliar a projeção completa.';
       return;
     }
@@ -175,7 +177,7 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors,
     }
     const cuts = graphs.filter(graph => graph.policy === policy);
     const rows = cumulativeReplayRows(cuts, points(target), target, period(first.value), period(last.value),
-      Boolean(referenceCutoff));
+      forecastOnly);
     context.textContent = [policy, target.name,
       shortMonth(first.value) + ' a ' + shortMonth(last.value)].join(' · ');
     const scored = rows.filter(row => row.error !== null);
@@ -298,18 +300,22 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors,
         if (node.kind !== 'forecast' && node.depth === undefined) continue;
         const series = {label: node.kind === 'forecast' ? 'Entrada' : 'Saída', name: node.series};
         const [score] = cumulativeReplayRows([snapshot], points(series), series, period(first.value),
-          period(last.value), Boolean(referenceCutoff));
+          period(last.value), forecastOnly);
         errors.set(node.id, {error: score.error, period: shortMonth(first.value) + ' a ' + shortMonth(last.value)});
       }
     }
     updateGraphErrors(errors);
   }
-  first.addEventListener('input', refreshAccumulated);
-  last.addEventListener('input', refreshAccumulated);
+  const editWindow = () => {
+    windowEdited = true;
+    refreshAccumulated();
+  };
+  first.addEventListener('input', editWindow);
+  last.addEventListener('input', editWindow);
   horizon.replaceChildren(...Array.from({length: 24}, (_, i) => new Option('H' + (i + 1), i + 1)));
   horizon.addEventListener('change', mae);
   view.addEventListener('change', mae);
-  return (nextSnapshot, nextPolicy, nextTarget) => {
+  const update = (nextSnapshot, nextPolicy, nextTarget) => {
     if (!nextSnapshot) return;
     snapshot = nextSnapshot;
     policy = nextPolicy;
@@ -324,4 +330,16 @@ function createReplayMetrics(groups, selections, fmt, graphs, updateGraphErrors,
     refreshAccumulated();
     mae();
   };
+  update.setView = (nextGroups, nextSelections, nextGraphs, nextForecastOnly, nextCalendarWindow) => {
+    groups = nextGroups;
+    selections = nextSelections;
+    graphs = nextGraphs;
+    forecastOnly = nextForecastOnly;
+    if (!windowEdited && !calendarWindow) {
+      first.value = nextCalendarWindow?.[0] || '';
+      last.value = nextCalendarWindow?.[1] || '';
+    }
+    pointIndex = indexGroups(groups);
+  };
+  return update;
 }

@@ -53,7 +53,7 @@ class _Trial:
         self.prefix_cache = {}
 
     def evaluate(self, *, scores, specs, rows, reference, factor, records, training, fits,
-                 rejections, details, combinations):
+                 rejections, details, combinations, saved_paths):
         variant = factor["variant"]
         self.evaluations += combinations
         self.seen.add(content_id("variant", variant))
@@ -102,6 +102,7 @@ class _Trial:
                 violations = ({"reason": str(exc)},)
             self.results.append({
                 "run": run, "fits": models, "score": score, "reference": key == reference_id,
+                "backtest_paths": saved_paths.get(key, {}),
                 "audit": {"joint_id": joint_id, "combination_id": key, "variant": variant,
                           "pairs_id": content_id("pairs", pairs), "n_pairs": len(pairs),
                           "central": score["central_objective"], "crps": score["aggregate_normalized_crps"],
@@ -293,7 +294,18 @@ def train_joint(engine, outputs, backtest, policy, candidates, declarations, inc
     )), scores=scores, search_diagnostics=diagnostics, backtest_rows=rows)
     for model in winner["fits"].values():
         engine._save_fit(model)
-    if hasattr(engine.repository, "save_composition_run"):
+    if policy.store_backtest_paths and hasattr(engine.repository, "save_selection_backtest_paths"):
+        from ._sqlite_codec import unpack
+        from .composition import _spec_id
+
+        paths_archive = {
+            "specifications": {name: _spec_id(spec) for name, spec in run.selected_specs.items()},
+            "origins": unpack(winner["backtest_paths"]) if winner["backtest_paths"] else {},
+        }
+        with engine.repository.transaction():
+            engine.repository.save_composition_run(run)
+            engine.repository.save_selection_backtest_paths(run.composition_run_id, paths_archive)
+    elif hasattr(engine.repository, "save_composition_run"):
         engine.repository.save_composition_run(run)
     return run
 

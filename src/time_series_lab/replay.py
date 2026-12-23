@@ -73,6 +73,14 @@ class ReplayReport:
     graph_points: pd.DataFrame | None = None
     reference_cutoff: pd.Timestamp | None = None
     calendar_window: tuple[str, str] | None = None
+    analysis_id: str | None = None
+    parent_analysis_id: str | None = None
+    reused_cuts: int = 0
+    computed_cuts: int = 0
+    history_mode: str | None = None
+    historical_source: str | None = None
+    monthly_view: "ReplayReport | None" = None
+    policy_updates: Mapping[str, dict] | None = None
 
     def to_html(self, path=None):
         """Export the offline explorer of forecast origins for inputs and outputs."""
@@ -447,16 +455,16 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
 
 
 def _graph_cut(engine, tree, graph, history, forecast, event, observations, actuals, selections,
-               significance_level, *, model_previews=True, screening=True, selection=None):
+               significance_level, *, model_previews=True, screening=True, selection=None, inspection=True):
     from .replay_graph import (
         graph_snapshot, history_and_windows, screening_snapshot, selection_metrics, series_accumulations,
     )
     from .replay_inspection import inspect_models
 
     cutoff, selection_id = event["cutoff"], event["selection_run_id"]
-    if selection is None:
+    if selection is None and selection_id is not None:
         selection = engine.get_composition_run(selection_id)
-    if selection_id not in selections:
+    if selection is not None and selection_id not in selections:
         selections[selection_id] = selection_metrics(selection)
     root = tree.root.output_name
     observed = {name: values[cutoff] for name, values in history.items() if cutoff in values}
@@ -465,8 +473,10 @@ def _graph_cut(engine, tree, graph, history, forecast, event, observations, actu
             "aggregate": history_and_windows(graph[root], history, forecast, root),
             "accumulations": series_accumulations(graph, history, forecast, root),
             "inspection": inspect_models(engine, tree, graph, history, forecast, selection, event, observations,
-                                         actuals, model_previews=model_previews),
+                                         actuals, model_previews=model_previews) if inspection else {},
             "failure": event.get("failure"), "violations": event.get("violations", ()),
+            "update": {"kind": event.get("kind"), "refit": event.get("refit", {}),
+                       "signals": [row for row in event.get("monitoring", ()) if row["signals"]]},
             **graph_snapshot(tree, graph, observed)}
 
 
@@ -721,4 +731,11 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
         factor_performance=performance, factor_contributions=contribution_rows(publications, levels),
         economic_comparison=economics, graphs=tuple(graphs or ()), graph_selections=graph_selections,
         graph_points=graph_points,
+        policy_updates={name: {
+            "refit_policy": asdict(policy.refit_policy or RefitPolicy(**(
+                batches[0].get("initial_config", state).get("refit_policy") or {}
+            ))),
+            "review_every": policy.review_every, "review_on_signal": policy.review_on_signal,
+            "approve_if_qualified": policy.approve_if_qualified,
+        } for name, policy in policies.items()},
     )

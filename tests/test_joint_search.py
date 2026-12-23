@@ -60,7 +60,7 @@ def start(engine, config, raw, contract=CONTRACT):
 
 def test_joint_enumeration_and_operational_refit(tmp_path):
     raw = data()
-    config = policy()
+    config = replace(policy(), store_backtest_paths=True)
     assert CompositionPolicy(**asdict(config)) == config
     db = tmp_path / "joint.db"
     with open_engine(db) as engine:
@@ -89,6 +89,11 @@ def test_joint_enumeration_and_operational_refit(tmp_path):
                     + winner["central"]["cumulative"]["mae"]/(3*scale) + winner["crps"])/3
         assert winner["loss"] == pytest.approx(expected + winner["penalty"])
         assert len(app.get_backtest_rows("demo", output="total")) == 78
+        archive = engine.repository.get_selection_backtest_paths(run.composition_run_id)
+        assert len(archive["origins"]) == 12
+        for origin in archive["origins"].values():
+            paths = origin["output_paths"]
+            np.testing.assert_array_equal(paths["total"], paths["left"] + paths["right"])
         assert app.get_model_config("demo")["factor_variant"] == diag["selected"]
         assert app.get_backtest_metrics("demo", output="total")["metrics"] is not None
         np.testing.assert_array_equal(forecast.paths["total"], forecast.paths["left"] + forecast.paths["right"])

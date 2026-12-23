@@ -230,8 +230,11 @@ class CompositionPolicy:
     max_dependency_errors: int | None = None
     common_factor: CommonFactorPolicy | None = None
     joint_search: JointSearchPolicy | None = None
+    store_backtest_paths: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.store_backtest_paths) is not bool:
+            raise ValidationError("store_backtest_paths deve ser booleano")
         if isinstance(self.common_factor, Mapping):
             object.__setattr__(self, "common_factor", CommonFactorPolicy(**self.common_factor))
         if self.common_factor is not None and not isinstance(self.common_factor, CommonFactorPolicy):
@@ -656,6 +659,10 @@ def _series_values(source: Any, targets: pd.DatetimeIndex, *, name: str) -> Floa
     return result
 
 
+class _UnavailableVintage(ValidationError):
+    """A historical origin lacks part of its known calendar."""
+
+
 def _vintage_values(
     leaf: ForecastVariable,
     targets: pd.DatetimeIndex,
@@ -669,7 +676,7 @@ def _vintage_values(
     selected = latest.reindex(targets)
     if selected.isna().any():
         missing = [str(item) for item in selected.index[selected.isna()][:3]]
-        raise ValidationError(
+        raise _UnavailableVintage(
             f"{leaf.name}: vintage indisponível no cutoff {as_of}; alvos {missing}"
         )
     return selected.to_numpy(dtype=float)
@@ -1372,7 +1379,7 @@ def train_expression(
             if configured:
                 selected = tuple(spec for spec in specs if declared is None or spec in declared)[:1]
             elif (leaf_origins and factor_origins is None) or "empirical_level" not in engine.models.families:
-                raise ValidationError(f"nenhum candidato pré-selecionado para {name}")
+                raise IneligibleModelError(f"nenhum candidato pré-selecionado para {name}")
             else:
                 selected = (operational_spec(engine, fit_series, EmpiricalLevelSpec()),)
         preselected[name] = selected
@@ -1420,6 +1427,10 @@ def train_expression(
     combination_scores: list[dict[str, Any]] = []
     backtest_rows = []
     specifications_by_id = {}
+    saved_paths = {}
+    fallback_by_origin = {(name, candidate, row["origin"]): row["effective_family"]
+                          for name, candidates in records.items() for candidate, samples in candidates.items()
+                          for row in samples if row["used_fallback"]} if policy.store_backtest_paths else {}
 
     for index, combo in enumerate(combinations, 1):
         event("composition.combination.started", index=index, total=len(combinations), origins=len(origins))
@@ -1429,6 +1440,7 @@ def train_expression(
         )
         specifications_by_id[combination_id] = selected
         rows: list[dict[str, Any]] = []
+        origin_paths = {}
         for origin in origins:
             cutoff = calendar[origin - 1]
             targets = calendar[origin : origin + backtest.horizon]
@@ -1475,6 +1487,19 @@ def train_expression(
             predicted = evaluate_outputs(eligible_outputs, leaf_paths)
             actual_leaf = _actual_leaf_values(used_leaves, histories, targets)
             actual_outputs = evaluate_outputs(eligible_outputs, actual_leaf)
+            if policy.store_backtest_paths:
+                substitutions = {name: family for name in raw_paths
+                                 if (family := fallback_by_origin.get((name, _spec_id(selected[name]), origin)))}
+                origin_paths[cutoff] = {
+                    "targets": targets,
+                    "input_paths": {leaf.name: leaf_paths[leaf.expression_id] for leaf in used_leaves.values()
+                                    if leaf.mode != "constant"},
+                    "output_paths": predicted,
+                    "actual_inputs": {leaf.name: actual_leaf[leaf.expression_id][0] for leaf in used_leaves.values()
+                                      if leaf.mode != "constant"},
+                    "actual_outputs": {name: values[0] for name, values in actual_outputs.items()},
+                    "fallback_inputs": substitutions,
+                }
             alpha = 1 - policy.confidence
             for output_name, paths in predicted.items():
                 actual = actual_outputs[output_name][0]
@@ -1561,6 +1586,13 @@ def train_expression(
                 (row for row in rows if row["output"] == objective.output), objective,
             )
         combination_scores.append(score)
+        if policy.store_backtest_paths:
+            if len(combinations) == 1 and _trial is None:
+                saved_paths[combination_id] = origin_paths
+            else:
+                from ._sqlite_codec import pack
+
+                saved_paths[combination_id] = pack(origin_paths)
         event("composition.combination.completed", completed=index, total=len(combinations), cells=len(rows))
 
     combination_scores.sort(key=lambda row: row["combination_id"])
@@ -1611,9 +1643,10 @@ def train_expression(
             reference=dict(zip(names, reference, strict=True)), factor=factor_state,
             records=records, training=training, fits=operational_fits, rejections=rejections,
             details={**search_diagnostics, **search_details}, combinations=len(combinations),
+            saved_paths=saved_paths,
         )
     if not eligible_scores and combination_scores and objective is None:
-        raise ValidationError("nenhuma combinação passou o guardrail de cobertura")
+        raise IneligibleModelError("nenhuma combinação passou o guardrail de cobertura")
     if not eligible_scores and compare_specs is not None:
         raise IneligibleModelError("comparação operacional sem origens observadas em comum")
     if not eligible_scores and (promote_as or fixed_specs is not None or (incumbent is not None and objective is None)):
@@ -1728,7 +1761,21 @@ def train_expression(
         search_diagnostics=search_diagnostics,
         backtest_rows=tuple(backtest_rows), common_factor=factor_state,
     )
-    if hasattr(engine.repository, "save_composition_run"):
+    if policy.store_backtest_paths and hasattr(engine.repository, "save_selection_backtest_paths"):
+        winner_id = content_id("combination", winner_specs)
+        origins_archive = saved_paths.get(winner_id, {})
+        if isinstance(origins_archive, bytes):
+            from ._sqlite_codec import unpack
+
+            origins_archive = unpack(origins_archive)
+        paths_archive = {
+            "specifications": {name: _spec_id(spec) for name, spec in winner_specs.items()},
+            "origins": origins_archive,
+        }
+        with engine.repository.transaction():
+            engine.repository.save_composition_run(run)
+            engine.repository.save_selection_backtest_paths(run.composition_run_id, paths_archive)
+    elif hasattr(engine.repository, "save_composition_run"):
         engine.repository.save_composition_run(run)
     if promote_as:
         if not hasattr(engine.repository, "set_composition_alias"):

@@ -13,7 +13,7 @@ from .contracts import CycleResult, RepositoryConflictError, ValidationError, ut
 from .engine import ForecastEngine
 
 
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 7
 _SCHEMA = """
 CREATE TABLE series (id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
     FOREIGN KEY(id, revision) REFERENCES series_revisions(series_id, revision)
@@ -147,6 +147,33 @@ CREATE TABLE model_config_versions (
 CREATE INDEX model_config_history ON model_config_versions(workflow_id, sequence);
 """
 
+_MONTHLY_ANALYSIS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS monthly_analysis_cuts (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id),
+    cutoff TEXT NOT NULL,
+    payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS monthly_analyses (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id),
+    scope_id TEXT NOT NULL,
+    parent_id TEXT REFERENCES monthly_analyses(id),
+    payload BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS monthly_analysis_scope ON monthly_analyses(workflow_id, scope_id, sequence);
+CREATE TABLE IF NOT EXISTS monthly_analysis_members (
+    analysis_id TEXT NOT NULL REFERENCES monthly_analyses(id),
+    ordinal INTEGER NOT NULL,
+    cut_id TEXT NOT NULL REFERENCES monthly_analysis_cuts(id),
+    PRIMARY KEY (analysis_id, ordinal));
+"""
+
+_SELECTION_PATHS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS selection_backtest_paths (
+    run_id TEXT PRIMARY KEY REFERENCES composition_runs(id),
+    payload BLOB NOT NULL);
+"""
+
 
 def _timestamp_key(value):
     return pd.Timestamp(value).tz_convert("UTC").isoformat(timespec="nanoseconds")
@@ -193,6 +220,10 @@ class SQLiteRepository:
                             record = store_version(self, state, run.selected_specs, action="migration")
                             state["model_config_id"] = record["version_id"]
                             self._sql("UPDATE workflows SET payload=? WHERE id=?", pack(state), state["workflow_id"])
+                    if version < 6:
+                        self._create_tables(_MONTHLY_ANALYSIS_SCHEMA)
+                    if version < 7:
+                        self._create_tables(_SELECTION_PATHS_SCHEMA)
                     if self._connection.execute("PRAGMA foreign_key_check").fetchone():
                         raise ValidationError("referências SQLite inconsistentes durante a migração")
                     self._connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
@@ -215,7 +246,7 @@ class SQLiteRepository:
 
     def _schema_version(self):
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4, _SCHEMA_VERSION):
+        if not 0 <= version <= _SCHEMA_VERSION:
             raise ValidationError(f"versão de banco SQLite incompatível: {version}")
         return version
 
@@ -486,6 +517,13 @@ class SQLiteRepository:
     def get_composition_run(self, composition_run_id):
         return self._required("SELECT payload FROM composition_runs WHERE id=?", composition_run_id)
 
+    def save_selection_backtest_paths(self, run_id, replay):
+        self._sql("INSERT INTO selection_backtest_paths VALUES (?, ?) ON CONFLICT(run_id) DO NOTHING",
+                  run_id, pack(replay))
+
+    def get_selection_backtest_paths(self, run_id):
+        return self._record("SELECT payload FROM selection_backtest_paths WHERE run_id=?", run_id)
+
     def set_composition_alias(self, alias, composition_run_id):
         self._sql("INSERT INTO composition_aliases VALUES (?, ?) "
                   "ON CONFLICT(alias) DO UPDATE SET run_id=excluded.run_id",
@@ -515,6 +553,49 @@ class SQLiteRepository:
             forecast_id,
         )}
         return ComposedForecast(**header, distributions=distributions)
+
+    def get_monthly_analysis_cut(self, cut_id):
+        return self._required("SELECT payload FROM monthly_analysis_cuts WHERE id=?", cut_id)
+
+    def has_monthly_analysis_cut(self, cut_id):
+        return self._sql("SELECT 1 FROM monthly_analysis_cuts WHERE id=?", cut_id).fetchone() is not None
+
+    def save_monthly_analysis_cut(self, workflow_id, cut_id, cutoff, artifact):
+        self._sql("INSERT INTO monthly_analysis_cuts VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                  cut_id, workflow_id, _timestamp_key(cutoff), pack(artifact))
+
+    def save_monthly_analysis(self, workflow_id, analysis_id, scope_id, cut_ids, score_data):
+        with self.transaction():
+            if self._sql("SELECT 1 FROM monthly_analyses WHERE id=?", analysis_id).fetchone():
+                return
+            row = self._sql(
+                "SELECT id FROM monthly_analyses WHERE workflow_id=? AND scope_id=? ORDER BY sequence DESC LIMIT 1",
+                workflow_id, scope_id,
+            ).fetchone()
+            self._sql(
+                "INSERT INTO monthly_analyses (id, workflow_id, scope_id, parent_id, payload) VALUES (?, ?, ?, ?, ?)",
+                analysis_id, workflow_id, scope_id, row[0] if row else None, pack(score_data),
+            )
+            self._connection.executemany(
+                "INSERT INTO monthly_analysis_members VALUES (?, ?, ?)",
+                ((analysis_id, ordinal, cut_id) for ordinal, cut_id in enumerate(cut_ids)),
+            )
+
+    def get_monthly_analysis(self, workflow_id, analysis_id):
+        row = self._sql(
+            "SELECT parent_id, payload FROM monthly_analyses WHERE workflow_id=? AND id=?", workflow_id, analysis_id,
+        ).fetchone()
+        if row is None:
+            raise ValidationError("análise de seleção mensal não encontrada")
+        cuts = self._sql("SELECT cut_id FROM monthly_analysis_members WHERE analysis_id=? ORDER BY ordinal",
+                         analysis_id).fetchall()
+        return row[0], unpack(row[1]), tuple(cut_id for (cut_id,) in cuts)
+
+    def latest_monthly_analysis_id(self, workflow_id):
+        row = self._sql(
+            "SELECT id FROM monthly_analyses WHERE workflow_id=? ORDER BY sequence DESC LIMIT 1", workflow_id,
+        ).fetchone()
+        return row[0] if row else None
 
 
 @contextmanager

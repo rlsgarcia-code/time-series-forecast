@@ -1,0 +1,210 @@
+import json
+import re
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from time_series_lab import (
+    BacktestConfig, CompositionPolicy, EmpiricalLevelSpec, HierarchyNode, HierarchyVersion,
+    InputCandidatePolicy, KnownVintage, MedianSpec, MonthlyData, MonthlyWorkflow, open_engine,
+)
+
+
+FORMULAS = {("a", "1"): lambda v: v["x"] * 2, ("b", "1"): lambda v: v["x"] + 10}
+TREE = HierarchyVersion((
+    HierarchyNode("root", None, "total", "total"),
+    HierarchyNode("a", "root", "leaf", "a", "a", "1"),
+    HierarchyNode("b", "root", "leaf", "b", "b", "1"),
+))
+OPTIONS = dict(start="2025-01-31", end="2025-12-31", evaluation_end="2026-12-31",
+               calendar_window=("2026-01", "2026-12"))
+
+
+def _initialize(engine):
+    app = MonthlyWorkflow(engine, formulas=FORMULAS)
+    months = pd.date_range("2022-01-31", "2026-12-31", freq="ME", tz="UTC")
+    x = pd.Series(20 + np.arange(len(months)) / 2 + 3 * np.sin(np.arange(len(months))),
+                  index=months, name="x")
+    app.sync_workflow(
+        "budget", TREE, MonthlyData(x.to_frame(), initial_cutoff=months[-1]),
+        n_paths=100, backtest=BacktestConfig(24, horizon=24, step=3),
+        composition_policy=CompositionPolicy(1, 1, n_backtest_paths=100, coverage_range=None),
+        input_policies={"x": InputCandidatePolicy((EmpiricalLevelSpec(), MedianSpec(6)))},
+    )
+    return app, x
+
+
+def test_monthly_reselection_projects_fixed_2026_window_and_reopens(tmp_path, monkeypatch):
+    database = tmp_path / "monthly.sqlite3"
+    with open_engine(database) as engine:
+        app, x = _initialize(engine)
+        live = app.get_latest_forecast("budget").forecast_id
+        selected_at = []
+        select = type(engine).backtest_expression
+
+        def track(self, outputs, **kwargs):
+            selected_at.append(self.get_series("budget/x").cutoff)
+            return select(self, outputs, **kwargs)
+
+        monkeypatch.setattr(type(engine), "backtest_expression", track)
+        report = app.run_monthly_reselection("budget", **OPTIONS)
+        expected = pd.date_range("2025-01-31", "2025-12-31", freq="ME", tz="UTC")
+        assert selected_at == list(expected)
+        assert (report.computed_cuts, report.reused_cuts) == (12, 0)
+        assert report.publications.selected_models.map(bool).all()
+        assert app.get_latest_forecast("budget").forecast_id == live
+        assert app.repository._sql("SELECT count(*) FROM workflow_publications").fetchone()[0] == 1
+        total = report.cells.query("output == 'total' and kind == 'cumulative'")
+        assert total.horizon.tolist() == list(range(23, 11, -1))
+        assert total.first_horizon.tolist() == list(range(12, 0, -1))
+        np.testing.assert_allclose(total.actual, (3 * x.loc["2026"] + 10).sum())
+        row = total.iloc[0]
+        forecast = app.repository.get_monthly_analysis_cut(report.events.analysis_cut_id.iloc[0])["forecast"]
+        paths = forecast.paths["total"][:, row.first_horizon - 1:row.horizon].sum(axis=1)
+        assert row["mean"] == pytest.approx(paths.mean())
+        assert [row.lower, row.upper] == pytest.approx(np.quantile(paths, [.025, .975]))
+        score = report.summary.query("output == 'total'").iloc[0]
+        assert score.n_cumulative == score.n_pct_cuts == 12
+        assert score.mae_cumulative == pytest.approx(total.error.abs().mean())
+        assert score.mape_cumulative_pct == pytest.approx(100 * (total.error / total.actual).abs().mean())
+        html = report.to_html(tmp_path / "selecao-2025.html")
+        body = json.loads(re.search(r'id="replay-data">(.*?)</script>', html, re.S)[1])
+        assert body["calendar_window"] == ["2026-01", "2026-12"]
+        assert body["forecast_only_window"] and len(body["graphs"]) == 12
+        assert "selecionados antes de cada emissão" in html
+        combined = app.evaluate_selected_models(
+            "budget", calendar_window=("2026-01", "2026-12"),
+        )
+        assert combined.monthly_view.analysis_id == report.analysis_id
+        combined_html = combined.to_html()
+        combined_data = json.loads(re.search(r'id="replay-data">(.*?)</script>', combined_html, re.S)[1])
+        assert combined_data["mode"] == "fixed"
+        assert combined_data["monthly_view"]["mode"] == "reselection"
+        assert len(combined_data["monthly_view"]["graphs"]) == 12
+        assert 'id="graph-view-note"' in combined_html
+        assert selected_at == list(expected)
+
+    selected_at.clear()
+    with open_engine(database, n_cpus=2) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        writes = app.repository._connection.total_changes
+        cached = app.run_monthly_reselection("budget", **OPTIONS)
+        assert cached.analysis_id == report.analysis_id and cached.reused_cuts == 12
+        pd.testing.assert_frame_equal(cached.cells, report.cells)
+        reader = MonthlyWorkflow(engine, formulas={})
+        reopened = reader.get_monthly_reselection("budget", report.analysis_id,
+                                                   calendar_window=("2026-02", "2026-10"))
+        assert reopened.reused_cuts == 12 and not selected_at
+        assert reopened.cells.query("kind == 'cumulative'").target.dt.month.eq(10).all()
+        assert app.repository._connection.total_changes == writes
+
+
+def test_revisions_only_recompute_affected_prefixes_and_preserve_causal_editions(tmp_path, monkeypatch):
+    with open_engine(tmp_path / "budget.sqlite3") as engine:
+        app, x = _initialize(engine)
+        options = OPTIONS | {"start": "2025-09-30"}
+        baseline = app.run_monthly_reselection("budget", **options, history_mode="revised")
+        causal = app.run_monthly_reselection("budget", **options)
+        assert causal.reused_cuts == 4
+        tracked = []
+        select = type(engine).backtest_expression
+
+        def track(self, outputs, **kwargs):
+            tracked.append(self.get_series("budget/x").cutoff)
+            return select(self, outputs, **kwargs)
+
+        monkeypatch.setattr(type(engine), "backtest_expression", track)
+        corrected = x.copy()
+        corrected.loc["2026-02-28"] += 50
+        app.reload_history("budget", batch_id="score-only", available_at=x.index[-1] + pd.Timedelta(days=1),
+                           histories={"x": corrected}, known_actuals={})
+        rescored = app.run_monthly_reselection("budget", **options, history_mode="revised")
+        assert rescored.reused_cuts == 4 and not tracked
+        assert rescored.parent_analysis_id == baseline.analysis_id
+        assert rescored.events.forecast_id.tolist() == baseline.events.forecast_id.tolist()
+        assert rescored.summary.query("output == 'total'").mae_cumulative.item() != (
+            baseline.summary.query("output == 'total'").mae_cumulative.item()
+        )
+        corrected.loc["2025-11-30"] += 50
+        app.reload_history("budget", batch_id="train-revision", available_at=x.index[-1] + pd.Timedelta(days=2),
+                           histories={"x": corrected}, known_actuals={})
+        revised = app.run_monthly_reselection("budget", **options, history_mode="revised")
+        assert revised.parent_analysis_id == rescored.analysis_id
+        assert revised.computed_cuts == 2 and revised.reused_cuts == 2
+        assert tracked == list(pd.date_range("2025-11-30", "2025-12-31", freq="ME", tz="UTC"))
+        assert revised.events.analysis_cut_id.iloc[:2].tolist() == baseline.events.analysis_cut_id.iloc[:2].tolist()
+        assert revised.events.analysis_cut_id.iloc[2:].tolist() != baseline.events.analysis_cut_id.iloc[2:].tolist()
+        tracked.clear()
+        causal_again = app.run_monthly_reselection("budget", **options)
+        assert causal_again.reused_cuts == 4 and not tracked
+        assert causal_again.events.forecast_id.tolist() == causal.events.forecast_id.tolist()
+        preserved = app.get_monthly_reselection("budget", baseline.analysis_id)
+        pd.testing.assert_frame_equal(preserved.cells, baseline.cells)
+
+
+def test_monthly_reselection_resumes_committed_cuts(tmp_path, monkeypatch):
+    db = tmp_path / "resume.sqlite3"
+    options = OPTIONS | {"end": "2025-03-31"}
+    with open_engine(db) as engine:
+        app, _ = _initialize(engine)
+        compute = type(engine).backtest_expression
+
+        def interrupt(self, outputs, **kwargs):
+            if self.get_series("budget/x").cutoff.month == 2:
+                raise RuntimeError("interrompido")
+            return compute(self, outputs, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(engine), "backtest_expression", interrupt)
+            with pytest.raises(RuntimeError, match="interrompido"):
+                app.run_monthly_reselection("budget", **options)
+        assert engine.repository._sql("SELECT count(*) FROM monthly_analysis_cuts").fetchone()[0] == 1
+        assert engine.repository._sql("SELECT count(*) FROM monthly_analyses").fetchone()[0] == 0
+
+    with open_engine(db) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        report = app.run_monthly_reselection("budget", **options)
+        assert (report.computed_cuts, report.reused_cuts) == (2, 1)
+        assert report.events.forecast_id.notna().all()
+
+
+def test_missing_historical_vintage_creates_a_gap_without_stopping(tmp_path):
+    dates = pd.date_range("2022-01-31", "2028-12-31", freq="ME", tz="UTC")
+    end = pd.Timestamp("2026-12-31", tz="UTC")
+    observed = dates[dates <= end]
+    values = pd.DataFrame({"x": np.arange(len(observed), dtype=float) + 5., "known": 2.}, index=observed)
+    issue_date = pd.Timestamp("2025-02-28", tz="UTC")
+    delayed_target = pd.Timestamp("2027-01-31", tz="UTC")
+    vintages = tuple(KnownVintage("known", target, issue_date if target == delayed_target else dates[0], 2.)
+                     for target in dates)
+    tree = HierarchyVersion((HierarchyNode("root", None, "leaf", "total", "formula", "1"),))
+    with open_engine(tmp_path / "vintages.sqlite3") as engine:
+        app = MonthlyWorkflow(engine, formulas={("formula", "1"): lambda v: v["x"] * v["known"]})
+        app.sync_workflow(
+            "budget", tree, MonthlyData(values, initial_cutoff=end, known=("known",), vintages=vintages),
+            n_paths=100, backtest=BacktestConfig(24, horizon=24, step=3),
+            composition_policy=CompositionPolicy(1, 1, n_backtest_paths=100, coverage_range=None),
+            input_policies={"x": InputCandidatePolicy((EmpiricalLevelSpec(),))},
+        )
+        report = app.run_monthly_reselection("budget", **(OPTIONS | {"end": "2025-03-31"}))
+        assert report.events.status.tolist() == ["not_published", "published", "published"]
+        assert "calendário" in report.events.failure.iloc[0]
+        assert report.cells.loc[report.cells.cutoff.dt.month == 1, "mean"].isna().all()
+        assert len(report.graphs) == 3
+
+
+def test_late_vintage_availability_is_preserved_in_selection_folds():
+    from time_series_lab.monthly_reselection import _information_sets
+
+    dates = pd.date_range("2025-01-31", periods=5, freq="ME", tz="UTC")
+    state = {"series": {"x": "id/x"}, "known": ("b",)}
+    original = dict(input_name="b", target=dates[4], as_of=dates[0], value=2.)
+    revised = original | {"as_of": dates[1], "value": 3.}
+    batches = [
+        dict(rows=[], hierarchy_id="tree", available_at=dates[0], initial_vintages=(original,)),
+        dict(rows=[], hierarchy_id="tree", available_at=dates[3], new_vintages=(revised,)),
+    ]
+    before, after = _information_sets(state, batches, dates[2:4], "as_of")
+    assert [(row.as_of, row.value) for row in before[2]] == [(dates[0], 2.)]
+    assert [(row.as_of, row.value) for row in after[2]] == [(dates[0], 2.), (dates[3], 3.)]

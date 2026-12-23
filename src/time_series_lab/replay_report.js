@@ -1,6 +1,6 @@
 (() => {
-  const {series: groups, graphs, selections, reference_cutoff, calendar_window} =
-    JSON.parse(document.getElementById('replay-data').textContent);
+  const payload = JSON.parse(document.getElementById('replay-data').textContent);
+  let {series: groups, graphs, selections, reference_cutoff, historical_source, mode, history_mode, policy_updates} = payload;
   const policy = document.getElementById('policy');
   const series = document.getElementById('replay-series');
   const cutoff = document.getElementById('replay-cutoff');
@@ -26,13 +26,18 @@
   const months = 'jan fev mar abr mai jun jul ago set out nov dez'.split(' ');
   const date = stamp => months[Number(stamp.slice(5, 7)) - 1] + '/' + stamp.slice(2, 4);
   const fmt = value => value === null ? '—' : number.format(value);
-  const snapshotByCut = new Map(graphs.map(graph => [JSON.stringify([graph.policy, graph.cutoff]), graph]));
+  let snapshotByCut, graphSeries;
   const nodeLabel = node => ['forecast', 'known'].includes(node.kind) ? 'Entrada' : 'Saída';
-  const graphSeries = new Set(graphs.flatMap(graph => graph.nodes.filter(node => node.series !== null)
-    .map(node => JSON.stringify([graph.policy, nodeLabel(node), node.series]))));
+  function indexView() {
+    snapshotByCut = new Map(graphs.map(graph => [JSON.stringify([graph.policy, graph.cutoff]), graph]));
+    graphSeries = new Set(graphs.flatMap(graph => graph.nodes.filter(node => node.series !== null)
+      .map(node => JSON.stringify([graph.policy, nodeLabel(node), node.series]))));
+  }
+  indexView();
   let inspectedOperation = null;
   let inspection, preview, previewModel, inspectionKey;
   const menu = document.getElementById('board-menu');
+  const graphView = document.getElementById('graph-view');
   const openSeries = replayWindow('series-window', () => drawing(currentRows));
   replayWindow('models-window', drawModelPicker);
   const openModelDetail = replayWindow('model-detail-window', showModelDetail);
@@ -43,7 +48,7 @@
     if (event.key === 'Escape') drawing(currentRows);
   });
   const updateMetrics = createReplayMetrics(groups, selections, fmt, graphs, errors => graph?.setErrors(errors),
-    {referenceCutoff: reference_cutoff, calendarWindow: calendar_window});
+    {forecastOnly: payload.forecast_only_window, calendarWindow: payload.calendar_window});
   const graph = createReplayGraph(node => {
     const index = groups.findIndex(item => item.policy === policy.value && item.name === node.series && item.label === nodeLabel(node));
     inspectedOperation = index < 0 ? node.id : null;
@@ -368,6 +373,74 @@
     document.getElementById('replay-coverage').replaceChildren();
   }
 
+  function showViewNote(snapshot, selected) {
+    const note = document.getElementById('graph-view-note');
+    if (!note) return;
+    const detail = document.getElementById('graph-update-detail');
+    const modeNote = document.getElementById('graph-mode-note');
+    const updates = policy_updates?.[policy.value];
+    const refit = updates?.refit_policy;
+    if (mode === 'fixed') {
+      const source = historical_source === 'archived' ? 'backtest arquivado' :
+        historical_source === 'refit' ? 'ajuste em cada corte' : 'emissão salva';
+      note.textContent = 'Modelos de ' + date(reference_cutoff) + ' · ' + source;
+      modeNote.textContent = historical_source === 'archived'
+        ? 'As trajetórias e os realizados vêm da seleção arquivada. O slider navega pelos cortes avaliados.'
+        : historical_source === 'refit' ? 'Os ajustes históricos usam o prefixo de cada corte.'
+          : 'Apenas a previsão arquivada na data-base está aberta.';
+      if (graphView && !payload.monthly_view) modeNote.textContent += ' Seleção mês a mês ainda não salva neste workflow.';
+      detail.textContent = '';
+      return;
+    }
+    if (mode === 'reselection') {
+      note.textContent = 'Seleção mês a mês · ajuste completo antes de emitir';
+      modeNote.textContent = history_mode === 'revised'
+        ? 'Base revisada. O treino pode incluir correções divulgadas depois do corte.'
+        : 'Cada corte usa o prefixo inicial e as atualizações disponíveis até aquele mês.';
+      detail.textContent = 'A busca de modelos é feita todo mês.';
+      return;
+    }
+    if (!refit) {
+      note.textContent = 'Replay mensal';
+      return;
+    }
+    const cadence = refit.every_months === 1 ? 'reestimação mensal' :
+      refit.every_months === 3 ? 'reestimação trimestral' : 'reestimação a cada ' + refit.every_months + ' meses';
+    const decisions = snapshot?.update?.refit || {};
+    const decision = selected.label === 'Entrada' ? decisions[selected.name] : null;
+    const reasons = {monthly: 'rotina mensal', scheduled: 'calendário', persistent_drift: 'desvio persistente',
+      material_revision: 'revisão relevante dos dados', initial_selection: 'seleção inicial',
+      no_compatible_fit: 'ajuste anterior incompatível', common_factor: 'fator comum',
+      state_update_unavailable: 'atualização de estado indisponível',
+      state_update_ineligible: 'estado incompatível com o realizado'};
+    const updated = Object.values(decisions).filter(item => item.action === 'state_updated').length;
+    const reestimated = Object.values(decisions).filter(item => item.action === 'reestimated').length;
+    const outcome = decision
+      ? decision.action === 'state_updated' ? 'estado atualizado' :
+        decision.action === 'reestimated' ? reasons[decision.reason] || 'parâmetros reestimados' : 'ajuste reaproveitado'
+      : [reestimated ? reestimated + (reestimated === 1 ? ' modelo reestimado' : ' modelos reestimados') : '',
+        updated ? updated + (updated === 1 ? ' estado atualizado' : ' estados atualizados') : '']
+        .filter(Boolean).join(' · ');
+    note.textContent = ['Replay mensal', cadence, outcome].filter(Boolean).join(' · ');
+    const signals = snapshot?.update?.signals || [];
+    const sustained = signals.filter(item => item.persistent).length;
+    const surprises = signals.filter(item => item.signals.includes('point_anomaly')).length;
+    const triggers = [refit.on_persistent_drift ? 'desvio persistente no z' : '',
+      refit.revision_relative_tolerance !== null ? 'revisão relevante' : ''].filter(Boolean);
+    modeNote.textContent = (refit.every_months > 1 ? 'O estado é atualizado entre reestimações quando o modelo permite. ' : '') +
+      (refit.every_months > 1 && triggers.length ? 'A reestimação pode ser antecipada por ' + triggers.join(' ou ') + '. ' : '') +
+      'Uma surpresa isolada sinaliza investigação.';
+    const review = [];
+    if (updates.review_every) review.push('a cada ' + updates.review_every + ' fechamento(s)');
+    if (updates.review_on_signal) review.push('quando há recomendação de revisão');
+    detail.textContent = [
+      sustained ? 'Desvio persistente em ' + sustained + ' saída(s).' : '',
+      surprises ? 'Surpresa em ' + surprises + ' saída(s).' : '',
+      review.length ? 'Revisão após a emissão ' + review.join(' ou ') +
+        (updates.approve_if_qualified ? ', com aprovação simulada quando qualificada.' : ', em modo de avaliação.') : '',
+    ].filter(Boolean).join(' ');
+  }
+
   function drawCutoff({reveal = false} = {}) {
     const selected = groups[Number(series.value)];
     const snapshot = snapshotByCut.get(JSON.stringify([policy.value, cutoff.value]));
@@ -377,6 +450,7 @@
     slider.value = cutoff.selectedIndex;
     cutoffDate.textContent = date(cutoff.value) + (snapshot?.reference ? ' · emissão salva' : '');
     slider.setAttribute('aria-valuetext', cutoffDate.textContent);
+    showViewNote(snapshot, selected);
     graph?.show(snapshot, node?.id, {reveal});
     updateMetrics(snapshot, policy.value, selected);
     const key = JSON.stringify([policy.value, cutoff.value, selected.label, selected.name, inspectedOperation]);
@@ -431,7 +505,8 @@
     canvas.setAttribute('aria-label', selected.name + ', corte em ' + date(cutoff.value) + '. ' + rate);
     const note = document.getElementById('cutoff-note');
     note.textContent = snapshot?.failure || (reference_cutoff && !snapshot?.reference
-      ? 'Ajuste histórico com especificações da emissão de ' + date(reference_cutoff) + '.'
+      ? (historical_source === 'archived' ? 'Trajetórias do backtest arquivado na seleção de ' :
+        'Ajuste histórico com especificações da emissão de ') + date(reference_cutoff) + '.'
       : selected.mode === 'known'
       ? 'Entrada conhecida. A faixa pontual compara o valor planejado no corte com o realizado.'
       : 'Um ponto fora da faixa conta uma vez, qualquer que seja a distância ao limite.');
@@ -486,8 +561,7 @@
     drawCutoff({reveal});
   }
 
-  function loadSeries() {
-    const old = series.value === '' ? null : groups[Number(series.value)];
+  function loadSeries(old = series.value === '' ? null : groups[Number(series.value)]) {
     const options = groups.map((group, index) => ({group, index})).filter(({group}) =>
       group.policy === policy.value && (!graph || graphSeries.has(JSON.stringify([group.policy, group.label, group.name]))));
     const root = graphs.find(graph => graph.policy === policy.value)?.aggregate.output;
@@ -504,7 +578,25 @@
     document.getElementById('cutoff-coverage').textContent = 'Sem séries no backtest.';
     return;
   }
-  policy.replaceChildren(...[...new Set(groups.map(group => group.policy))].map(name => new Option(name, name)));
+  function loadPolicies() {
+    policy.replaceChildren(...[...new Set(groups.map(group => group.policy))].map(name => new Option(name, name)));
+  }
+  loadPolicies();
+  graphView?.addEventListener('change', event => {
+    const view = event.target.value === 'monthly' ? payload.monthly_view : payload;
+    if (!view) return;
+    const former = groups[Number(series.value)];
+    ({series: groups, graphs, selections, reference_cutoff, historical_source, mode, history_mode, policy_updates} = view);
+    indexView();
+    inspectedOperation = null;
+    resetInspectionWindows();
+    inspectionKey = null;
+    loadPolicies();
+    showScreening.setSelections(selections);
+    updateMetrics.setView(groups, selections, graphs, view.forecast_only_window, view.calendar_window);
+    loadSeries(former);
+    if (menu) menu.open = false;
+  });
   policy.addEventListener('change', () => { inspectedOperation = null; loadSeries(); });
   series.addEventListener('change', () => {
     inspectedOperation = null;

@@ -9,7 +9,7 @@ from pathlib import Path
 from .execution_export import _clean
 
 
-def export_replay_html(report, path):
+def _view(report):
     columns = ["cutoff", "target", "horizon", "actual", "mean", "lower", "upper"]
     inputs = report.input_levels
     outputs = report.graph_points if report.graph_points is not None else report.cells
@@ -28,11 +28,20 @@ def export_replay_html(report, path):
                                .sort_values(["cutoff", "horizon"]).to_numpy().tolist()),
                 "crps": _clean(series.sort_values(["cutoff", "horizon"])["crps"].tolist()) if "crps" in series else [],
             })
+    return {"series": groups, "graphs": _clean(report.graphs), "selections": _clean(report.graph_selections or {}),
+            "reference_cutoff": _clean(report.reference_cutoff), "historical_source": report.historical_source,
+            "calendar_window": report.calendar_window,
+            "forecast_only_window": report.reference_cutoff is not None or report.analysis_id is not None,
+            "mode": "fixed" if report.reference_cutoff is not None else
+                    "reselection" if report.analysis_id is not None else "replay",
+            "history_mode": report.history_mode, "policy_updates": _clean(report.policy_updates or {})}
+
+
+def export_replay_html(report, path):
     # Prevent dataset strings from closing the inert JSON script element.
-    payload = json.dumps({"series": groups, "graphs": _clean(report.graphs),
-                          "selections": _clean(report.graph_selections or {}),
-                          "reference_cutoff": _clean(report.reference_cutoff),
-                          "calendar_window": report.calendar_window},
+    payload = json.dumps(_view(report) | {
+        "monthly_view": _view(report.monthly_view) if report.monthly_view is not None else None,
+    },
                          ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     assets = files(__package__)
     css = assets.joinpath("execution_report.css").read_text(encoding="utf-8")
@@ -47,10 +56,25 @@ def export_replay_html(report, path):
     timeline = """<div class="cutoff-control">
 <label for="cutoff-slider">Corte</label>
 <input id="cutoff-slider" type="range" min="0" max="0" step="1" value="0">
-<output id="cutoff-date" for="cutoff-slider"></output></div>"""
+<output id="cutoff-date" for="cutoff-slider"></output>
+<small id="graph-view-note" aria-live="polite"></small></div>"""
     mode_note = ('<p>Retrospectiva do modelo atual. Cada ajuste usa o histórico até o corte. '
                  'A escolha das especificações usa a data de referência.</p>'
                  if report.reference_cutoff is not None else "")
+    if report.historical_source == "archived":
+        mode_note = ("<p>Os cortes históricos usam as trajetórias e os realizados da seleção arquivada. "
+                     "Cada corte inclui os horizontes observados naquela seleção.</p>")
+    if report.analysis_id is not None:
+        history_note = ("Os ajustes usam a base revisada, inclusive correções divulgadas depois do corte."
+                        if report.history_mode == "revised" else
+                        "Os ajustes usam o prefixo inicial e as atualizações disponíveis até o corte.")
+        mode_note = f"<p>Os modelos foram selecionados antes de cada emissão mensal simulada. {history_note}</p>"
+    view_options = ""
+    if report.reference_cutoff is not None:
+        monthly = ("<option value='monthly'>Seleção mês a mês</option>" if report.monthly_view is not None
+                   else "<option value='monthly' disabled>Seleção mês a mês indisponível</option>")
+        view_options = ('<label>Visão<select id="graph-view"><option value="primary">Modelos da data-base</option>'
+                        + monthly + "</select></label>")
     board = f"""<div id="graph-viewport" tabindex="0"
 aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para ajustar o zoom.">
 <div id="graph-stage"><canvas id="graph-edges" aria-hidden="true"></canvas></div></div>
@@ -58,6 +82,7 @@ aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para aj
 <details id="board-menu" class="board-menu board-surface">
 <summary title="Opções do backtest"><span class="menu-icon" aria-hidden="true"></span>Backtest</summary>
 <div class="board-menu-content board-surface">
+{view_options}
 {filters}
 <div class="board-menu-actions">
 <button type="button" id="open-series" aria-controls="series-window" aria-expanded="false">Abrir projeção</button>
@@ -67,7 +92,8 @@ aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para aj
 <span class="graph-key output">Resultado</span><span class="graph-key constant">Constante</span></div>
 <p>Arraste o fundo para navegar. Arraste um nó para movê-lo ou clique para inspecionar.</p>
 <p>Δ é o erro acumulado na janela De–Até.</p>
-{mode_note}
+<div id="graph-mode-note">{mode_note}</div>
+<p id="graph-update-detail"></p>
 </div></details>
 {timeline}
 <div class="board-actions board-surface" role="group" aria-label="Indicadores">

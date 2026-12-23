@@ -621,14 +621,41 @@ class MonthlyWorkflow:
     @operation
     def evaluate_selected_models(
         self, workflow_id, *, base_date=None, forecast_id=None, start=None, end=None,
-        evaluation_end=None, calendar_window=None, n_paths=None,
+        evaluation_end=None, calendar_window=None, n_paths=None, historical="auto", monthly_analysis_id=None,
     ):
         """Explore the saved forecast and fixed-specification historical refits in the same graph."""
         from .retrospective import evaluate_selected_models
 
-        return evaluate_selected_models(self, workflow_id, base_date=base_date, forecast_id=forecast_id,
-                                        start=start, end=end, evaluation_end=evaluation_end,
-                                        calendar_window=calendar_window, n_paths=n_paths)
+        report = evaluate_selected_models(self, workflow_id, base_date=base_date, forecast_id=forecast_id,
+                                          start=start, end=end, evaluation_end=evaluation_end,
+                                          calendar_window=calendar_window, n_paths=n_paths, historical=historical)
+        analysis_id = monthly_analysis_id or self.repository.latest_monthly_analysis_id(workflow_id)
+        if analysis_id is None:
+            return report
+        monthly = self.get_monthly_reselection(workflow_id, analysis_id, calendar_window=calendar_window)
+        return replace(report, monthly_view=monthly)
+
+    @operation
+    def run_monthly_reselection(
+        self, workflow_id, *, start, end, evaluation_end=None, calendar_window=None,
+        history_mode="as_of", n_paths=None, backtest=None, candidate_policy=None,
+        composition_policy=None, input_policies=None,
+    ):
+        """Select and emit independently at each cut, reusing saved analysis cuts."""
+        from .monthly_reselection import run_monthly_reselection
+
+        return run_monthly_reselection(
+            self, workflow_id, start=start, end=end, evaluation_end=evaluation_end,
+            calendar_window=calendar_window, history_mode=history_mode, n_paths=n_paths,
+            backtest=backtest, candidate_policy=candidate_policy, composition_policy=composition_policy,
+            input_policies=input_policies,
+        )
+
+    def get_monthly_reselection(self, workflow_id, analysis_id, *, calendar_window=None):
+        """Read a saved analysis without accessing the source data or fitting models."""
+        from .monthly_reselection import load_monthly_reselection
+
+        return load_monthly_reselection(self.repository, workflow_id, analysis_id, calendar_window)
 
     def inspect_execution(self, workflow_id, *, base_date=None, forecast_id=None, execution_id=None):
         """Inspect one archived publication decision, including a gap. Defaults to the last decision."""
@@ -1474,7 +1501,7 @@ class MonthlyWorkflow:
             state = self.repository._record("SELECT payload FROM workflows WHERE id=?", workflow_id)
             if state is None:
                 policy = composition_policy or CompositionPolicy(
-                    preselect_top_k=1, max_combinations=1, coverage_range=None,
+                    preselect_top_k=1, max_combinations=1, coverage_range=None, store_backtest_paths=True,
                 )
                 if initial_options.get("candidate_policy") is None:
                     initial_options["candidate_policy"] = CandidatePolicy.full_catalog()
@@ -1773,6 +1800,8 @@ class MonthlyWorkflow:
                                     if state.get("publication_policy") else None),
             )
             fits = [scratch.get_model_run(ref) for ref in challenger.selected_model_runs.values()]
+            backtest_paths = (scratch.get_selection_backtest_paths(challenger.composition_run_id)
+                              if policy.store_backtest_paths else None)
         if exploratory:
             challenger = replace(challenger, causal=False, composition_run_id=content_id(
                 "exploratory-composition", challenger.composition_run_id,
@@ -1787,6 +1816,8 @@ class MonthlyWorkflow:
             for fit in fits:
                 self.repository.save_model_run(fit)
             self.repository.save_composition_run(challenger)
+            if backtest_paths is not None:
+                self.repository.save_selection_backtest_paths(challenger.composition_run_id, backtest_paths)
 
             def score(specs):
                 key = content_id("combination", specs)

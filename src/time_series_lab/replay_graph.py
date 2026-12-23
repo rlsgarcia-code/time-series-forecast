@@ -100,7 +100,7 @@ def history_and_windows(expression, history, forecast, output):
             pass  # Keep the future forecast available even when the retrospective formula is undefined.
         else:
             observed = [[date, float(total)] for date, total in zip(dates, totals, strict=True)]
-    paths = forecast.paths[output] if forecast is not None else None
+    paths = forecast.paths.get(output) if forecast is not None else None
     return {"output": output, **_accumulation(observed, paths)}
 
 

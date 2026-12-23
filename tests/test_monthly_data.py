@@ -281,11 +281,16 @@ def test_sync_workflow_creates_and_resumes_in_the_same_database(tmp_path):
         assert original["cutoff"] == months[38]
         assert len(app.inspect_execution("demo").combinations()) == 1
         assert app._state("demo")["candidate_policy"]["exhaustive"]
+        selection_id = original["selection_run_id"]
+        assert engine.repository.get_selection_backtest_paths(selection_id)["origins"]
 
     with open_engine(database) as engine:
         app = MonthlyWorkflow(engine, formulas=formulas)
         assert app.sync_workflow("demo", tree, first) == []
         assert app.get_publication("demo") == original
+        graph = app.evaluate_selected_models("demo", base_date=first.initial_cutoff, historical="archived")
+        assert len(graph.graphs) > 1 and graph.graphs[-1]["cutoff"] == first.initial_cutoff
+        assert 'id="cutoff-slider"' in graph.to_html(tmp_path / "backtest.html")
         assert len(app.sync_workflow("demo", tree, updated)) == 1
         assert app.sync_workflow("demo", tree, updated) == []
         assert app.get_closing("demo", months[38])["publication"] == original

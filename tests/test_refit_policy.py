@@ -88,7 +88,7 @@ def test_quarterly_survives_restart_and_compares_monthly_on_same_pairs(tmp_path,
         assert march["publication"]["refit"]["x"]["reason"] == "scheduled"
         assert april["publication"]["refit"]["x"]["parameter_cutoff"] == DATES[38]
         report = app.run_monthly_backtest(
-            "demo", policies={
+            "demo", include_graph=True, policies={
                 "monthly": ReplayPolicy(publication, refit_policy=RefitPolicy()),
                 "quarterly": ReplayPolicy(
                     publication, refit_policy=RefitPolicy(every_months=3, on_persistent_drift=False),
@@ -104,7 +104,13 @@ def test_quarterly_survives_restart_and_compares_monthly_on_same_pairs(tmp_path,
         html = report.to_html(path)
         assert path.read_text(encoding="utf-8") == html
         payload = re.search(r'<script type="application/json" id="replay-data">(.*?)</script>', html)[1]
-        groups = json.loads(payload)["series"]
+        graph_data = json.loads(payload)
+        assert graph_data["policy_updates"]["monthly"]["refit_policy"]["every_months"] == 1
+        assert graph_data["policy_updates"]["quarterly"]["refit_policy"]["every_months"] == 3
+        quarter = next(graph for graph in graph_data["graphs"] if graph["policy"] == "quarterly"
+                       and graph["cutoff"].startswith(DATES[37].strftime("%Y-%m-%d")))
+        assert quarter["update"]["refit"]["x"]["action"] == "state_updated"
+        groups = graph_data["series"]
         assert {(g["policy"], g["label"], g["name"]) for g in groups} == {
             (scope, kind, name)
             for scope in ("monthly", "quarterly") for kind, name in (("Entrada", "x"), ("Saída", "y"))
