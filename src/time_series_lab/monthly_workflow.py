@@ -269,7 +269,7 @@ class MonthlyWorkflow:
             self.repository.save_composed_forecast(forecast)
             self.repository._save_publication(wid, state["cutoff"], forecast_id)
             state.update(forecast_id=forecast_id, substitution_streak=0, publication={
-                "status": "published", "failure": None, "cutoff": state["cutoff"], "horizon": 24,
+                "status": "published", "failure": None, "cutoff": state["cutoff"], "horizon": state.get("issue_horizon", 24),
                 "input_revisions": dict(forecast.input_revisions), "hierarchy_id": state["hierarchy_id"],
                 "forecast_id": forecast_id, "last_valid_forecast_id": forecast_id,
                 "selection_run_id": run.composition_run_id, "model_config_id": version_id,
@@ -529,14 +529,16 @@ class MonthlyWorkflow:
                 )
 
     @staticmethod
-    def _calendar(vintages, cutoff, available_at):
-        targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=24, freq="ME")
+    def _calendar(vintages, cutoff, available_at, horizon=24):
+        if not vintages:
+            return {}
+        targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=horizon, freq="ME")
         calendar = {}
         for name, versions in vintages.items():
             ordered = sorted(versions.items(), key=lambda item: item[0][1])
             available = {target: value for (target, as_of), value in ordered if as_of <= available_at}
             if any(target not in available for target in targets):
-                raise ValidationError(f"calendário de {name} incompleto para os próximos 24 meses")
+                raise ValidationError(f"calendário de {name} incompleto para os próximos {horizon} meses")
             calendar[name] = {target: available[target] for target in targets}
         return calendar
 
@@ -544,7 +546,7 @@ class MonthlyWorkflow:
     def _outputs(self, state, hierarchy, cutoff, known, vintages, *, available_at=None):
         variables = {name: self.engine.variable(name, sid)
                      for name, sid in state["series"].items()}
-        calendar = self._calendar(vintages, cutoff, available_at or cutoff)
+        calendar = self._calendar(vintages, cutoff, available_at or cutoff, state.get("issue_horizon", 24))
         for name, values in known.items():
             rows = sorted(vintages[name].items(), key=lambda item: item[0][1])
             source = {target: value for target, value in values.items() if target <= cutoff}
@@ -638,15 +640,18 @@ class MonthlyWorkflow:
     @operation
     def run_monthly_reselection(
         self, workflow_id, *, start, end, evaluation_end=None, calendar_window=None,
-        history_mode="as_of", n_paths=None, backtest=None, candidate_policy=None,
+        history_mode="as_of", horizon=48, n_paths=None, backtest=None, candidate_policy=None,
         composition_policy=None, input_policies=None,
     ):
-        """Select and emit independently at each cut, reusing saved analysis cuts."""
+        """Reselect at each cutoff and project the next horizon months (48 by default).
+
+        The operational publication and the backtest used to rank candidates are independent.
+        """
         from .monthly_reselection import run_monthly_reselection
 
         return run_monthly_reselection(
             self, workflow_id, start=start, end=end, evaluation_end=evaluation_end,
-            calendar_window=calendar_window, history_mode=history_mode, n_paths=n_paths,
+            calendar_window=calendar_window, history_mode=history_mode, horizon=horizon, n_paths=n_paths,
             backtest=backtest, candidate_policy=candidate_policy, composition_policy=composition_policy,
             input_policies=input_policies,
         )
@@ -660,16 +665,18 @@ class MonthlyWorkflow:
     @operation
     def sync_and_report(
         self, workflow_id, hierarchy, data, *, monthly_start=None, monthly_end=None,
-        monthly_history_mode="as_of", calendar_window=None, **initial_options,
+        monthly_history_mode="as_of", monthly_horizon=48, calendar_window=None, **initial_options,
     ):
         """Return (new closing receipts, graph report) after syncing the input snapshot.
 
-        monthly_start enables incremental monthly reselection. By default its final
+        monthly_start enables incremental reselection with monthly_horizon future months. By default its final
         origin and scoring date follow the last closing. monthly_end caps the origins.
         """
         from .replay import _date
         from .retrospective import evaluate_selected_models
 
+        if monthly_start is not None:
+            _validate_issue_horizon(monthly_horizon)
         if monthly_end is not None and monthly_start is None:
             raise ValidationError("monthly_end exige monthly_start")
         if monthly_history_mode not in ("as_of", "revised"):
@@ -694,7 +701,7 @@ class MonthlyWorkflow:
             )
         monthly = self.run_monthly_reselection(
             workflow_id, start=start, end=min(end, last) if end is not None else last, evaluation_end=last,
-            calendar_window=calendar_window, history_mode=monthly_history_mode,
+            calendar_window=calendar_window, history_mode=monthly_history_mode, horizon=monthly_horizon,
         )
         graph = evaluate_selected_models(
             self, workflow_id, base_date=None, forecast_id=None, start=None, end=None, evaluation_end=last,
@@ -794,7 +801,8 @@ class MonthlyWorkflow:
                     updated = update_fitted_state(self.engine, series, prior)
                     if updated is not None:
                         adapter_for(self.engine.models, spec).forecast(
-                            updated, 24, seed=_origin_seed(state["seed"], series.cutoff, "publication", name),
+                            updated, state.get("issue_horizon", 24),
+                            seed=_origin_seed(state["seed"], series.cutoff, "publication", name),
                         )
                 except IneligibleModelError:
                     reason = "state_update_ineligible"
@@ -1029,7 +1037,7 @@ class MonthlyWorkflow:
         state["publication"] = {
             "review_recommended": state["substitution_streak"] >= 2 or forecast is None,
             "status": status, "failure": failure,
-            "cutoff": cutoff, "horizon": 24, "input_revisions": state["input_revisions"],
+            "cutoff": cutoff, "horizon": state.get("issue_horizon", 24), "input_revisions": state["input_revisions"],
             "hierarchy_id": state["hierarchy_id"], "forecast_id": forecast.forecast_id if forecast else None,
             "last_valid_forecast_id": state.get("forecast_id"), "selection_run_id": state["champion_id"],
             "model_config_id": state["model_config_id"],
@@ -1076,10 +1084,11 @@ class MonthlyWorkflow:
             comparison = attempt.get("current_qualification")
             if comparison:
                 metadata["comparison_run_id"] = comparison["comparison_run_id"]
-        event("simulation.configured", n_paths=state["n_paths"], seed=state["seed"], horizon=24)
+        horizon = state.get("issue_horizon", 24)
+        event("simulation.configured", n_paths=state["n_paths"], seed=state["seed"], horizon=horizon)
         try:
             forecast = self.engine.compose(
-                outputs, model_ref=run, horizon=24, n_paths=state["n_paths"], seed=state["seed"],
+                outputs, model_ref=run, horizon=horizon, n_paths=state["n_paths"], seed=state["seed"],
                 metadata=metadata, publication_policy=policy,
             )
         except PublicationError as exc:
@@ -1103,11 +1112,12 @@ class MonthlyWorkflow:
         seed: int = 42, n_paths: int = 5000,
         publication_policy: PublicationPolicy | None = None,
         refit_policy: RefitPolicy | None = None,
-        calendar_window=None,
+        calendar_window=None, issue_horizon=24,
     ) -> ComposedForecast | None:
         """Select and publish the initial baseline, optionally logging a fixed calendar window."""
         from .monthly_data import MonthlyData
 
+        _validate_issue_horizon(issue_horizon)
         window = normalize_calendar_window(calendar_window)
         if isinstance(histories, MonthlyData):
             if known_actuals is not None or vintages:
@@ -1162,7 +1172,7 @@ class MonthlyWorkflow:
             candidates = candidate_policy or CandidatePolicy()
             policy = composition_policy or CompositionPolicy(coverage_range=None)
             _validate_selection_config(config, policy)
-            event("workflow.setup", n_cpus=self.engine.n_cpus, seed=seed, n_paths=n_paths, horizon=24,
+            event("workflow.setup", n_cpus=self.engine.n_cpus, seed=seed, n_paths=n_paths, horizon=issue_horizon,
                   backtest=asdict(config), candidate_policy=asdict(candidates),
                   composition_policy=asdict(policy), refit_policy=asdict(refit_policy or RefitPolicy()),
                   publication_policy=asdict(publication_policy) if isinstance(publication_policy, PublicationPolicy) else None,
@@ -1178,6 +1188,7 @@ class MonthlyWorkflow:
             state = {
                 "workflow_id": workflow_id, "series": sources, "known": tuple(past),
                 "hierarchy_id": self._store_tree(workflow_id, hierarchy), "cutoff": cutoff,
+                "issue_horizon": issue_horizon,
                 "seed": seed, "n_paths": n_paths, "pit_clip": self.engine.config.pit_clip,
                 "backtest": asdict(config), "candidate_policy": asdict(candidates),
                 "composition_policy": asdict(policy),
@@ -1266,7 +1277,8 @@ class MonthlyWorkflow:
             started = perf_counter()
             event("refit.input.started", input=name, index=index, total=len(training), specification=repr(planned[name]))
             fit = resolve_fit(self.engine, series, name, planned[name], state["seed"], cache, rejections,
-                              declaration=declarations.get(name), factor=factor_state, fit_builder=fit_builder)
+                              declaration=declarations.get(name), factor=factor_state, fit_builder=fit_builder,
+                              horizon=state.get("issue_horizon", 24))
             event("refit.input.completed", input=name, completed=index, total=len(training),
                   duration_ms=round((perf_counter() - started) * 1000, 3),
                   model_run_id=fit.model_run_id if fit else None, specification=repr(fit.spec) if fit else None)
@@ -1325,7 +1337,7 @@ class MonthlyWorkflow:
                     candidate = (fit_builder(name, series, spec) if fit_builder
                                  else self.engine._make_run(series, spec))
                 if spec.family == "ar1" or isinstance(spec, ConfiguredSpec):
-                    adapter_for(self.engine.models, spec).forecast(candidate, 24, seed=state["seed"])
+                    adapter_for(self.engine.models, spec).forecast(candidate, state.get("issue_horizon", 24), seed=state["seed"])
             except IneligibleModelError as exc:
                 fallback = (effective_fallback(self.engine, series, spec) if isinstance(spec, ConfiguredSpec)
                             else operational_spec(self.engine, series, EmpiricalLevelSpec()))
@@ -1336,7 +1348,7 @@ class MonthlyWorkflow:
                                    "reason": str(exc), "fallback": fallback.family})
                 if isinstance(fallback, ConfiguredSpec):
                     replacement = self.engine._make_run(series, fallback)
-                    adapter_for(self.engine.models, fallback).forecast(replacement, 24, seed=state["seed"])
+                    adapter_for(self.engine.models, fallback).forecast(replacement, state.get("issue_horizon", 24), seed=state["seed"])
                     fits[name] = self.engine._save_fit(replacement)
                 else:
                     fits[name] = self.engine.fit(sid, fallback)
@@ -1646,8 +1658,9 @@ class MonthlyWorkflow:
         changes = _changes(before, snapshots)
         retroactive = any(change["target"] <= old_cutoff for change in changes)
         advances = cutoff != old_cutoff
-        calendar_before = self._calendar(old_planned, old_cutoff, state.get("calendar_available_at", old_cutoff))
-        calendar_after = self._calendar(planned, cutoff, available_at)
+        horizon = state.get("issue_horizon", 24)
+        calendar_before = self._calendar(old_planned, old_cutoff, state.get("calendar_available_at", old_cutoff), horizon)
+        calendar_after = self._calendar(planned, cutoff, available_at, horizon)
         calendar_changed = any(calendar_before[name][target] != values[target]
                                for name, values in calendar_after.items()
                                for target in calendar_before[name].keys() & values.keys())
@@ -1988,9 +2001,14 @@ class MonthlyWorkflow:
             return forecast
 
 
+def _validate_issue_horizon(horizon):
+    if type(horizon) is not int or not 1 <= horizon <= 48:
+        raise ValidationError("horizon deve ser um inteiro entre 1 e 48 meses")
+
+
 def _validate_selection_config(config, policy):
     if config.horizon != 24 or policy.confidence != .95:
-        raise ValidationError("a seleção mensal exige horizonte de 24 e cobertura nominal de 95%")
+        raise ValidationError("o backtest de seleção exige horizonte de 24 e cobertura nominal de 95%")
 
 
 def _dated_values(series, zone, cutoff):

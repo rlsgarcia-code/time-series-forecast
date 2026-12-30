@@ -28,7 +28,9 @@ def _view(report):
                                .sort_values(["cutoff", "horizon"]).to_numpy().tolist()),
                 "crps": _clean(series.sort_values(["cutoff", "horizon"])["crps"].tolist()) if "crps" in series else [],
             })
-    return {"series": groups, "graphs": _clean(report.graphs), "selections": _clean(report.graph_selections or {}),
+    horizon = int(outputs["horizon"].max()) if not outputs.empty else 24
+    return {"horizon": horizon, "series": groups, "graphs": _clean(report.graphs),
+            "selections": _clean(report.graph_selections or {}),
             "reference_cutoff": _clean(report.reference_cutoff), "historical_source": report.historical_source,
             "closing_cutoff": _clean(report.closing_cutoff),
             "closing_failure": report.closing_failure,
@@ -59,7 +61,10 @@ def export_replay_html(report, path):
 <label for="cutoff-slider">Corte</label>
 <input id="cutoff-slider" type="range" min="0" max="0" step="1" value="0">
 <output id="cutoff-date" for="cutoff-slider"></output>
-<small id="graph-view-note" aria-live="polite"></small></div>"""
+<small id="graph-view-note" aria-live="polite"></small>
+<div id="annual-plan" hidden>
+<label for="aggregate-year">Acumulado de</label><select id="aggregate-year"></select>
+<button type="button" id="compare-year" aria-controls="aggregate-chart-window">Comparar cortes</button></div></div>"""
     mode_note = ('<p>Retrospectiva do modelo atual. Cada ajuste usa o histórico até o corte. '
                  'A escolha das especificações usa a data de referência.</p>'
                  if report.reference_cutoff is not None else "")
@@ -79,8 +84,9 @@ def export_replay_html(report, path):
         monthly = ("<option value='monthly'>Seleção mês a mês</option>" if report.monthly_view is not None
                    else "<option value='monthly' disabled>Seleção mês a mês indisponível</option>")
         primary = "Emissões e backtest" if report.historical_source == "published" else "Modelos da data-base"
-        view_options = (f'<label>Visão<select id="graph-view"><option value="primary">{primary}</option>'
-                        + monthly + "</select></label>")
+        primary_option = f'<option value="primary">{primary}</option>'
+        choices = monthly + primary_option if report.monthly_view is not None else primary_option + monthly
+        view_options = f'<label>Visão<select id="graph-view">{choices}</select></label>'
     board = f"""<div id="graph-viewport" tabindex="0"
 aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para ajustar o zoom.">
 <div id="graph-stage"><canvas id="graph-edges" aria-hidden="true"></canvas></div></div>
@@ -97,15 +103,22 @@ aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para aj
 <span class="graph-key forecast">Prevista</span><span class="graph-key known">Dada</span>
 <span class="graph-key output">Resultado</span><span class="graph-key constant">Constante</span></div>
 <p>Arraste o fundo para navegar. Arraste um nó para movê-lo ou clique para inspecionar.</p>
-<p>Δ é o erro acumulado na janela De–Até.</p>
+<p>Σ indica a projeção acumulada e R o realizado. Δ mostra o desvio completo e Δ* o dos meses já comparáveis.</p>
 <div id="graph-mode-note">{mode_note}</div>
 <p id="graph-update-detail"></p>
 </div></details>
 {timeline}
 <div class="board-actions board-surface" role="group" aria-label="Indicadores">
+<div class="board-totals">
 <button type="button" id="open-aggregate" aria-controls="aggregate-window" aria-expanded="false">
-<span>Acumulado</span><span id="aggregate-preview-name"></span><strong id="aggregate-preview"></strong></button>
-<button type="button" id="open-mae" aria-controls="mae-window" aria-expanded="false">MAE</button>
+<span id="aggregate-preview-label">Acumulado</span><span id="aggregate-preview-name"></span><strong id="aggregate-preview"></strong></button>
+<button type="button" id="open-mae" aria-controls="mae-window" aria-expanded="false">MAE</button></div>
+<div id="aggregate-gaps" hidden>
+<strong id="aggregate-reason" role="status"></strong>
+<div id="aggregate-missing" tabindex="0" aria-label="Séries e meses sem cobertura"></div>
+<label id="aggregate-option" hidden><input type="checkbox" id="aggregate-exclude">
+<span id="aggregate-option-label"></span></label>
+<p id="aggregate-coverage"></p></div>
 </div></div>
 <div class="graph-tools board-surface" role="group" aria-label="Controles do grafo">
 <button type="button" id="arrange-windows" aria-label="Organizar janelas" title="Organizar janelas" hidden>▦</button>
@@ -120,8 +133,8 @@ aria-label="Grafo de cálculo. Use as setas para navegar e mais ou menos para aj
 <div class="controls">{filters}</div></div>{timeline}"""
     workspace = f'<main id="origem" class="graph-workspace">{board}' if with_graph else masthead
     dashboard = """<section class="floating-window aggregate-window" id="aggregate-window"
-aria-label="Projeção acumulada" hidden>
-<div class="window-titlebar"><h2>Projeção acumulada</h2>
+aria-label="Acumulado no corte" hidden>
+<div class="window-titlebar"><h2>Acumulado no corte</h2>
 <div class="window-actions">
 <button type="button" id="open-aggregate-chart" aria-controls="aggregate-chart-window" aria-expanded="false"
 aria-label="Comparar acumulado por corte" title="Comparar acumulado por corte">
@@ -133,7 +146,8 @@ aria-label="Comparar acumulado por corte" title="Comparar acumulado por corte">
 <div class="aggregate-controls"><label for="aggregate-start">De<input type="month" id="aggregate-start"></label>
 <label for="aggregate-end">Até<input type="month" id="aggregate-end"></label></div>
 <strong id="aggregate-mean">—</strong>
-<p id="aggregate-range"></p><p id="aggregate-split"></p></div></section>
+<p id="aggregate-revision"></p><p id="aggregate-range"></p><p id="aggregate-split"></p><p id="aggregate-result" aria-live="polite"></p>
+<button type="button" id="aggregate-monthly" hidden>Ver este corte na seleção mês a mês</button></div></section>
 <section class="floating-window aggregate-chart-window" id="aggregate-chart-window"
 aria-label="Acumulado por corte" hidden>
 <div class="window-titlebar"><h2>Acumulado por corte</h2>
@@ -143,10 +157,10 @@ aria-label="Acumulado por corte" hidden>
 <div class="legend cumulative-legend">
 <span class="cumulative-projection">Projeção acumulada</span><span class="cumulative-actual">Realizado</span>
 <span class="cumulative-error">Erro · realizado − projeção</span></div>
-<div id="aggregate-chart" class="cumulative-chart" aria-hidden="true"></div>
+<div id="aggregate-chart" class="cumulative-chart" role="group" aria-label="Escolher um corte"></div>
 <p id="aggregate-chart-note" aria-live="polite"></p>
 <details class="help"><summary>Valores por corte</summary><div class="scroll">
-<table><thead><tr><th>Corte</th><th>Projeção</th><th>Realizado</th><th>Erro</th><th>Erro absoluto %</th></tr></thead>
+<table><thead><tr><th>Corte</th><th>Projeção</th><th>Variação mensal</th><th>Realizado</th><th>Erro</th><th>Erro absoluto %</th></tr></thead>
 <tbody id="aggregate-chart-rows"></tbody></table></div></details>
 </div></section>
 <section class="floating-window mae-window" id="mae-window" aria-label="MAE do backtest" hidden>

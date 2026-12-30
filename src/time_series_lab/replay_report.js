@@ -1,7 +1,9 @@
 (() => {
   const payload = JSON.parse(document.getElementById('replay-data').textContent);
+  // The monthly analysis reselects independently at each origin. Keep archived issues available for audit.
+  const initialView = payload.monthly_view || payload;
   let {series: groups, graphs, selections, reference_cutoff, historical_source, closing_cutoff,
-    mode, history_mode, policy_updates} = payload;
+    mode, history_mode, policy_updates} = initialView;
   const policy = document.getElementById('policy');
   const series = document.getElementById('replay-series');
   const cutoff = document.getElementById('replay-cutoff');
@@ -39,6 +41,7 @@
   let inspection, preview, previewModel, inspectionKey;
   const menu = document.getElementById('board-menu');
   const graphView = document.getElementById('graph-view');
+  if (graphView) graphView.value = payload.monthly_view ? 'monthly' : 'primary';
   const openSeries = replayWindow('series-window', () => drawing(currentRows));
   replayWindow('models-window', drawModelPicker);
   const openModelDetail = replayWindow('model-detail-window', showModelDetail);
@@ -49,7 +52,9 @@
     if (event.key === 'Escape') drawing(currentRows);
   });
   const updateMetrics = createReplayMetrics(groups, selections, fmt, graphs, errors => graph?.setErrors(errors),
-    {forecastOnly: payload.forecast_only_window, calendarWindow: payload.calendar_window});
+    {forecastOnly: initialView.forecast_only_window, calendarWindow: initialView.calendar_window,
+     monthsAhead: initialView.horizon, monthly: initialView.mode === 'reselection',
+     monthlyGraphs: payload.monthly_view?.graphs});
   const graph = createReplayGraph(node => {
     const index = groups.findIndex(item => item.policy === policy.value && item.name === node.series && item.label === nodeLabel(node));
     inspectedOperation = index < 0 ? node.id : null;
@@ -416,11 +421,13 @@
       return;
     }
     if (mode === 'reselection') {
-      note.textContent = 'Seleção mês a mês · ajuste completo antes de emitir';
+      const steps = snapshot?.aggregate.windows.length;
+      note.textContent = history_mode === 'revised' ? 'Seleção mensal · base revisada' : 'Seleção mensal · dados até o corte';
+      note.textContent += steps ? ' · ' + steps + ' meses' : ' · sem emissão';
       modeNote.textContent = history_mode === 'revised'
         ? 'Base revisada. O treino pode incluir correções divulgadas depois do corte.'
         : 'Cada corte usa o prefixo inicial e as atualizações disponíveis até aquele mês.';
-      detail.textContent = 'A busca de modelos é feita todo mês.';
+      detail.textContent = snapshot?.failure || 'O modelo é escolhido novamente a cada corte.';
       return;
     }
     if (!refit) {
@@ -510,7 +517,9 @@
       return;
     }
     if (preview) currentRows = currentRows.map(row => {
-      const [mean, lower, upper, crps] = preview.future[row.horizon - 1];
+      const alternative = preview.future[row.horizon - 1];
+      if (!alternative) return {...row, mean: null, lower: null, upper: null, crps: null, covered: null};
+      const [mean, lower, upper, crps] = alternative;
       return {...row, mean, lower, upper, crps: crps ?? null,
         covered: row.actual === null ? null : lower <= row.actual && row.actual <= upper};
     });
@@ -584,7 +593,8 @@
     const mostScored = cuts.reduce((best, cut) => (sizes.get(cut) || 0) >= (sizes.get(best) || 0) ? cut : best);
     cutoff.replaceChildren(...cuts.map(value => new Option(date(value), value)));
     slider.max = Math.max(0, cuts.length - 1);
-    cutoff.value = cuts.includes(old) ? old : cuts.includes(reference_cutoff) ? reference_cutoff : mostScored;
+    const preferred = mode === 'reselection' ? cuts.at(-1) : reference_cutoff;
+    cutoff.value = cuts.includes(old) ? old : cuts.includes(preferred) ? preferred : mostScored;
     drawCutoff({reveal});
   }
 
@@ -621,7 +631,7 @@
     inspectionKey = null;
     loadPolicies();
     showScreening.setSelections(selections);
-    updateMetrics.setView(groups, selections, graphs, view.forecast_only_window, view.calendar_window);
+    updateMetrics.setView(groups, selections, graphs, view.forecast_only_window, view.calendar_window, view.horizon);
     loadSeries(former);
     if (menu) menu.open = false;
   });
@@ -652,7 +662,10 @@
   });
   modelInput?.addEventListener('change', drawModelPicker);
   if (modelHorizon) {
-    modelHorizon.append(...Array.from({length: 24}, (_, i) => new Option('H' + (i + 1), i + 1)));
+    // Candidate scores come from the selection backtest, independently of the issue horizon.
+    const selectionHorizon = Math.max(24, ...[payload, payload.monthly_view].flatMap(item =>
+      Object.values(item?.selections || {}).flatMap(s => (s.inputs || []).map(c => c.by_horizon?.length || 0))));
+    modelHorizon.append(...Array.from({length: selectionHorizon}, (_, i) => new Option('H' + (i + 1), i + 1)));
     modelHorizon.addEventListener('change', drawModelPicker);
   }
   modelReset?.addEventListener('click', () => { preview = previewModel = null; resetInspectionWindows(); drawCutoff(); });
@@ -666,4 +679,9 @@
   new ResizeObserver(() => drawing(currentRows)).observe(canvas);
   document.addEventListener('replay:zoom', () => drawing(currentRows));
   loadSeries();
+  if (mode === 'reselection' && document.getElementById('open-aggregate') &&
+      document.getElementById('aggregate-gaps').hidden) {
+    document.getElementById('open-aggregate').click();
+    slider.focus({preventScroll: true});
+  }
 })();

@@ -19,14 +19,15 @@ class OperationalFitError(IneligibleModelError):
         super().__init__(" | ".join(f"{r['input']} ({r['family']}): {r['reason']}" for r in rejections))
 
 
-def fit_for_issue(engine, series, name, spec, seed, fits, factor=None, fit_builder=None):
+def fit_for_issue(engine, series, name, spec, seed, fits, factor=None, fit_builder=None, horizon=24):
     key = (name, _spec_id(spec))
     if key not in fits:
         try:
             fit = (fit_builder(name, series, spec) if fit_builder is not None
                    else engine._make_run(series, spec))
             # Match composition's seed and horizon for eligibility checks on stochastic adapters.
-            adapter_for(engine.models, spec).forecast(fit, 24, seed=_origin_seed(seed, series.cutoff, "publication", name))
+            stream = _origin_seed(seed, series.cutoff, "publication", name)
+            adapter_for(engine.models, spec).forecast(fit, horizon, seed=stream)
         except IneligibleModelError as error:
             fits[key] = str(error)
         else:
@@ -38,9 +39,9 @@ def fit_for_issue(engine, series, name, spec, seed, fits, factor=None, fit_build
 
 
 def resolve_fit(engine, series, name, preferred, seed, fits, rejections, declaration=None, factor=None,
-                fit_builder=None):
+                fit_builder=None, horizon=24):
     try:
-        return fit_for_issue(engine, series, name, preferred, seed, fits, factor, fit_builder)
+        return fit_for_issue(engine, series, name, preferred, seed, fits, factor, fit_builder, horizon)
     except IneligibleModelError as error:
         fallback = effective_fallback(engine, series, preferred)
         entry = {"input": name, "series_id": series.series_id, "cutoff": series.cutoff,
@@ -55,7 +56,7 @@ def resolve_fit(engine, series, name, preferred, seed, fits, rejections, declara
             if spec == preferred or spec.family not in engine.models.families:
                 continue
             try:
-                replacement = fit_for_issue(engine, series, name, spec, seed, fits, factor, fit_builder)
+                replacement = fit_for_issue(engine, series, name, spec, seed, fits, factor, fit_builder, horizon)
             except IneligibleModelError as failure:
                 entry.setdefault("fallback_rejections", []).append({"family": spec.family, "reason": str(failure)})
             else:
@@ -202,7 +203,7 @@ def qualify_factor_levels(engine, outputs, state, reference, names, root, public
                 continue
             try:
                 fit = engine._make_run(histories[name], spec)
-                dist = adapter_for(engine.models, spec).forecast(fit, 24, seed=state["seed"])
+                dist = adapter_for(engine.models, spec).forecast(fit, state.get("issue_horizon", 24), seed=state["seed"])
             except IneligibleModelError:
                 continue
             rule = publication.inputs[name]

@@ -96,7 +96,7 @@ def validate_snapshot(app, state, specs, *, version_id=None):
     }
     if policy:
         metadata["publication_policy"] = asdict(policy)
-    forecast = compose_outputs(engine, outputs, model_ref=run, horizon=24, n_paths=state["n_paths"],
+    forecast = compose_outputs(engine, outputs, model_ref=run, horizon=state.get("issue_horizon", 24), n_paths=state["n_paths"],
                                seed=state["seed"], scenario=None, metadata=metadata,
                                persist=False, balanced=bool(policy and policy.balanced), marginal_means=means,
                                fitted_runs=fits)
@@ -125,7 +125,7 @@ def comparison_table(forecast, previous):
                     comparison = previous.distributions.get(name)
             old_lo, old_hi = comparison.quantile([.025, .975]) if comparison else (np.nan, np.nan)
             frames.append(pd.DataFrame({
-                "scope": scope, "name": name, "target": forecast.targets, "horizon": np.arange(1, 25),
+                "scope": scope, "name": name, "target": forecast.targets, "horizon": np.arange(1, len(forecast.targets) + 1),
                 "mean": distribution.mean, "lower_95": lo, "upper_95": hi, "width_95": hi - lo,
                 "published_mean": comparison.mean if comparison else np.nan,
                 "published_lower_95": old_lo, "published_upper_95": old_hi, "published_width_95": old_hi - old_lo,

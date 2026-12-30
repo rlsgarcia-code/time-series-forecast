@@ -7,7 +7,7 @@ import pytest
 
 from time_series_lab import (
     BacktestConfig, CompositionPolicy, EmpiricalLevelSpec, HierarchyNode, HierarchyVersion,
-    InputCandidatePolicy, KnownVintage, MedianSpec, MonthlyData, MonthlyWorkflow, open_engine,
+    InputCandidatePolicy, KnownVintage, MedianSpec, MonthlyData, MonthlyWorkflow, ValidationError, open_engine,
 )
 
 
@@ -21,14 +21,14 @@ OPTIONS = dict(start="2025-01-31", end="2025-12-31", evaluation_end="2026-12-31"
                calendar_window=("2026-01", "2026-12"))
 
 
-def _initialize(engine):
+def _initialize(engine, *, issue_horizon=24):
     app = MonthlyWorkflow(engine, formulas=FORMULAS)
     months = pd.date_range("2022-01-31", "2026-12-31", freq="ME", tz="UTC")
     x = pd.Series(20 + np.arange(len(months)) / 2 + 3 * np.sin(np.arange(len(months))),
                   index=months, name="x")
     app.sync_workflow(
         "budget", TREE, MonthlyData(x.to_frame(), initial_cutoff=months[-1]),
-        n_paths=100, backtest=BacktestConfig(24, horizon=24, step=3),
+        n_paths=100, backtest=BacktestConfig(24, horizon=24, step=3), issue_horizon=issue_horizon,
         composition_policy=CompositionPolicy(1, 1, n_backtest_paths=100, coverage_range=None),
         input_policies={"x": InputCandidatePolicy((EmpiricalLevelSpec(), MedianSpec(6)))},
     )
@@ -78,9 +78,22 @@ def test_sync_and_report_closes_december_and_only_selects_missing_monthly_cuts(t
         past = report.cells.query("cutoff == @november and horizon == 1 and output == 'total' and kind == 'point'")
         assert past.actual.item() == 130.
         assert receipt["scores"][0]["innovation"] == pytest.approx(130. - previous.distributions["total"].mean[0])
+        # The archived backtest ended in November. December closed later.
+        origin = next(g for g in reversed(report.graphs) if g["update"]["kind"] == "archived_backtest")
+        cut = origin["cutoff"]
+        assert len(origin["aggregate"]["windows"]) == months.get_loc(november) - months.get_loc(cut)
+        closed = report.cells.query("cutoff == @cut and target == @december and output == 'total' and kind == 'point'")
+        assert closed.actual.item() == 130. and closed["mean"].isna().all()
+        marginal = report.input_levels.query("cutoff == @cut and target == @december and input == 'x'")
+        assert marginal.actual.item() == 40. and marginal["mean"].isna().all()
+        monthly = report.monthly_view.cells.query(
+            "cutoff == @cut and target == @december and output == 'total' and kind == 'point'"
+        )
+        assert monthly.actual.item() == 130. and monthly["mean"].notna().all()
         html = report.to_html(tmp_path / "backtest.html")
         payload = json.loads(re.search(r'id="replay-data">(.*?)</script>', html, re.S)[1])
         assert payload["historical_source"] == "published"
+        assert payload["monthly_view"]["horizon"] == 48
         assert payload["monthly_view"]["graphs"][-1]["cutoff"].startswith("2025-12")
 
         receipts, repeated = app.sync_and_report("budget", TREE, updated, **options)
@@ -131,6 +144,8 @@ def test_monthly_reselection_projects_fixed_2026_window_and_reopens(tmp_path, mo
         html = report.to_html(tmp_path / "selecao-2025.html")
         body = json.loads(re.search(r'id="replay-data">(.*?)</script>', html, re.S)[1])
         assert body["calendar_window"] == ["2026-01", "2026-12"]
+        assert body["horizon"] == 48
+        assert len(body["graphs"][0]["aggregate"]["windows"]) == 48
         assert body["forecast_only_window"] and len(body["graphs"]) == 12
         assert "selecionados antes de cada emissão" in html
         combined = app.evaluate_selected_models(
@@ -140,6 +155,9 @@ def test_monthly_reselection_projects_fixed_2026_window_and_reopens(tmp_path, mo
         combined_html = combined.to_html()
         combined_data = json.loads(re.search(r'id="replay-data">(.*?)</script>', combined_html, re.S)[1])
         assert combined_data["mode"] == "fixed"
+        assert combined_data["horizon"] == 24 and combined_data["monthly_view"]["horizon"] == 48
+        assert combined_html.index("value='monthly'") < combined_html.index('value="primary"')
+        assert 'id="aggregate-year"' in combined_html and 'id="compare-year"' in combined_html
         assert combined_data["monthly_view"]["mode"] == "reselection"
         assert len(combined_data["monthly_view"]["graphs"]) == 12
         assert 'id="graph-view-note"' in combined_html
@@ -230,7 +248,7 @@ def test_monthly_reselection_resumes_committed_cuts(tmp_path, monkeypatch):
 
 
 def test_missing_historical_vintage_creates_a_gap_without_stopping(tmp_path):
-    dates = pd.date_range("2022-01-31", "2028-12-31", freq="ME", tz="UTC")
+    dates = pd.date_range("2022-01-31", "2029-03-31", freq="ME", tz="UTC")
     end = pd.Timestamp("2026-12-31", tz="UTC")
     observed = dates[dates <= end]
     values = pd.DataFrame({"x": np.arange(len(observed), dtype=float) + 5., "known": 2.}, index=observed)
@@ -247,10 +265,15 @@ def test_missing_historical_vintage_creates_a_gap_without_stopping(tmp_path):
             composition_policy=CompositionPolicy(1, 1, n_backtest_paths=100, coverage_range=None),
             input_policies={"x": InputCandidatePolicy((EmpiricalLevelSpec(),))},
         )
-        report = app.run_monthly_reselection("budget", **(OPTIONS | {"end": "2025-03-31"}))
+        options = OPTIONS | {"end": "2025-03-31"}
+        limited = app.run_monthly_reselection("budget", **options, horizon=24)
+        assert limited.events.status.tolist() == ["not_published", "published", "published"]
+        report = app.run_monthly_reselection("budget", **options)
         assert report.events.status.tolist() == ["not_published", "published", "published"]
-        assert "calendário" in report.events.failure.iloc[0]
+        assert "calendário" in report.events.failure.iloc[0] and "48 meses" in report.events.failure.iloc[0]
         assert report.cells.loc[report.cells.cutoff.dt.month == 1, "mean"].isna().all()
+        assert report.graphs[0]["calendar_gaps"] == {"known": [delayed_target]}
+        assert "calendar_gaps" not in report.graphs[1]
         assert len(report.graphs) == 3
 
 
@@ -268,3 +291,49 @@ def test_late_vintage_availability_is_preserved_in_selection_folds():
     before, after = _information_sets(state, batches, dates[2:4], "as_of")
     assert [(row.as_of, row.value) for row in before[2]] == [(dates[0], 2.)]
     assert [(row.as_of, row.value) for row in after[2]] == [(dates[0], 2.), (dates[3], 3.)]
+
+
+def test_monthly_reselection_projects_2027_from_2025_and_reuses_saved_paths(tmp_path):
+    database = tmp_path / "four_years.sqlite3"
+    window = ("2027-01", "2027-12")
+    with open_engine(database) as engine:
+        app, _ = _initialize(engine)
+        latest = app.get_latest_forecast("budget")
+        report = app.run_monthly_reselection("budget", **(OPTIONS | {"calendar_window": window}))
+        annual = report.cells.query("output == 'total' and kind == 'cumulative'")
+        assert annual.horizon.tolist() == list(range(35, 23, -1))
+        assert annual.first_horizon.tolist() == list(range(24, 12, -1))
+        assert annual.actual.isna().all() and annual["mean"].notna().all()
+        assert report.cells.query("kind == 'point'").horizon.max() == 48
+        assert report.input_levels.horizon.max() == 48
+        assert len(latest.targets) == 24 and app.get_latest_forecast("budget").forecast_id == latest.forecast_id
+        for row in annual.itertuples():
+            cut_id = report.events.loc[report.events.cutoff == row.cutoff, "analysis_cut_id"].item()
+            stored = app.repository.get_monthly_analysis_cut(cut_id)["forecast"]
+            sums = stored.paths["total"][:, row.first_horizon - 1:row.horizon].sum(axis=1)
+            assert row.mean == pytest.approx(sums.mean())
+            assert [row.lower, row.upper] == pytest.approx(np.quantile(sums, [.025, .975]))
+        analysis_id = report.analysis_id
+        short = app.run_monthly_reselection("budget", **(OPTIONS | {"end": "2025-01-31"}), horizon=24)
+        assert short.computed_cuts == 1 and short.cells.horizon.max() == 24
+        assert short.events.analysis_cut_id.iloc[0] != report.events.analysis_cut_id.iloc[0]
+    with open_engine(database) as engine:
+        reader = MonthlyWorkflow(engine, formulas={})
+        reopened = reader.get_monthly_reselection("budget", analysis_id, calendar_window=("2027-01", "2028-12"))
+        assert reopened.reused_cuts == 12
+        assert reopened.cells.query("kind == 'cumulative'").horizon.max() == 47
+        assert reopened.events.forecast_id.tolist() == report.events.forecast_id.tolist()
+        with pytest.raises(ValidationError, match="horizon"):
+            reader.run_monthly_reselection("budget", **OPTIONS, horizon=49)
+
+
+def test_operational_horizon_persists_independently_of_candidate_scoring(tmp_path):
+    db = tmp_path / "long.sqlite3"
+    with open_engine(db) as engine:
+        app, x = _initialize(engine, issue_horizon=48)
+        assert len(app.get_latest_forecast("budget").targets) == 48
+    with open_engine(db) as engine:
+        app = MonthlyWorkflow(engine, formulas=FORMULAS)
+        report = app.evaluate_selected_models("budget", historical="published")
+        assert report.graphs[-1]["cutoff"] == x.index[-1]
+        assert len(report.graphs[-1]["aggregate"]["windows"]) == 48

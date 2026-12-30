@@ -83,6 +83,17 @@ def graph_snapshot(tree, graph, realized):
                       for key, node in nodes.items()], "edges": edges}
 
 
+def missing_calendar(available, cutoff, horizon):
+    """Only targets whose known value was unavailable at this origin."""
+    targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=horizon, freq="ME")
+    gaps = {}
+    for name, dates in available.items():
+        missing = [date for date in targets if date not in dates]
+        if missing:
+            gaps[name] = missing
+    return gaps
+
+
 def history_and_windows(expression, history, forecast, output):
     """Values available at the cutoff and quantiles of forecast sums for any window."""
     leaves = collect_leaves({output: expression})
@@ -97,7 +108,15 @@ def history_and_windows(expression, history, forecast, output):
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                 totals = evaluate_outputs({output: expression}, values)[output][0]
         except (ValidationError, FloatingPointError):
-            pass  # Keep the future forecast available even when the retrospective formula is undefined.
+            # A single undefined ratio must not erase the valid months of the same leaf.
+            for i, date in enumerate(dates):
+                try:
+                    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                        point = {key: data[:, i:i + 1] for key, data in values.items()}
+                        totals = evaluate_outputs({output: expression}, point)
+                except (ValidationError, FloatingPointError):
+                    continue
+                observed.append([date, float(totals[output][0, 0])])
         else:
             observed = [[date, float(total)] for date, total in zip(dates, totals, strict=True)]
     paths = forecast.paths.get(output) if forecast is not None else None

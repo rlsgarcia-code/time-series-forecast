@@ -16,6 +16,7 @@ from .execution_trace import event as trace_event
 from .monthly_workflow import MonthlyWorkflow
 from .publication import PublicationPolicy
 from .replay import ReplayReport, _date, _evaluate, _graph_cut, _journal, _level_rows, _summaries
+from .replay_graph import missing_calendar
 from .sqlite_repository import SQLiteRepository
 
 
@@ -41,11 +42,11 @@ def _project(app, state, tree, histories, known, vintages, cutoff, specs, anchor
         else:
             repo.update_series(series, expected_revision=previous.revision)
 
-    targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=24, freq="ME")
-    horizon = 24
+    targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=state.get("issue_horizon", 24), freq="ME")
+    horizon = len(targets)
     variables = {name: app.engine.variable(name, series.series_id) for name, series in histories.items()}
     for name, available in vintages.items():
-        horizon = min(horizon, next((i for i, target in enumerate(targets) if target not in available), 24))
+        horizon = min(horizon, next((i for i, target in enumerate(targets) if target not in available), len(targets)))
         values = known[name] | {target: available[target] for target in targets if target in available}
         variables[name] = app.engine.variable(name, pd.Series(values, dtype=float).sort_index(), mode="known")
     if not horizon:
@@ -348,7 +349,15 @@ def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end,
                 event.update(refit=publication_receipt.get("refit", {}), monitoring=closing["scores"] if closing else (),
                              review_recommended=closing["review_recommended"] if closing else False)
             events.append(event)
-            targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=24, freq="ME")
+            targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=state.get("issue_horizon", 24), freq="ME")
+            if published and archived_actuals is not None:
+                # Keep the original selection pairs. New closes supply actuals only,
+                # never additional trajectories beyond the archived horizon.
+                leaves = {name: collect_leaves({name: expr}) for name, expr in graph.items()}
+                for target in targets[len(forecast.targets):]:
+                    if target in observations:
+                        score_observations[target] = observations[target]
+                        archived_actuals[target] = _partial_actuals(graph, leaves, observations[target][1])
             actuals = _point_rows(graph, targets, forecast, score_observations, event, cells, archived_actuals)
             _level_rows(forecast, event, score_observations, targets,
                         dict.fromkeys(specs, "forecast") | dict.fromkeys(known, "known"), levels)
@@ -358,6 +367,8 @@ def evaluate_selected_models(source, wid, *, base_date, forecast_id, start, end,
                 model_previews=False, screening=cutoff == reference, selection=cut_selection,
                 inspection=is_edition or not archived,
             ))
+            if not is_edition and not archived and (forecast is None or len(forecast.targets) < len(targets)):
+                graphs[-1]["calendar_gaps"] = missing_calendar(vintages, cutoff, len(targets))
             if published and is_edition:
                 graphs[-1]["update"]["review_recommended"] = event["review_recommended"]
                 graphs[-1]["update"]["monitoring"] = [

@@ -36,6 +36,51 @@ Se você já recebeu o wheel dessa revisão, instale o arquivo diretamente.
 python -m pip install /caminho/para/time_series_lab-0.5.0-py3-none-any.whl
 ```
 
+### Rode o fluxo mensal com um import
+
+Com o ambiente Python do projeto ativo, execute na raiz do repositório.
+No macOS, o segundo comando abre o painel offline.
+
+```bash
+python -m examples.fluxo_mensal
+open saida_lab/backtest.html
+```
+
+O [script mensal](examples/fluxo_mensal.py) importa [dados sintéticos](examples/dados_mensais.py)
+e usa `MonthlyWorkflow.sync_and_report` para criar ou retomar o fluxo no SQLite
+`saida_lab/forecast.sqlite3`. O painel abre no acumulado de 2027. Mova o
+controle de corte de janeiro a março de 2025 para ver a projeção de cada mês
+para o mesmo ano. A seleção mensal projeta 48 meses por corte.
+
+Na primeira execução com uma base nova, janeiro é o corte inicial. O motor
+fecha fevereiro e março e calcula os três cortes. Execute o mesmo comando
+novamente com os mesmos dados para conferir a reutilização.
+
+```text
+Novos fechamentos: 0
+Cortes calculados: 0 · reutilizados: 3
+```
+
+Para usar a sua base, troque o import de `examples.dados_mensais` no script
+pelo módulo da aplicação. Por exemplo:
+
+```python
+from minha_base import arvore, dados, formulas
+```
+
+O módulo deve exportar `dados` como `MonthlyData`, `arvore` como `HierarchyVersion`
+e `formulas` como um dicionário de funções por par `(id_da_formula, versao)`.
+Ajuste `workflow_id`, `monthly_start` (primeiro corte simulado) e
+`calendar_window` (período inicial do acumulado). O exemplo espaça as origens
+do backtest interno em seis meses para acelerar a comparação de candidatos.
+Remova o argumento `backtest` para usar o padrão da biblioteca na criação do fluxo.
+
+**A cada fechamento**, acrescente os novos meses aos realizados e execute o
+mesmo comando. Mantenha o SQLite, o `workflow_id` e o `initial_cutoff` originais.
+Para entradas conhecidas, forneça os 48 meses futuros de cada corte e registre
+em `as_of` quando cada valor ficou disponível.
+Veja o [guia da seleção mensal](docs/retrospectiva_e_selecao_mensal.md).
+
 ### Rode com seus dados, sua árvore e suas fórmulas
 
 Salve o código abaixo como `meu_forecast.py` na sua aplicação. Aqui a origem é
@@ -110,13 +155,19 @@ com a emissão de novembro, calcula a inovação (realizado menos média previst
 e a surpresa `z` a partir do PIT. CUSUM e EWMA acompanham o `z`. O recibo
 registra os sinais e a recomendação de revisão.
 A cadência padrão reestima os parâmetros vigentes em dezembro e tenta emitir
-os próximos 24 meses. O grafo abre na emissão válida mais recente e mantém
-novembro no slider. Se dezembro ficar sem emissão, o grafo preserva novembro
-e sinaliza a lacuna.
+os próximos 24 meses. Com a análise mensal salva, o grafo abre em
+**Seleção mês a mês**, no último corte simulado. Escolha **2027** em **Acumulado
+de** e mova o slider por 2025 para acompanhar quanto o modelo de cada mês
+projetava para o mesmo ano. **Comparar cortes** mostra as projeções lado a lado.
+Clique em uma barra para abrir o corte e consultar a variação desde o mês anterior.
+Para consultar as emissões originais, use **Backtest → Visão → Emissões e backtest**.
 
-Em **Backtest → Visão**, alterne entre **Emissões e backtest** e **Seleção mês
-a mês**. A segunda visão roda automaticamente desde `monthly_start` até o
-último fechamento. Na primeira execução, o Lab calcula os cortes que faltam.
+A simulação mensal projeta **48 meses por corte** desde `monthly_start`.
+Para abrir diretamente em 2027, informe `calendar_window=("2027-01", "2027-12")`.
+O slider usa os resultados embutidos no HTML e funciona offline.
+Você pode definir `monthly_horizon=24` em `sync_and_report` ou `horizon=24` em
+`run_monthly_reselection`. A emissão operacional continua com 24 meses por padrão.
+Na primeira execução, o Lab calcula os cortes que faltam.
 Com dezembro, reaproveita os cortes anteriores, pontua suas previsões com o
 novo realizado e calcula a seleção de dezembro. Para manter um intervalo
 fixo de emissões, por exemplo os cortes de 2025 projetando jan–dez/2026,
@@ -179,10 +230,10 @@ aberta e a origem dos resultados.
   H1 a H24 e **H13–H24** mostram MAE, CRPS, viés, cobertura e pares avaliáveis
   por candidato quando há realizados. A projeção exibida no grafo vem dos
   vencedores. **MAE**, na barra do grafo, mostra o erro por nível e saída.
-- **Acumulado e Δ.** Defina **De–Até** em **Acumulado**. O indicador **Δ** nos nós
-  previstos e agregados mostra realizado menos projeção para a janela e o
-  corte escolhidos. Um traço indica que falta previsão ou realizado para
-  completar a janela.
+- **Acumulado e Δ.** Escolha **De–Até** e mova o slider. O HTML soma o realizado
+  até o corte com a previsão daquele corte para os meses seguintes. As datas
+  escolhidas ficam fixas. O painel mostra a composição do total, a faixa de 95%
+  e o desvio dos meses já comparáveis. [Exemplo offline com corte em novembro](docs/retrospectiva_e_selecao_mensal.md#acumulado-offline-com-um-corte-móvel).
 - **Inspeção.** Amplie o gráfico para ver o treino e o ajuste disponível.
   A ficha do modelo emitido mostra sua formulação e seus parâmetros.
   A simulação interativa de parâmetros exige um replay com prévias calculadas.
@@ -220,7 +271,7 @@ com o histórico revisado é exploratória.
 `run_monthly_backtest()` usa o diário desse ID em uma base isolada para comparar
 políticas operacionais, como as frequências de reestimação dos parâmetros.
 O caso base usa `sync_and_report()`, que lê as emissões e o backtest arquivados
-e chama `run_monthly_reselection()` para atualizar a segunda visão.
+e chama `run_monthly_reselection()` para atualizar a visão padrão.
 
 O mesmo fluxo aceita outras fórmulas, grupos e entradas. Se todas as entradas
 forem previstas, omita `known` e `vintages`. Para declarar exatamente as famílias

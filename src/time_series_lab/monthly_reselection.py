@@ -13,16 +13,17 @@ from .composition import CompositionPolicy, ForecastVariable, _UnavailableVintag
 from .contracts import BacktestConfig, IneligibleModelError, TimeSeries, ValidationError, content_id
 from .engine import ForecastEngine
 from .execution_trace import event
-from .monthly_workflow import KnownVintage, MonthlyWorkflow
+from .monthly_workflow import KnownVintage, MonthlyWorkflow, _validate_issue_horizon
 from .publication import PublicationPolicy
 from .replay import ReplayReport, _date, _evaluate, _graph_cut, _journal, _level_rows, _summaries
+from .replay_graph import missing_calendar
 from .retrospective import _month_number, _partial_actuals
 from .sqlite_repository import SQLiteRepository
 
 
 _LABEL = "Seleção antes de cada emissão"
 # Increment when changing the information set, cut computation or cut artifact.
-_CUT_VERSION = 1
+_CUT_VERSION = 2
 
 
 def _vintage_key(vintage):
@@ -47,7 +48,7 @@ def _apply_rows(snapshot, batch):
         snapshot[name][target] = value
 
 
-def _information_sets(state, batches, cuts, history_mode):
+def _information_sets(state, batches, cuts, history_mode, horizon=24):
     names = (*state["series"], *state["known"])
     observed, current = ({name: {} for name in names} for _ in range(2))
     for batch in batches:
@@ -73,7 +74,7 @@ def _information_sets(state, batches, cuts, history_mode):
             batch = next(pending, None)
         while next_vintage < len(vintages) and vintages[next_vintage][0] <= cutoff:
             next_vintage += 1
-        limit = cutoff + pd.offsets.MonthEnd(24)
+        limit = cutoff + pd.offsets.MonthEnd(horizon)
         available = {_vintage_key(row): row for _, row in vintages[:next_vintage] if row.target <= limit}
         prefix = {name: {target: value for target, value in values.items() if target <= cutoff}
                   for name, values in training.items()}
@@ -102,7 +103,7 @@ def _compute_cut(source, wid, state, tree, hierarchy_id, prefix, known_vintages,
                 raise IneligibleModelError("sem realizado no corte para " + ", ".join(sorted(missing)))
             try:
                 app._calendar(app._merge_vintages({name: {} for name in state["known"]}, known_vintages),
-                              cutoff, cutoff)
+                              cutoff, cutoff, options["start"]["issue_horizon"])
             except ValidationError as exc:
                 raise IneligibleModelError(str(exc)) from exc
             for name, sid in state["series"].items():
@@ -132,6 +133,12 @@ def _compute_cut(source, wid, state, tree, hierarchy_id, prefix, known_vintages,
             options["start"]["candidate_policy"].significance_level,
             model_previews=False, screening=not missing, selection=selection,
         )
+        if forecast is None:
+            available = {name: set() for name in state["known"]}
+            for row in known_vintages:
+                if row.as_of <= cutoff:
+                    available[row.input_name].add(row.target)
+            snapshot["calendar_gaps"] = missing_calendar(available, cutoff, options["start"]["issue_horizon"])
         selected_specs = {name: repr(spec) for name, spec in selection.selected_specs.items()} if selection else {}
         effective_specs = ({name: engine.get_model_run(ref).spec for name, ref in forecast.selected_model_runs.items()}
                            if forecast else {})
@@ -160,11 +167,12 @@ def _score_cut(artifact, score_data, window, cells, levels):
     snapshot = artifact["graph"]
     outputs = score_data["outputs"][cut["hierarchy_id"]]
     observations = score_data["inputs"]
-    targets = pd.date_range(cut["cutoff"] + pd.offsets.MonthEnd(), periods=24, freq="ME")
+    horizon = score_data.get("horizon", 24)  # Older analyses contain 24 targets.
+    targets = pd.date_range(cut["cutoff"] + pd.offsets.MonthEnd(), periods=horizon, freq="ME")
     _level_rows(forecast, cut, observations, targets, score_data["modes"], levels)
     span = calendar_slice(targets, window) if window is not None else None
     cumulative = [("cumulative", span.start, span.stop)] if span is not None else []
-    spans = [("point", h, h + 1) for h in range(24)] + cumulative
+    spans = [("point", h, h + 1) for h in range(horizon)] + cumulative
     for node in snapshot["nodes"]:
         if "depth" not in node:
             continue
@@ -214,7 +222,8 @@ def load_monthly_reselection(repository, wid, analysis_id, calendar_window=None,
 
 
 def run_monthly_reselection(source, wid, *, start, end, evaluation_end, calendar_window, history_mode, n_paths,
-                            backtest, candidate_policy, composition_policy, input_policies):
+                            backtest, candidate_policy, composition_policy, input_policies, horizon=48):
+    _validate_issue_horizon(horizon)
     if history_mode not in ("as_of", "revised"):
         raise ValidationError("history_mode deve ser as_of ou revised")
     state, batches, trees, metadata = _journal(source, wid)
@@ -235,7 +244,7 @@ def run_monthly_reselection(source, wid, *, start, end, evaluation_end, calendar
                                    store_backtest_paths=False),
         input_policies=config.get("input_policies") if input_policies is None else dict(input_policies),
         publication_policy=PublicationPolicy(**contract) if contract is not None else None,
-        seed=config["seed"], n_paths=count,
+        seed=config["seed"], n_paths=count, issue_horizon=horizon,
     )
     engine_config = replace(source.engine.config, pit_clip=state["pit_clip"])
     launch = {"start": start_options, "engine_config": engine_config, "metadata": metadata}
@@ -243,13 +252,13 @@ def run_monthly_reselection(source, wid, *, start, end, evaluation_end, calendar
     token = content_id("monthly_options", (launch, _versions(source.engine.models)))
     cuts = pd.date_range(start, end, freq="ME")
     event("monthly_reselection.setup", start=start, end=end, evaluation_end=last, calendar_window=window,
-          history_mode=history_mode, cuts=len(cuts), n_paths=count, n_cpus=source.engine.n_cpus)
-    inputs = _realizations(batches, min(last, end + pd.offsets.MonthEnd(24)), start)
+          history_mode=history_mode, horizon=horizon, cuts=len(cuts), n_paths=count, n_cpus=source.engine.n_cpus)
+    inputs = _realizations(batches, min(last, end + pd.offsets.MonthEnd(horizon)), start)
     outputs, cut_ids = {}, []
     computed = 0
     graph_cache = {}
     for index, (cutoff, (hierarchy_id, prefix, vintages)) in enumerate(
-        zip(cuts, _information_sets(state, batches, cuts, history_mode), strict=True), 1,
+        zip(cuts, _information_sets(state, batches, cuts, history_mode, horizon), strict=True), 1,
     ):
         tree = trees[hierarchy_id]
         if hierarchy_id not in graph_cache:
@@ -279,7 +288,7 @@ def run_monthly_reselection(source, wid, *, start, end, evaluation_end, calendar
     modes = dict.fromkeys(state["series"], "forecast") | dict.fromkeys(state["known"], "known")
     # User-facing actuals can be revised without changing any model or forecast.
     score_data = dict(inputs=inputs, outputs=outputs, modes=modes, history_mode=history_mode, evaluation_end=last,
-                      calendar_window=window)
+                      calendar_window=window, horizon=horizon)
     analysis_id = content_id("monthly_analysis", (wid, scope, cut_ids, score_data))
     repo.save_monthly_analysis(wid, analysis_id, scope, cut_ids, score_data)
     event("monthly_reselection.completed", analysis_id=analysis_id, computed_cuts=computed,

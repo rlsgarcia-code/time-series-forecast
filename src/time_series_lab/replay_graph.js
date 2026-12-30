@@ -23,10 +23,29 @@ function createReplayGraph(onSelect) {
       const score = errors.get(id);
       badge.hidden = !score;
       if (!score) continue;
-      const {error, period} = score;
-      badge.textContent = 'Δ ' + (error === null ? '—' : (error > 0 ? '+' : '') + fmt.format(error));
-      const label = (error === null ? 'Sem par para a janela completa' :
-        'Realizado − projeção: ' + fmt.format(error)) + ' · ' + period;
+      const {error, period, projection, actual, partialError, pairCount, futureMonths} = score;
+      if (score.subtotal) {
+        badge.textContent = 'Parcial ' + fmt.format(score.subtotal.value);
+        badge.title = 'Subtotal · ' + score.subtotal.label + ' · ' + period;
+        badge.setAttribute('aria-label', badge.title);
+        continue;
+      }
+      const amount = projection ?? actual;
+      const kind = projection !== null ? 'Projeção acumulada' : 'Realizado acumulado';
+      const signed = value => (value > 0 ? '+' : '') + fmt.format(value);
+      let reading = '—', description = 'Cobertura incompleta';
+      if (error !== null) {
+        reading = 'Δ ' + signed(error);
+        description = 'Realizado − projeção: ' + signed(error);
+      } else if (partialError != null) {
+        reading = 'Δ* ' + signed(partialError);
+        description = 'Desvio parcial em ' + pairCount + '/' + futureMonths + ' meses previstos: ' + signed(partialError);
+      } else if (amount !== null) {
+        reading = (projection !== null ? 'Σ ' : 'R ') + fmt.format(amount);
+        description = kind + ': ' + fmt.format(amount);
+      }
+      badge.textContent = reading;
+      const label = description + ' · ' + period;
       badge.title = label;
       badge.setAttribute('aria-label', label);
     }

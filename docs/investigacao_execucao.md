@@ -453,10 +453,11 @@ projeção e tem escala própria no mesmo gráfico. Janelas totalmente históric
 mostram apenas o realizado. Janelas incompletas ficam sem erro, e **Valores por
 corte** mostra os números exatos de cada barra.
 
-No grafo, **Δ** mostra o erro acumulado da emissão de cada entrada prevista,
-folha, grupo e total para o corte e a janela **De–Até**. Passe o mouse sobre
-o indicador para ver o valor e a janela. O traço indica ausência de previsão
-ou realizado para a janela completa. A prévia de modelo fica na inspeção.
+No grafo, **Σ** mostra a projeção acumulada e **R** o realizado. Com pares
+disponíveis, **Δ** indica realizado menos projeção na janela **De–Até** e
+`Δ*` compara só os meses posteriores ao corte que já têm os dois valores.
+Passe o mouse sobre o indicador para ver o período e a cobertura. O traço
+indica cobertura incompleta. A prévia de modelo fica na inspeção.
 
 O botão **MAE** abre o resumo em H1 por nível, ponderado pela quantidade de
 pares avaliáveis de cada saída. Na mesma janela, escolha o horizonte e consulte

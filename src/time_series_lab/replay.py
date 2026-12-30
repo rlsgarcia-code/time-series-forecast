@@ -20,6 +20,7 @@ from .monthly_data import MonthlyData
 from .monthly_workflow import HierarchyVersion, KnownVintage, MonthlyWorkflow, _is_month_end
 from .publication import PublicationPolicy
 from .refit import RefitPolicy
+from .replay_graph import missing_calendar
 from .selection_config import InputCandidatePolicy, MonthlySelectionObjective
 from .sqlite_repository import SQLiteRepository, _timestamp_key
 
@@ -291,7 +292,7 @@ def _start(app, wid, tree, snapshot, state, initial, metadata, policy):
     app.start_workflow(
         wid, tree, histories, known_actuals={n: pd.Series(snapshot[n]) for n in state["known"]},
         vintages=tuple(KnownVintage(**v) for v in initial["initial_vintages"]),
-        seed=config["seed"], n_paths=config["n_paths"],
+        seed=config["seed"], n_paths=config["n_paths"], issue_horizon=state.get("issue_horizon", 24),
         backtest=policy.backtest or BacktestConfig(**config["backtest"]),
         candidate_policy=policy.candidate_policy or CandidatePolicy(**config["candidate_policy"]),
         composition_policy=composition,
@@ -390,6 +391,7 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
     state = app._state(wid)
     history = {name: {} for name in (*state["series"], *state["known"])}
     next_batch = 0
+    known_dates = {name: {} for name in state["known"]}
     for index, event in enumerate(events, 1):
         cutoff = event["cutoff"]
         trace_event("replay.scoring.cut.started", index=index, total=len(events), month=cutoff)
@@ -401,7 +403,7 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
         if graphs is not None:
             names = [node.output_name for node in tree.nodes]
         forecast = None
-        targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=24, freq="ME")
+        targets = pd.date_range(cutoff + pd.offsets.MonthEnd(), periods=state.get("issue_horizon", 24), freq="ME")
         if event["forecast_id"]:
             forecast = app.repository.get_composed_forecast(event["forecast_id"])
             graph = app._archived_outputs(state, forecast)
@@ -425,12 +427,21 @@ def _cells(app, wid, events, observations, trees, output, window, fiscal_end, fa
             while next_batch <= event["sequence"]:
                 for name, month, value in batches[next_batch]["rows"]:
                     history[name][month] = value
+                key = "initial_vintages" if next_batch == 0 else "new_vintages"
+                for row in batches[next_batch].get(key, ()):
+                    dates = known_dates[row["input_name"]]
+                    target = row["target"]
+                    dates[target] = min(row["as_of"], dates.get(target, row["as_of"]))
                 next_batch += 1
             graphs.append(_graph_cut(app.engine, tree, graph, history, forecast, event, observations,
                                      actuals, graph_selections, state["candidate_policy"]["significance_level"]))
+            if forecast is None and known_dates:
+                available = {name: {month for month, release in rows.items() if release <= event["available_at"]}
+                             for name, rows in known_dates.items()}
+                graphs[-1]["calendar_gaps"] = missing_calendar(available, cutoff, len(targets))
         modes = dict.fromkeys(state["series"], "forecast") | dict.fromkeys(state["known"], "known")
         _level_rows(forecast, event, observations, targets, modes, levels, performance)
-        spans = [("point", h, h) for h in range(1, 25)]
+        spans = [("point", h, h) for h in range(1, len(targets) + 1)]
         if fiscal_end is None:
             spans.append(("cumulative", *window))
         else:
@@ -599,7 +610,7 @@ def _summaries(publications, cells):
         point = group[group.kind == "point"]
         h1 = _metrics(point[point.horizon == 1])
         total = _metrics(group[group.kind == "cumulative"])
-        long = _metrics(point[point.horizon >= 13])
+        long = _metrics(point[point.horizon.between(13, 24)])
         summaries.append({
             "policy": policy, "output": output, "months": len(issued), "publication_rate": 1 - gaps.mean(),
             "gaps": int(gaps.sum()), "longest_gap": longest,
@@ -619,8 +630,8 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
            data=None, hierarchy=None, seed=None, n_paths=None, include_graph=False, calendar_window=None):
     calendar_window = normalize_calendar_window(calendar_window)
     if (len(cumulative_window) != 2 or not all(type(h) is int for h in cumulative_window)
-            or not 1 <= cumulative_window[0] <= cumulative_window[1] <= 24):
-        raise ValidationError("informe uma janela inclusiva entre H1 e H24")
+            or not 1 <= cumulative_window[0] <= cumulative_window[1] <= 48):
+        raise ValidationError("informe uma janela inclusiva entre H1 e H48")
     if fiscal_year_end_month is not None and (type(fiscal_year_end_month) is not int
                                               or not 1 <= fiscal_year_end_month <= 12):
         raise ValidationError("fim do exercício deve ser um mês entre 1 e 12")
@@ -629,6 +640,9 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
     journal = (_journal(source, wid) if data is None
                else _snapshot_journal(source, wid, data, hierarchy, seed, n_paths))
     state, batches, trees, _ = journal
+    horizon = state.get("issue_horizon", 24)
+    if cumulative_window[1] > horizon:
+        raise ValidationError(f"a janela acumulada excede o horizonte H{horizon} do workflow")
     if policies is None:
         contract = batches[0].get("initial_config", state).get("publication_policy")
         policies = {"baseline": ReplayPolicy(
@@ -653,7 +667,7 @@ def replay(source, wid, *, policies, start, end, output, cumulative_window, min_
     trace_event("replay.setup", source="snapshot" if data is not None else "journal",
                 initial_cutoff=first, start=start, end=end, evaluation_end=evaluation_end,
                 policies=list(policies), batches_per_policy=len(simulated_batches), n_cpus=source.engine.n_cpus,
-                inputs=len(state["series"]), known=len(state["known"]), horizon=24,
+                inputs=len(state["series"]), known=len(state["known"]), horizon=horizon,
                 cumulative_window=cumulative_window, calendar_window=calendar_window, include_graph=include_graph)
     if data is not None:
         trace_event("replay.input", **data.manifest())

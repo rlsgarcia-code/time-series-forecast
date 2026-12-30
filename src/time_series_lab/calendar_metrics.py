@@ -9,7 +9,7 @@ from .contracts import ValidationError
 def normalize_calendar_window(window):
     if window is None:
         return None
-    message = "calendar_window exige início e fim em AAAA-MM, em ordem, com até 24 meses"
+    message = "calendar_window exige início e fim em AAAA-MM, em ordem, com até 48 meses"
     if not isinstance(window, (tuple, list)) or len(window) != 2 or any(
         not isinstance(month, str) for month in window
     ):
@@ -19,7 +19,7 @@ def normalize_calendar_window(window):
     except (TypeError, ValueError) as exc:
         raise ValidationError(message) from exc
     if (window[0] != str(first) or window[1] != str(last) or pd.isna(first) or pd.isna(last)
-            or not 0 <= last.ordinal - first.ordinal < 24):
+            or not 0 <= last.ordinal - first.ordinal < 48):
         raise ValidationError(message)
     return str(first), str(last)
 
